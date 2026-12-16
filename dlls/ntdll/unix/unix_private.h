@@ -131,6 +131,12 @@ struct thread_data
     void        *start;             /* thread entry point */
     void        *param;             /* thread entry point parameter */
     struct list  entry;             /* entry in TEB list */
+#ifdef __SWITCH2__
+    /* Host-owned stack. Protected by virtual_mutex and retired with teb_list. */
+    ULONG_PTR    native_stack_low, native_stack_high;
+    struct thread_data *abort_next;
+    int          exit_queued;  /* 1 aborted, 2 normal exit */
+#endif
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -297,6 +303,10 @@ extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 
 
 extern void set_process_instrumentation_callback( void *callback );
 
+#ifdef __SWITCH2__
+extern void horizon_bind_native_stack( TEB *teb );
+extern void virtual_register_native_stack( TEB *teb, ULONG_PTR low, ULONG_PTR high );
+#endif
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
 extern void DECLSPEC_NORETURN abort_thread( int status );
@@ -329,6 +339,10 @@ extern void virtual_alloc_first_teb(void);
 extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
+#ifdef __SWITCH2__
+extern NTSTATUS horizon_init_graphics_stack( TEB *teb, SIZE_T reserve_size, SIZE_T commit_size );
+extern void virtual_detach_exiting_thread( struct thread_data *data );
+#endif
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );

@@ -24,7 +24,9 @@ pe="$(CDPATH= cd -- "$pe" && pwd)"
 build="$(CDPATH= cd -- "$build" && pwd)"
 case "$pe" in "$root"/*) ;; *) echo "PE build must be inside the Wine checkout." >&2; exit 1;; esac
 case "$build" in "$root"/*) ;; *) echo "Switch build must be inside the Wine checkout." >&2; exit 1;; esac
-if [ -f "$boot_bundle/setup_boot_manifest.h" ]; then
+if [ "${WINE_NX_SWITCH2:-0}" = 1 ]; then
+    boot_bundle=""
+elif [ -f "$boot_bundle/setup_boot_manifest.h" ]; then
     boot_bundle="$(CDPATH= cd -- "$boot_bundle" && pwd)"
     case "$boot_bundle" in "$root"/*) ;; *) echo "Boot bundle must be inside the Wine checkout." >&2; exit 1;; esac
     boot_bundle="/work/${boot_bundle#"$root"/}"
@@ -36,15 +38,29 @@ else
 fi
 (
     cd "$pe"
-    "$root/configure" --enable-archs=aarch64,arm64ec,i386 \
+    if [ "${WINE_NX_SWITCH2:-0}" != 1 ] || [ ! -f Makefile ]; then
+        "$root/configure" --enable-archs=aarch64,arm64ec,i386 \
         --enable-winebox64=aarch64 --enable-winebox64ec=arm64ec \
         --disable-tests --without-x --without-freetype --without-alsa --without-pulse \
         --without-dbus --without-fontconfig --without-udev --without-usb \
         --without-gstreamer --without-vulkan
+    fi
     make -j"$jobs" include/all
 )
 sh "$root/horizon-wine/tools/bootstrap-box64-core.sh"
 sh "$root/horizon-wine/tools/bootstrap-wma.sh"
+if [ "${WINE_NX_SWITCH2:-0}" = 1 ]; then
+    export PATH="$DEVKITPRO/tools/bin:$PATH"
+    cmake -S "$root/horizon-wine" -B "$build" -G Ninja \
+        -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/libounce/cmake/Switch2.cmake" \
+        -DCORKDECK_PORTLIBS_EXTRA="${CORKDECK_PORTLIBS_EXTRA:-}" \
+        -DWINE_NX_KAIHEN_VM="${WINE_NX_KAIHEN_VM:-OFF}" \
+        -DWINE_NX_PE_BUILD_DIR="$pe" -DWINE_NX_AMD64=ON -DWINE_NX_FEX="$fex" \
+        -DWINE_NX_BOX64_INTERPRETER=ON -DWINE_NX_BOX64_DYNAREC="${WINE_NX_BOX64_DYNAREC:-ON}" \
+        -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$build" --target wine-nx-runtime-nro -j "$jobs"
+    exit 0
+fi
 # The switch-dev image (switch-dev.txt) has libnx, mesa-switch, LSFG-VK and
 # libusbhsfs in portlibs. WINE_NX_MESA_SWITCH_DIR links another mesa-switch.
 docker run --rm --network none -v "$root:/work" -w /work \

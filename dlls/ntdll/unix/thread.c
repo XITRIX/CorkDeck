@@ -1073,6 +1073,12 @@ static NTSTATUS context_from_server( void *dst, const struct context_data *from,
     }
 
     case MAKELONG( IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386 ):
+#ifdef __SWITCH__
+        /* Wine sends service/exception state in the native record, ahead
+         * of the i386 registers. Both describe the same suspended thread. */
+        exception_request_flags_from_server( &((I386_CONTEXT *)dst)->ContextFlags, from );
+        return STATUS_SUCCESS;
+#endif
     case MAKELONG( IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_ARM64 ):
         return STATUS_SUCCESS;
 
@@ -1134,6 +1140,9 @@ void horizon_wait_context_to_server( struct context_data contexts[2], CONTEXT *c
 
     memset( contexts, 0, 2 * sizeof(*contexts) );
     context_to_server( &contexts[0], native_machine, context, native_machine );
+    /* This snapshot is taken inside server_select, at a syscall boundary. */
+    contexts[0].flags |= SERVER_CTX_EXEC_SPACE;
+    contexts[0].exec_space.space.space = EXEC_SPACE_SYSCALL;
     if (wow)
         context_to_server( &contexts[1], main_image_info.Machine, wow, main_image_info.Machine );
     else if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 && is_arm64ec())
@@ -1168,6 +1177,18 @@ void horizon_wait_suspend_arm64ec(void)
 #endif
 
 
+#ifdef __SWITCH2__
+extern int horizon_close_worker_request( int fd );
+extern int horizon_release_worker_sync(void);
+extern int wine_nx_box64_release_worker(void) __attribute__((weak));
+extern void wine_nx_box64_release_links(void) __attribute__((weak));
+extern void wine_nx_worker_checkpoint( unsigned int tid, const char *step ) __attribute__((weak));
+static void worker_checkpoint( const char *step )
+{
+    if (wine_nx_worker_checkpoint) wine_nx_worker_checkpoint( get_thread_data() ? get_thread_data()->tid : 0, step );
+}
+#endif
+
 /***********************************************************************
  *           pthread_exit_wrapper
  */
@@ -1175,12 +1196,32 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     struct thread_data *data = get_thread_data();
     close( data->alert_fd );
-    close( data->wait_fd[0] );
-    close( data->wait_fd[1] );
+    if (data->wait_fd[0] != -1) close( data->wait_fd[0] );
+    if (data->wait_fd[1] != -1) close( data->wait_fd[1] );
     close( data->reply_fd );
+#ifdef __SWITCH2__
+    worker_checkpoint( "closing request" );
+    if (horizon_close_worker_request( data->request_fd )) worker_checkpoint( "idle connection closed" );
+    else worker_checkpoint( "active connection notified" );
+#else
     close( data->request_fd );
+#endif
 #ifdef __SWITCH__
     if (wine_nx_thread_unregister) wine_nx_thread_unregister();
+#endif
+#ifdef __SWITCH2__
+    /* Do not leave server locks or emulator allocations to native TLS
+     * destruction when a worker bypassed the normal PE detach callback. */
+    if (wine_nx_box64_release_worker)
+    {
+        int result = wine_nx_box64_release_worker();
+        if (result) worker_checkpoint( result > 0 ? "Box64 fallback released" : "Box64 TLS clear failed" );
+    }
+    if (wine_nx_box64_release_links) wine_nx_box64_release_links();
+    if (horizon_release_worker_sync()) worker_checkpoint( "sync TLS clear failed" );
+    extern void nx_crash_worker( unsigned int tid, int status ) __attribute__((weak));
+    if (nx_crash_worker) nx_crash_worker( data->tid, status );
+    worker_checkpoint( "entering pthread_exit" );
 #endif
     pthread_exit( UIntToPtr(status) );
 }
@@ -1263,7 +1304,8 @@ void *get_cpu_area( struct thread_data *data, USHORT machine )
 /***********************************************************************
  *           init_thread_stack
  */
-NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size )
+static NTSTATUS init_thread_stack_sized( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size,
+                                         SIZE_T commit_size, SIZE_T emulator_size )
 {
     WOW_TEB *wow_teb = get_wow_teb( teb );
     INITIAL_TEB stack;
@@ -1304,7 +1346,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
     if (is_arm64ec())
     {
         CHPE_V2_CPU_AREA_INFO *cpu_area;
-        const SIZE_T chpev2_stack_size = 0x40000;
+        const SIZE_T chpev2_stack_size = emulator_size;
 
         /* emulator stack */
         if ((status = virtual_alloc_thread_stack( &stack, limit_4g, 0, chpev2_stack_size, chpev2_stack_size, FALSE )))
@@ -1327,6 +1369,23 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
     return STATUS_SUCCESS;
 }
 
+
+NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size )
+{
+    return init_thread_stack_sized( teb, limit, reserve_size, commit_size, 0x40000 );
+}
+
+#ifdef __SWITCH2__
+/* ARM64EC runs native calls and emulation on separate stacks. Give the
+ * main thread room for synchronous shader translation without changing
+ * worker reservations or relying on guard faults to grow the stack. */
+NTSTATUS horizon_init_graphics_stack( TEB *teb, SIZE_T reserve_size, SIZE_T commit_size )
+{
+    const SIZE_T size = 4 * 1024 * 1024;
+    return init_thread_stack_sized( teb, 0, max( reserve_size, size + 0x10000 ),
+                                    max( commit_size, size ), size );
+}
+#endif
 
 /***********************************************************************
  *           create_server_thread
@@ -1495,6 +1554,7 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
                                          THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER | THREAD_CREATE_FLAGS_SKIP_LOADER_INIT |
                                          THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE;
     struct thread_data *data;
+    CLIENT_ID client_id;
     TEB *teb;
     WOW_TEB *wow_teb;
     unsigned int status;
@@ -1558,6 +1618,9 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
         wow_teb->SkipLoaderInit = teb->SkipLoaderInit;
     }
 
+    /* A short-lived worker can be joined and its TEB reused before
+     * pthread_create returns to the creator. */
+    client_id = teb->ClientId;
     status = spawn_thread( data );
 
 done:
@@ -1568,7 +1631,7 @@ done:
         virtual_free_thread_data( data );
         return status;
     }
-    if (attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
+    if (attr_list) status = update_attr_list( attr_list, *handle, &client_id, teb );
     return status;
 }
 
@@ -1581,11 +1644,13 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 {
     struct thread_data *data;
     NTSTATUS status;
+    unsigned int tid;
     ULONG flags = THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE;
 
     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, TRUE )))
         return status;
 
+    tid = data->tid;
     if ((status = spawn_thread( data )))
     {
         NtClose( *handle );
@@ -1594,7 +1659,7 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
         return status;
     }
 
-    if (id) *id = make_client_id( pid, data->tid );
+    if (id) *id = make_client_id( pid, tid );
     return status;
 }
 
@@ -1602,10 +1667,16 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 /***********************************************************************
  *           abort_thread
  */
+#ifdef __SWITCH2__
+static void queue_aborted_worker( struct thread_data *data );
+#endif
 void abort_thread( int status )
 {
     wine_pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
     if (InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+#ifdef __SWITCH2__
+    queue_aborted_worker( get_thread_data() );
+#endif
     pthread_exit_wrapper( status );
 }
 
@@ -1622,6 +1693,82 @@ void abort_process( int status )
 /* The thread that ended last, waiting to be joined by the next one to end. */
 static void *prev_data;
 
+#ifdef __SWITCH2__
+unsigned int wine_nx_worker_joins, wine_nx_worker_join_error;
+
+/* Keep recent guest stacks, CPU areas and TEBs out of circulation while
+ * other workers are running. Native stacks are still joined promptly. Limit
+ * retention for games with sustained thread churn. Each exchange transfers
+ * sole ownership, including when several workers finish at once. */
+static struct thread_data *retired_workers[16];
+static unsigned int retired_cursor;
+
+static void drain_switch2_workers(void)
+{
+    unsigned int i;
+    for (i = 0; i < ARRAY_SIZE(retired_workers); i++)
+    {
+        struct thread_data *data = __atomic_exchange_n( &retired_workers[i], NULL, __ATOMIC_ACQ_REL );
+        if (data) virtual_free_thread_data( data );
+    }
+}
+
+static unsigned int join_switch2_worker( struct thread_data *data )
+{
+    int error;
+    unsigned int slot;
+
+    if (!data || !data->pthread_id) return 0;
+    worker_checkpoint( "joining previous worker" );
+    error = pthread_join( data->pthread_id, NULL );
+    if (error)
+    {
+        __atomic_store_n( &wine_nx_worker_join_error, error, __ATOMIC_RELEASE );
+        worker_checkpoint( "join failed" );
+        return 0;
+    }
+    __atomic_sub_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_worker_joins, 1, __ATOMIC_RELAXED );
+    if (data->exit_queued == 1) virtual_detach_exiting_thread( data );
+    slot = __atomic_fetch_add( &retired_cursor, 1, __ATOMIC_RELAXED ) % ARRAY_SIZE(retired_workers);
+    data = __atomic_exchange_n( &retired_workers[slot], data, __ATOMIC_ACQ_REL );
+    worker_checkpoint( "joined, guest data deferred" );
+    if (data)
+    {
+        worker_checkpoint( "releasing oldest deferred worker" );
+        virtual_free_thread_data( data );
+    }
+    return 1;
+}
+
+/* Aborts may run inside the server or VM. Publish once without allocating,
+ * waiting for a peer or taking virtual_mutex. Only the joiner unlinks the TEB. */
+static struct thread_data *aborted_workers;
+
+static void queue_aborted_worker( struct thread_data *data )
+{
+    int expected = 0;
+    if (!data || !data->pthread_id ||
+        !__atomic_compare_exchange_n( &data->exit_queued, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE )) return;
+    data->abort_next = __atomic_load_n( &aborted_workers, __ATOMIC_ACQUIRE );
+    while (!__atomic_compare_exchange_n( &aborted_workers, &data->abort_next, data, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE )) {}
+}
+
+static unsigned int join_aborted_workers(void)
+{
+    struct thread_data *data = __atomic_exchange_n( &aborted_workers, NULL, __ATOMIC_ACQ_REL );
+    unsigned int joined = 0;
+    while (data)
+    {
+        struct thread_data *next = data->abort_next;
+        joined += join_switch2_worker( data );
+        data = next;
+    }
+    return joined;
+}
+#endif
+
 /***********************************************************************
  *           exit_thread
  */
@@ -1633,8 +1780,19 @@ static DECLSPEC_NORETURN void exit_thread( int status )
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
 
+#ifdef __SWITCH2__
+    /* Leave TLS walks and native stack queries before we hand our thread
+     * data to the next worker. Its pthread_join may happen arbitrarily late. */
+    join_aborted_workers();
+    __atomic_store_n( &get_thread_data()->exit_queued, 2, __ATOMIC_RELEASE );
+    virtual_detach_exiting_thread( get_thread_data() );
+    worker_checkpoint( "left live TEB list" );
+#endif
     if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
     {
+#ifdef __SWITCH2__
+        join_switch2_worker( data );
+#else
         if (data->pthread_id)
         {
             pthread_join( data->pthread_id, NULL );
@@ -1643,6 +1801,7 @@ static DECLSPEC_NORETURN void exit_thread( int status )
             __atomic_sub_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
 #endif
         }
+#endif
     }
 #ifdef __SWITCH__
     __atomic_add_fetch( &horizon_lifecycle.thread_exits, 1, __ATOMIC_RELAXED );
@@ -1665,11 +1824,19 @@ unsigned int horizon_join_last_exited_thread(void)
 {
     struct thread_data *data = InterlockedExchangePointer( &prev_data, NULL );
 
+#ifdef __SWITCH2__
+    unsigned int joined = join_switch2_worker( data );
+    joined += join_aborted_workers();
+    if (!__atomic_load_n( &wine_nx_worker_join_error, __ATOMIC_ACQUIRE ))
+        drain_switch2_workers();
+    return joined;
+#else
     if (!data || !data->pthread_id) return 0;
     pthread_join( data->pthread_id, NULL );
     virtual_free_thread_data( data );
     __atomic_sub_fetch( &horizon_lifecycle.worker_pthreads, 1, __ATOMIC_RELAXED );
     return 1;
+#endif
 }
 #endif
 
@@ -1802,13 +1969,103 @@ NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
 }
 
 
+#ifdef __SWITCH2__
+/* The WoW64 thunk has already set the x86 context to resume after RaiseException.
+ * Consume the legacy debugger thread-name notification on Horizon without
+ * unwinding the native ARM64 translation stack for this advisory event. */
+static BOOL horizon_wow64_thread_name( const EXCEPTION_RECORD *rec, BOOL first_chance )
+{
+    SIZE_T length, copied;
+    const char *name;
+    char text[32];
+    DWORD tid;
+
+    if (!first_chance || !rec || rec->ExceptionCode != EXCEPTION_WINE_NAME_THREAD ||
+        rec->ExceptionFlags || rec->NumberParameters != 4 ||
+        rec->ExceptionInformation[0] != 0x1000 || rec->ExceptionInformation[3] ||
+        !NtCurrentTeb() || !NtCurrentTeb()->WowTebOffset || peb->BeingDebugged ||
+        !wine_nx_thread_set_name) return FALSE;
+    tid = (DWORD)rec->ExceptionInformation[2];
+    if (tid == ~0u) tid = GetCurrentThreadId();
+    name = (const char *)rec->ExceptionInformation[1];
+    if (!tid || !name || (ULONG_PTR)name > 0xffffffffu) return FALSE;
+    /* Avoid a second exception while taking a name from guest memory. Keep
+     * the view locked during the copy, and stop at the current page. */
+    length = min( sizeof(text) - 1, 4096 - ((ULONG_PTR)name & 4095) );
+    copied = virtual_uninterrupted_read_memory( name, text, length );
+    if (!copied) return FALSE;
+    text[copied] = 0;
+    wine_nx_thread_set_name( tid, text );
+    return TRUE;
+}
+
+/* dlls/wow64/syscall.c raise_exception keeps the ARM64 CONTEXT immediately
+ * above its 48-byte frame. Its continuation is a native function epilogue,
+ * not a translated instruction. Other callers keep the full-register path. */
+static BOOL horizon_wow64_name_frame( const CONTEXT *context )
+{
+    return context && (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL &&
+           context->Pc > 0xffffffffu && !(context->Pc & 3) && !(context->Sp & 15) &&
+           context->Sp == (ULONG_PTR)context - 48;
+}
+#endif
+
 /*******************************************************************
  *		NtRaiseException (NTDLL.@)
  */
 NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
 {
     struct thread_data *data = get_thread_data();
-    NTSTATUS status = send_debug_event( data, rec, context, first_chance );
+    NTSTATUS status;
+#ifdef __SWITCH2__
+    extern void nx_crash_wine_raise( unsigned int, uintptr_t, int ) __attribute__((weak));
+    if (rec && NtCurrentTeb() && NtCurrentTeb()->WowTebOffset)
+    {
+        static unsigned int raises;
+        extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+        if (wine_nx_runtime_trace && (!first_chance || __atomic_fetch_add( &raises, 1, __ATOMIC_RELAXED ) < 16))
+        {
+            char line[160];
+            snprintf( line, sizeof(line), "[GUEST-IMAGE] NtRaiseException code=%08x flags=%x address=%p first=%u params=%u",
+                      (unsigned)rec->ExceptionCode, (unsigned)rec->ExceptionFlags, rec->ExceptionAddress,
+                      (unsigned)first_chance, (unsigned)rec->NumberParameters );
+            wine_nx_runtime_trace( line );
+        }
+    }
+    if (rec && rec->ExceptionCode == EXCEPTION_WINE_NAME_THREAD && first_chance)
+    {
+        static unsigned int notices;
+        extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+        BOOL handled = horizon_wow64_thread_name( rec, first_chance );
+        BOOL native = handled && horizon_wow64_name_frame( context );
+        if (wine_nx_runtime_trace && __atomic_fetch_add( &notices, 1, __ATOMIC_RELAXED ) < 8)
+        {
+            char line[128];
+            snprintf( line, sizeof(line), "[GUEST-IMAGE] thread-name tid=%u route=%s",
+                      (unsigned)GetCurrentThreadId(), native ? "native" : handled ? "continue" : "dispatch" );
+            wine_nx_runtime_trace( line );
+            horizon_name_resume_pending = 1;
+        }
+        if (native) horizon_continue_native_context( context );
+        if (handled) return NtContinue( context, FALSE );
+    }
+    if (rec && rec->ExceptionCode == STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
+        rec->ExceptionInformation[0] == 8)
+    {
+        extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+        MEMORY_BASIC_INFORMATION info = {0};
+        void *pc = (void *)rec->ExceptionInformation[1];
+        char line[196];
+        NTSTATUS query = NtQueryVirtualMemory( NtCurrentProcess(), pc, MemoryBasicInformation,
+                                               &info, sizeof(info), NULL );
+        snprintf( line, sizeof(line), "[EXC] execute pc=%p query=%08x base=%p size=%lx state=%x protect=%x type=%x",
+                  pc, query, info.BaseAddress, (unsigned long)info.RegionSize, info.State, info.Protect, info.Type );
+        if (wine_nx_runtime_trace) wine_nx_runtime_trace( line );
+    }
+    if (nx_crash_wine_raise && rec)
+        nx_crash_wine_raise( rec->ExceptionCode, (uintptr_t)rec->ExceptionAddress, first_chance );
+#endif
+    status = send_debug_event( data, rec, context, first_chance );
 
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
         return NtContinue( context, FALSE );

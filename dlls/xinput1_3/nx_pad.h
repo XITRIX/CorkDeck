@@ -15,6 +15,8 @@ enum nx_xinput_funcs
 {
     nx_xinput_get_state,
     nx_xinput_set_state,
+    nx_pad_probe,
+    nx_wgi_get_state,
     nx_xinput_funcs_count
 };
 

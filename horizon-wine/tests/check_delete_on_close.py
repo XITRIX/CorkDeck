@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the actual Horizon close handler with host files and a handle fixture,
-and the handle table it goes through: the list and hash of
+and the handle table it goes through: the list and Wine table of
 horizon_server_link_handle_locked, horizon_server_unlink_handle_locked and
 horizon_server_find_handle_locked."""
 from pathlib import Path
-import re
+from wine_handle_fixture import object_header, table
 import subprocess
 import tempfile
 root = Path(__file__).resolve().parents[2]
@@ -20,10 +20,10 @@ def function(name):
         end += 1
     return source[start:end]
 
-hash_table = '\n'.join(re.findall(r'^(?:#define HORIZON_SERVER_HANDLE_HASH_SIZE .*|static struct horizon_server_handle_entry \*horizon_server_handle_hash\[.*;)$',
-                                  source, re.M))
 fixture = r'''
 #include <assert.h>
+#define horizon_ref_count(o) ((o)->refs)
+#define horizon_handle_count(o) ((o)->refs)
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -33,6 +33,12 @@ fixture = r'''
 #include <unistd.h>
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
+#define HORIZON_SERVER_OBJECT_DESKTOP 4
+#define HORIZON_SERVER_OBJECT_WINSTATION 5
+#define HORIZON_STATUS_DEVICE_BUSY 0x80000011u
+#define HORIZON_STATUS_ACCESS_DENIED 0xc0000022u
+#define HORIZON_STATUS_OBJECT_TYPE_MISMATCH 0xc0000024u
+static unsigned horizon_thread_desktop, horizon_process_winstation;
 #define HORIZON_SERVER_OBJECT_FILE 1
 #define HORIZON_SERVER_OBJECT_COMPLETION 2
 #define HORIZON_SERVER_OBJECT_SOCK 3
@@ -43,10 +49,12 @@ static unsigned horizon_async_cancel(void *list, unsigned sock, unsigned long lo
                                      unsigned long long now, int closing) {
     (void)list; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
 #define horizon_trace(...) ((void)0)
-struct horizon_server_object { unsigned refs, type, file_options; char *file_name; int file_is_dir, file_fd, file_delete, completion_closed; void *reg_key; };
-struct horizon_server_handle_entry { unsigned handle; struct horizon_server_object *object; struct horizon_server_handle_entry *next, **pprev, *hash_next; };
+''' + object_header + r'''
+struct horizon_server_object {
+    struct object wine; unsigned refs, linked_handles, file_options; int type; char *file_name; int file_is_dir, file_fd, file_delete, completion_closed; void *reg_key; };
+struct horizon_server_handle_entry { unsigned handle; struct horizon_server_object *object; struct horizon_server_handle_entry *next, **pprev; };
 static struct horizon_server_handle_entry *horizon_server_handles;
-''' + hash_table + r'''
+
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int horizon_registry;
 static void horizon_reg_handle_closed(int *reg, void *key, unsigned handle) { (void)reg; (void)key; (void)handle; }
@@ -63,49 +71,53 @@ static int checked_unlink(const char *path) {
 }
 #define unlink checked_unlink
 '''
+fixture += table('horizon_server_free_object(object);')
 helpers = '\n'.join(function(name) for name in (
-    'static struct horizon_server_handle_entry **horizon_server_handle_bucket(',
     'static struct horizon_server_handle_entry *horizon_server_find_handle_locked(',
-    'static void horizon_server_link_handle_locked(',
+    'static int horizon_server_link_handle_locked(',
     'static void horizon_server_unlink_handle_locked(',
-    'static int horizon_server_object_has_handles_locked(')) + '\n'
+    'static int horizon_server_object_has_handles_locked(',
+    'static unsigned int horizon_server_close_object_handle_locked(',
+    'static unsigned int horizon_close_user_handle(')) + '\n'
 setup = r'''
 static void setup(const char *name, unsigned options, int directory, int duplicates)
 {
     struct horizon_server_object *o = calloc(1, sizeof(*o));
-    o->file_fd = open(name, O_RDONLY); expected_closed_fd = o->file_fd; o->refs = duplicates; o->type = HORIZON_SERVER_OBJECT_FILE;
+    o->file_fd = open(name, O_RDONLY); expected_closed_fd = o->file_fd; o->type = HORIZON_SERVER_OBJECT_FILE;
     o->file_options = options; o->file_name = strdup(name); o->file_is_dir = directory;
     for (int i = 1; i <= duplicates; i++) {
         struct horizon_server_handle_entry *h = calloc(1, sizeof(*h));
-        h->handle = i; h->object = o; horizon_server_link_handle_locked(h);
+        h->object = o; assert(horizon_server_link_handle_locked(h)); assert(h->handle == HORIZON_HANDLE_BASE + 4u * i);
     }
 }
 
-/* Every entry is in the list once, in its bucket once, and the back links agree. */
+/* Every entry is in the list once, in the table once, and the back links agree. */
 static unsigned check_table(void)
 {
-    unsigned count = 0, bucketed = 0, i;
+    unsigned count = 0, occupied = 0, i;
     struct horizon_server_handle_entry *e, **pprev = &horizon_server_handles;
 
     for (e = horizon_server_handles; e; pprev = &e->next, e = e->next, count++) {
         assert(e->pprev == pprev);
         assert(horizon_server_find_handle_locked(e->handle) == e);
     }
-    for (i = 0; i < HORIZON_SERVER_HANDLE_HASH_SIZE; i++)
-        for (e = horizon_server_handle_hash[i]; e; e = e->hash_next, bucketed++)
-            assert((struct horizon_server_handle_entry **)&horizon_server_handle_hash[i] == horizon_server_handle_bucket(e->handle));
-    assert(count == bucketed);
+    for (i = 0; (int)i <= horizon_handles.last; i++)
+        if (horizon_handles.entries[i].ptr) {
+            assert(horizon_handles.entries[i].node->handle == HORIZON_HANDLE_BASE + index_to_handle(i));
+            occupied++;
+        }
+    assert(count == occupied);
     return count;
 }
 
-/* Handles as the server allocates them (by 4, never reused), added and removed
+/* Handles as the server allocates them (recycling slots), added and removed
  * in a random order, as a long session opens and closes them. */
 static void stress_table(void)
 {
     enum { SLOTS = 20000 };
     static struct horizon_server_handle_entry *live[SLOTS];
-    static struct horizon_server_object object;
-    unsigned next_handle = 0, rng = 1, live_count = 0, i;
+    static struct horizon_server_object object = {.refs=1};
+    unsigned rng = 1, live_count = 0, i;
 
     for (i = 0; i < 40 * SLOTS; i++) {
         unsigned slot;
@@ -119,9 +131,8 @@ static void stress_table(void)
             live_count--;
         } else {
             live[slot] = calloc(1, sizeof(*live[slot]));
-            live[slot]->handle = next_handle += 4;
             live[slot]->object = &object;
-            horizon_server_link_handle_locked(live[slot]);
+            assert(horizon_server_link_handle_locked(live[slot]));
             live_count++;
         }
         if (i % 50000 == 0) assert(check_table() == live_count);
@@ -129,6 +140,7 @@ static void stress_table(void)
     assert(check_table() == live_count);
     for (i = 0; i < SLOTS; i++) if (live[i]) { horizon_server_unlink_handle_locked(live[i]); free(live[i]); }
     assert(!horizon_server_handles && check_table() == 0);
+    assert(object.refs == 1 && !object.linked_handles && horizon_handles.last == -1);
 }
 '''
 tests = r'''
@@ -138,17 +150,39 @@ int main(void)
     stress_table();
     int fd = mkstemp(path); assert(fd >= 0); close(fd);
     setup(path, 0, 0, 1);
-    assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == 0);
+    assert(!horizon_server_close_object_handle(0x104) && access(path, F_OK) == 0);
+    setup(path, 0, 0, 2);
+    struct horizon_server_object *desktop = horizon_server_find_handle_locked(0x104)->object;
+    desktop->type = HORIZON_SERVER_OBJECT_DESKTOP;
+    horizon_thread_desktop = 0x104;
+    assert(horizon_close_user_handle(0x104, HORIZON_SERVER_OBJECT_WINSTATION) == HORIZON_STATUS_OBJECT_TYPE_MISMATCH);
+    assert(horizon_close_user_handle(0x104, HORIZON_SERVER_OBJECT_DESKTOP) == HORIZON_STATUS_DEVICE_BUSY);
+    assert(horizon_server_close_object_handle(0x104) == STATUS_HANDLE_NOT_CLOSABLE);
+    assert(horizon_server_close_object_handle(0x107) == STATUS_HANDLE_NOT_CLOSABLE);
+    assert(!horizon_close_user_handle(0x108, HORIZON_SERVER_OBJECT_DESKTOP));
+    horizon_thread_desktop = 0;
+    assert(!horizon_close_user_handle(0x104, HORIZON_SERVER_OBJECT_DESKTOP));
+    setup(path, 0, 0, 1);
+    horizon_server_find_handle_locked(0x104)->object->type = HORIZON_SERVER_OBJECT_WINSTATION;
+    horizon_process_winstation = 0x104;
+    assert(horizon_close_user_handle(0x104, HORIZON_SERVER_OBJECT_WINSTATION) == HORIZON_STATUS_ACCESS_DENIED);
+    horizon_process_winstation = 0;
+    assert(!horizon_close_user_handle(0x104, HORIZON_SERVER_OBJECT_WINSTATION));
     setup(path, 0x1000, 0, 2);
-    assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == 0);
-    assert(!horizon_server_close_object_handle(2) && access(path, F_OK) == -1 && errno == ENOENT);
-    assert(horizon_server_close_object_handle(2) == HORIZON_STATUS_INVALID_HANDLE);
+    horizon_inherit_handle_locked(0x104, OBJ_INHERIT);
+    assert(horizon_handle_flags_locked(0x104, ~0u, HANDLE_FLAG_PROTECT_FROM_CLOSE) == HANDLE_FLAG_INHERIT);
+    assert(horizon_server_close_object_handle(0x104) == STATUS_HANDLE_NOT_CLOSABLE);
+    assert(check_table() == 2 && access(path, F_OK) == 0);
+    assert(horizon_handle_flags_locked(0x105, ~0u, 0) == HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    assert(!horizon_server_close_object_handle(0x106) && access(path, F_OK) == 0);
+    assert(!horizon_server_close_object_handle(0x108) && access(path, F_OK) == -1 && errno == ENOENT);
+    assert(horizon_server_close_object_handle(0x108) == HORIZON_STATUS_INVALID_HANDLE);
     /* Trying file unlink on a directory must not silently succeed. */
     assert(mkdir(path, 0700) == 0);
     setup(path, 0x1000, 0, 1);
-    assert(horizon_server_close_object_handle(1) != 0 && access(path, F_OK) == 0);
+    assert(horizon_server_close_object_handle(0x104) != 0 && access(path, F_OK) == 0);
     setup(path, 0x1000, 1, 1);
-    assert(!horizon_server_close_object_handle(1) && access(path, F_OK) == -1);
+    assert(!horizon_server_close_object_handle(0x104) && access(path, F_OK) == -1);
     assert(check_table() == 0);
     puts("Horizon close: handle table under random opens and closes, normal close, final duplicate deletion, error propagation and directory deletion passed");
 }

@@ -31,7 +31,11 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef WINE_NX_PE_LOADER
+#define __popcnt __builtin_popcount
+#else
 #include <intrin.h>
+#endif
 #include "windef.h"
 #include "winternl.h"
 #include "wine/debug.h"

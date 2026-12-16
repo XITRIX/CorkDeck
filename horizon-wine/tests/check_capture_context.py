@@ -40,7 +40,8 @@ def macro(source, name):
 
 capture = macro(horizon, 'horizon_capture_context')
 restore = function(horizon, 'static void horizon_restore_exception_context( ThreadExceptionDump *ctx )\n{')
-continue_ = function(horizon, 'void horizon_continue_context( const CONTEXT *context )')
+continue_ = function(horizon, 'void horizon_continue_native_context( const CONTEXT *context )') + '\n' + function(
+    horizon, 'void horizon_continue_context( const CONTEXT *context )')
 
 # Every register the restore puts back has to be in the capture.
 for reg in ('q8,  q9', 'q10, q11', 'q12, q13', 'q14, q15', 'x19', 'x28'):
@@ -72,8 +73,9 @@ typedef struct
     NEON128  V[32];              /* 0x110 */
     unsigned int Fpcr;           /* 0x310 */
     unsigned int Fpsr;           /* 0x314 */
-    unsigned char rest[0x100];
+    unsigned char rest[0x78];
 } CONTEXT;
+C_ASSERT( sizeof(CONTEXT) == 0x390 );
 #define X0 X[0]
 #define X18 X[18]
 typedef uintptr_t ULONG_PTR;
@@ -126,6 +128,23 @@ static void wine_nx_fex_continue_context( const CONTEXT *context ) { (void)conte
 
 @CONTINUE@
 
+/* Match raise_exception in dlls/wow64/syscall.c. The native continuation
+ * must skip the dispatcher, pop both stack allocations and return normally. */
+extern unsigned int resume_name_frame(void);
+__ASM_GLOBAL_FUNC( resume_name_frame,
+    "sub sp, sp, #0x390\n"
+    "stp x29, x30, [sp, #-48]!\n"
+    "add x0, sp, #48\n"
+    "bl @PREFIX@horizon_capture_context\n"
+    "add x0, sp, #48\n"
+    "adr x1, 2f\n"
+    "str x1, [x0, #0x108]\n"
+    "bl @PREFIX@horizon_continue_native_context\n"
+    "brk #0\n"
+    "2: ldp x29, x30, [sp], #48\n"
+    "add sp, sp, #0x390\n"
+    "ret" )
+
 static CONTEXT taken;
 static volatile int rounds;
 
@@ -133,6 +152,10 @@ int main( void )
 {
     volatile uint64_t marker = 0x1234567890abcdefULL;
     NEON128 v8_after;
+
+    for (unsigned i = 0; i < 128; ++i) assert( resume_name_frame() == 1 );
+    assert( marker == 0x1234567890abcdefULL );
+    puts( "WoW64 native exception epilogue resumed 128 times" );
 
     /* q8 is callee-saved and q31 is the last one: both have to be taken, or
      * the restore would put back whatever the context's memory happened to

@@ -368,7 +368,17 @@ static void set_dll_path(void)
     dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
     count = 0;
 
-    if (!build_dir) dll_paths[count++] = dll_dir;
+    if (!build_dir)
+    {
+#ifdef __SWITCH2__
+        /* The offline layout ships the real PE files in the prefix. Do not
+         * reopen each via two alternate paths under a missing lib/wine.
+         * Preserve configured search roots and transient filesystem errors. */
+        struct stat st;
+        if (!stat( dll_dir, &st ) || (errno != ENOENT && errno != ENOTDIR))
+#endif
+            dll_paths[count++] = dll_dir;
+    }
 
     if (path)
     {
@@ -1380,6 +1390,12 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
     if (pe_mapping->image.wine_builtin)
     {
         if (loadorder == LO_NATIVE) return STATUS_DLL_NOT_FOUND;
+#ifdef __SWITCH2__
+        /* The already-open section is itself the Wine builtin. A fake DLL
+         * still needs normal resolution. Respect disabled/native overrides. */
+        if (!build_dir && dll_paths && !dll_paths[0] && !pe_mapping->image.wine_fakedll)
+            return STATUS_IMAGE_ALREADY_LOADED;
+#endif
         loadorder = LO_BUILTIN_NATIVE;  /* load builtin, then fallback to the file we found */
     }
     else if (pe_mapping->image.wine_fakedll)

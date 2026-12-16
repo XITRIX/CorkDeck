@@ -97,6 +97,7 @@ struct horizon_msgq
     struct horizon_msgq_result *recv_result;
     unsigned long long shm_id;                     /* for the server */
     unsigned long long shm_offset;
+    struct horizon_hooks *hooks;
     void *sync;
     struct horizon_msgq *next;
 };

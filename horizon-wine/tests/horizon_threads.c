@@ -5,7 +5,15 @@
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+static int fail_join;
+static int test_join( pthread_t thread, void **result )
+{
+    if (fail_join) return EINVAL;
+    return pthread_join( thread, result );
+}
+#define pthread_join test_join
 #include "../../dlls/ntdll/unix/horizon_threads.h"
+#undef pthread_join
 
 static long long now_ns(void)
 {
@@ -107,31 +115,6 @@ static void test_thread_state(void)
     assert( horizon_thread_may_start( &t ) );
 }
 
-static void test_mutex(void)
-{
-    struct horizon_mutex_state m = { 0 };
-    unsigned int previous;
-
-    assert( horizon_mutex_signaled( &m, 8 ) && horizon_mutex_signaled( &m, 12 ) );
-    assert( horizon_mutex_acquire( &m, 8 ) == 0 && m.owner == 8 && m.count == 1 );
-    /* Recursive for the owner, not signaled for others. */
-    assert( horizon_mutex_signaled( &m, 8 ) && !horizon_mutex_signaled( &m, 12 ) );
-    assert( horizon_mutex_acquire( &m, 8 ) == 0 && m.count == 2 );
-    assert( horizon_mutex_release( &m, 12, &previous ) == HORIZON_THREADS_STATUS_MUTANT_NOT_OWNED );
-    assert( horizon_mutex_release( &m, 8, &previous ) == 0 && previous == 2 && m.owner == 8 );
-    assert( horizon_mutex_release( &m, 8, &previous ) == 0 && previous == 1 && m.owner == 0 );
-    assert( horizon_mutex_release( &m, 8, &previous ) == HORIZON_THREADS_STATUS_MUTANT_NOT_OWNED );
-    /* Owner exits while holding it: the next owner is told exactly once. */
-    horizon_mutex_acquire( &m, 8 );
-    horizon_mutex_acquire( &m, 8 );
-    assert( horizon_mutex_abandon( &m, 12 ) == 0 && m.count == 2 );
-    assert( horizon_mutex_abandon( &m, 8 ) == 1 && m.count == 0 && m.abandoned );
-    assert( horizon_mutex_signaled( &m, 12 ) );
-    assert( horizon_mutex_acquire( &m, 12 ) == 1 && m.owner == 12 && !m.abandoned );
-    assert( horizon_mutex_release( &m, 12, &previous ) == 0 );
-    assert( horizon_mutex_acquire( &m, 16 ) == 0 );
-}
-
 static void test_keyed_events(void)
 {
     struct keyed_job jobs[16];
@@ -188,7 +171,7 @@ static void test_keyed_events(void)
     assert( !keyed_queue );
 }
 
-static struct horizon_zombie_list zombies = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
+static struct horizon_zombie_list zombies = { .lock = PTHREAD_MUTEX_INITIALIZER };
 static int exited;
 
 static void *zombie_thread( void *arg )
@@ -216,15 +199,26 @@ static void test_reaper(void)
     usleep( 20000 );
     joined += horizon_zombie_reap( &zombies );
     assert( zombies.reaped == 200 && zombies.pending == 0 && !zombies.head );
-    assert( joined <= 200 );
+    assert( joined <= 200 && !zombies.join_error );
+
+    assert( !pthread_create( &thread, NULL, zombie_thread, NULL ) );
+    fail_join = 1;
+    while (!zombies.join_error)
+    {
+        assert( !horizon_zombie_reap( &zombies ) );
+        usleep( 1000 );
+    }
+    fail_join = 0;
+    assert( !pthread_join( thread, NULL ) );
+    assert( !horizon_zombie_reap( &zombies ) );
+    assert( zombies.join_error == EINVAL && zombies.reaped == 200 && !zombies.pending );
 }
 
 int main(void)
 {
     test_thread_state();
-    test_mutex();
     test_keyed_events();
     test_reaper();
-    puts( "Horizon threads: exit codes, start gate, mutex ownership/abandonment, keyed rendezvous, reaper passed" );
+    puts( "Horizon threads: exit codes, start gate, keyed rendezvous, reaper passed" );
     return 0;
 }

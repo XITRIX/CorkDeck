@@ -62,7 +62,7 @@ struct horizon_page_pool
 /* Arena pages, or NULL for a request larger than an arena or an allocation
  * failure, which horizon_pages_alloc_any serves instead. Each arena is independent of
  * the general heap's small allocation metadata. */
-static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t size )
+static inline void *horizon_pages_alloc_internal( struct horizon_page_pool *pool, size_t size, int page_aligned )
 {
     size_t pages = size / HORIZON_POOL_PAGE;
     size_t i;
@@ -72,6 +72,7 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
         if (!arena->memory) continue;
+        if (!page_aligned && (uintptr_t)arena->memory % HORIZON_POOL_ARENA) continue;
         if (arena->free_pages < pages) continue;
         for (j = run = 0; j < HORIZON_POOL_PAGES; j++)
         {
@@ -102,7 +103,21 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
     {
         struct horizon_page_arena *arena = &pool->arenas[i];
 
-        arena->memory = aligned_alloc( HORIZON_POOL_ARENA, HORIZON_POOL_ARENA );
+        /* kaiHEN already accepts page-aligned backing in alloc_any. Keep
+         * whole 2 MiB runs available for reuse even when libounce cannot
+         * provide 2 MiB alignment. Avoid size-class padding when malloc
+         * already supplies page-aligned storage. Never relax alignment for
+         * a dedicated caller or put allocator metadata in mapped pages. */
+        if (page_aligned)
+        {
+            arena->memory = malloc( HORIZON_POOL_ARENA );
+            if ((uintptr_t)arena->memory % HORIZON_POOL_PAGE)
+            {
+                free( arena->memory );
+                arena->memory = aligned_alloc( HORIZON_POOL_PAGE, HORIZON_POOL_ARENA );
+            }
+        }
+        else arena->memory = aligned_alloc( HORIZON_POOL_ARENA, HORIZON_POOL_ARENA );
         if (!arena->memory) return NULL;
         arena->free_pages = HORIZON_POOL_PAGES - pages;
         memset( arena->used, 1, pages );
@@ -112,6 +127,11 @@ static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t 
         pool->hits++;
         return arena->memory;
     }
+}
+
+static inline void *horizon_pages_alloc( struct horizon_page_pool *pool, size_t size )
+{
+    return horizon_pages_alloc_internal( pool, size, 0 );
 }
 
 static inline void *horizon_pages_alloc_dedicated( struct horizon_page_pool *pool, size_t size )
@@ -131,7 +151,23 @@ static inline void *horizon_pages_alloc_dedicated( struct horizon_page_pool *poo
 /* The legacy fallback may share a kernel block with unrelated heap allocations. */
 static inline void *horizon_pages_alloc_any( struct horizon_page_pool *pool, size_t size )
 {
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+    void *ptr;
+    if (!size || size % HORIZON_POOL_PAGE || size > SIZE_MAX - HORIZON_POOL_ARENA) return NULL;
+    if (size < HORIZON_POOL_ARENA && (ptr = horizon_pages_alloc_internal( pool, size, 1 ))) return ptr;
+    /* When a fresh arena no longer fits, try the exact smaller size too.
+     * Page-aligned malloc results avoid alignment padding in scarce holes. */
+    ptr = malloc( size );
+    if (ptr && !((uintptr_t)ptr % HORIZON_POOL_PAGE))
+    {
+        pool->blocks++;
+        return ptr;
+    }
+    free( ptr );
+    ptr = NULL;
+#else
     void *ptr = horizon_pages_alloc_dedicated( pool, size );
+#endif
     if (!ptr && size && !(size % HORIZON_POOL_PAGE) && (ptr = aligned_alloc( HORIZON_POOL_PAGE, size )))
         pool->shared++;
     return ptr;

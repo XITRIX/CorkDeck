@@ -38,9 +38,41 @@ static inline uint64_t current_x18(void)
 }
 #endif
 
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+#include "box64_links.h"
+extern int wine_nx_box64_recycle_enabled;
+extern unsigned wine_nx_box64_pin(void);
+extern void wine_nx_box64_unpin(void);
+extern void wine_nx_box64_abandon_code(void);
+#include "box64_recycle.h"
+#include "game_trace.h"
+extern struct nx_code_gate wine_nx_code_gate;
+static inline void pin_dispatch(struct nx_link_table *links)
+{
+    if (!wine_nx_box64_recycle_enabled) return;
+    unsigned generation = wine_nx_box64_pin();
+    if (links && links->generation != generation)
+    {
+        /* A recycled RX address can match a previous cell value (ABA). */
+        if (links->generation + 1 != generation || !wine_nx_code_gate.swept_size)
+            memset(links->entries, 0, sizeof(links->entries));
+        else
+            for (unsigned i = 0; i < NX_LINK_COUNT; ++i)
+                for (unsigned way = 0; way < 2; ++way) {
+                    struct nx_link_entry *e = &links->entries[i][way];
+                    if (nx_swept(&wine_nx_code_gate, links->generation, e->target))
+                        *e = (struct nx_link_entry){0};
+                }
+        links->generation = generation;
+    }
+}
+#endif
 struct nx_engine
 {
     x64emu_t emu;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    struct nx_link_table *links;
+#endif
 #ifdef __SWITCH__
     jmp_buf escape;
 #else
@@ -53,6 +85,9 @@ struct nx_engine
     ULONG_PTR fs_base, gs_base, completion, address_limit;
     ULONG_PTR code_page; /* page of the last checked instruction fetch; 1 = none */
     ULONGLONG remaining, executed;
+#ifdef __SWITCH2__
+    unsigned int dispatch_count;
+#endif
     NTSTATUS status;
     ULONG_PTR fault_address;
     ULONG fault_access;
@@ -65,6 +100,96 @@ struct nx_engine
     unsigned int native_fpcr;       /* the host's FPCR, restored for unix calls */
     int context_replaced;           /* a unix call in EmuRun replaced the context */
 };
+
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+_Static_assert(offsetof(struct nx_engine,links)==sizeof(x64emu_t) &&
+               sizeof(x64emu_t)%8==0 && sizeof(x64emu_t)<32768, "Box64 link pointer offset");
+int wine_nx_box64_links_enabled;
+unsigned long long wine_nx_box64_link_hits, wine_nx_box64_return_hits;
+extern uintptr_t getJumpTableAddress64(uintptr_t);
+
+/* The limit bounds concurrent owners, not the number of threads a game
+ * can start. Only an exiting Wine worker or final teardown relinquishes a
+ * table. No target may be used before this thread synchronizes its I-cache. */
+enum { NX_LINK_TABLES = 128 };
+struct nx_link_slot {
+    unsigned busy;
+    struct nx_link_table *table;
+};
+static struct nx_link_slot link_slots[NX_LINK_TABLES];
+static __thread struct nx_link_slot *owned_links[2];
+static __thread unsigned retry_links[2];
+unsigned wine_nx_link_active, wine_nx_link_reuses, wine_nx_link_fallbacks;
+
+static struct nx_link_table *thread_links(int is32bits)
+{
+    unsigned mode = !!is32bits;
+    if (owned_links[mode]) return owned_links[mode]->table;
+    if (retry_links[mode]) { --retry_links[mode]; return NULL; }
+
+    for (unsigned i = 0; i < NX_LINK_TABLES; ++i)
+    {
+        struct nx_link_slot *slot = &link_slots[i];
+        unsigned expected = 0;
+        if (__atomic_load_n(&slot->busy, __ATOMIC_RELAXED) ||
+            !__atomic_compare_exchange_n(&slot->busy, &expected, 1, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        if (slot->table)
+        {
+            memset(slot->table, 0, sizeof(*slot->table));
+            __atomic_add_fetch(&wine_nx_link_reuses, 1, __ATOMIC_RELAXED);
+        }
+        else if (!(slot->table = calloc(1, sizeof(*slot->table))))
+        {
+            __atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+            break;
+        }
+        owned_links[mode] = slot;
+        __atomic_add_fetch(&wine_nx_link_active, 1, __ATOMIC_RELAXED);
+        return slot->table;
+    }
+    /* Retain dispatcher execution while full. Retry after 255 outer runs. */
+    retry_links[mode] = 255;
+    __atomic_add_fetch(&wine_nx_link_fallbacks, 1, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+void wine_nx_box64_release_links(void)
+{
+    if (wine_nx_box64_recycle_enabled) wine_nx_box64_abandon_code();
+    for (unsigned mode = 0; mode < 2; ++mode)
+    {
+        struct nx_link_slot *slot = owned_links[mode];
+        retry_links[mode] = 0;
+        if (!slot) continue;
+        struct nx_link_table *table = slot->table;
+        __atomic_add_fetch(&wine_nx_box64_link_hits, table->pending_hits, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&wine_nx_box64_return_hits, table->pending_returns, __ATOMIC_RELAXED);
+        owned_links[mode] = NULL;
+        __atomic_sub_fetch(&wine_nx_link_active, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+    }
+}
+
+void wine_nx_box64_free_links(void)
+{
+    /* Manual quit can bypass normal thread exit. All workers are joined. */
+    wine_nx_box64_release_links();
+    for (unsigned i = 0; i < NX_LINK_TABLES; ++i)
+    {
+        free(link_slots[i].table);
+        link_slots[i] = (struct nx_link_slot){0};
+    }
+    wine_nx_link_active = wine_nx_link_reuses = wine_nx_link_fallbacks = 0;
+}
+
+void wine_nx_box64_learn(x64emu_t *emu, uintptr_t pc, void *target)
+{
+    struct nx_engine *engine=(struct nx_engine *)emu;
+    if (engine->links)
+        nx_link_record(engine->links,pc,(uintptr_t)target,(uintptr_t *)getJumpTableAddress64(pc));
+}
+#endif
 
 static __thread struct nx_engine *active_engine;
 /* A run's engine. Allocating and freeing one per run cost Direct3D's command
@@ -278,6 +403,10 @@ BOOL wine_nx_box64_handle_fault( ULONG_PTR address, ULONG access, const ARM64_NT
  * while active_engine points at the engine holding the mutex. */
 /* For [PROGRESS]: how often the dynarec's global translator lock was taken. */
 unsigned int wine_nx_box64_translator_locks;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+unsigned long long wine_nx_translate_ns, wine_nx_translator_wait_ns;
+static __thread uint64_t translation_start, previous_phase;
+#endif
 
 int wine_nx_box64_mutex_lock( pthread_mutex_t *mutex )
 {
@@ -287,7 +416,19 @@ int wine_nx_box64_mutex_lock( pthread_mutex_t *mutex )
     if (mutex == &core_context.mutex_dyndump)
         __atomic_add_fetch( &wine_nx_box64_translator_locks, 1, __ATOMIC_RELAXED );
 #endif
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    uint64_t before = mutex == &core_context.mutex_dyndump ? armGetSystemTick() : 0;
+    if (before) previous_phase = game_push(GT_LOCK, 0);
+#endif
     ret = pthread_mutex_lock( mutex );
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    if (before && ret) game_pop(previous_phase);
+    if (before && !ret) {
+        if (nx_game_owner) game_set(GT_TRANSLATE, 0);
+        translation_start = armGetSystemTick();
+        __atomic_add_fetch(&wine_nx_translator_wait_ns, armTicksToNs(translation_start-before), __ATOMIC_RELAXED);
+    }
+#endif
     if (!ret && active_engine) active_engine->held_mutex = mutex;
     return ret;
 }
@@ -303,11 +444,45 @@ int wine_nx_box64_holds_translator_lock(void)
 
 int wine_nx_box64_mutex_unlock( pthread_mutex_t *mutex )
 {
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    if (mutex == &core_context.mutex_dyndump && translation_start) {
+        __atomic_add_fetch(&wine_nx_translate_ns, armTicksToNs(armGetSystemTick()-translation_start), __ATOMIC_RELAXED);
+        translation_start = 0;
+        game_pop(previous_phase);
+    }
+#endif
     int ret = pthread_mutex_unlock( mutex );
     if (!ret && active_engine && active_engine->held_mutex == mutex)
         active_engine->held_mutex = NULL;
     return ret;
 }
+
+#ifdef __SWITCH2__
+#include "kaihen_jit.h"
+/* The instruction hook already charged the first instruction and checked the
+ * page and native gates. Fragments never cross that page or contain branches. */
+int wine_nx_try_fragment( x64emu_t *emu, uintptr_t pc )
+{
+    struct nx_engine *engine = (struct nx_engine *)emu;
+    uintptr_t next;
+    uint32_t flags;
+    unsigned int count;
+    if (engine->completion || engine->dynarec) return 0;
+    _Static_assert(sizeof(emu->regs[0]) == 8 && sizeof(emu->xmm[0]) == 16, "JIT register layout");
+    count = nx_jit_chain( pc, emu->xmm, emu->regs, engine->address_limit, engine->remaining + 1, &next, &flags );
+    if (!count) return 0;
+    engine->remaining -= count - 1;
+    engine->executed += count - 1;
+    emu->old_ip = pc;
+    if (flags != UINT32_MAX)
+    {
+        emu->eflags.x64 = (emu->eflags.x64 & ~UINT64_C(0x8d5)) | flags;
+        emu->df = d_none;
+    }
+    emu->ip.q[0] = next;
+    return 1;
+}
+#endif
 
 /* Hook added to a generated copy of the pinned interpreter. Called before each
  * main instruction, including before any guest gate bytes are fetched. */
@@ -333,8 +508,17 @@ int wine_nx_box64_before_instruction( x64emu_t *emu, uintptr_t pc )
         if (engine->dynarec) stop_engine( emu, STATUS_SUCCESS );
         return 1;
     }
-    if (!engine->remaining) stop_engine( emu, STATUS_TIMEOUT );
-    CheckExec( emu, pc );
+    if (!engine->remaining)
+    {
+#ifdef __SWITCH2__
+        extern void nx_crash_sample( uint64_t rip ) __attribute__((weak));
+        if (nx_crash_sample) nx_crash_sample( pc );
+#endif
+        stop_engine( emu, STATUS_TIMEOUT );
+    }
+    /* The address and native gate were checked above. The prefix scan
+     * fetches byte zero through fetch_code_byte, including its page check,
+     * so repeating CheckExec here costs a second native lookup per instruction. */
     /* Reject state families not represented by this initial adapter before
      * executing them, including when an instruction has legacy prefixes. */
     for (prefix = 0; prefix < 15; ++prefix)
@@ -453,6 +637,12 @@ void my_cpuid( x64emu_t *emu )
         regs[0] = WINEBOX64_CPUID_SIGNATURE;
         regs[1] = (1u << 16) | (8u << 8); /* one logical CPU, 64-byte CLFLUSH line */
         regs[2] = WINEBOX64_CPUID_ECX;
+#ifdef __SWITCH2__
+        /* The AMD64 interpreter implements all six legacy AES-NI operations
+         * in x64run660f.c using XMM state. Keep the dynarec and i386 CPU
+         * models unchanged. This bit describes guest instructions only. */
+        if (!engine->is32bits && !engine->dynarec) regs[2] |= 1u << 25;
+#endif
         regs[3] = WINEBOX64_CPUID_EDX;
         break;
     case 0x80000000:
@@ -741,6 +931,10 @@ static BOOL inline_unix_call( struct nx_engine *engine )
     return TRUE;
 }
 
+#ifdef __SWITCH2__
+#include "box64_memops.h"
+#endif
+
 /* Called by Box64's EmuRun (Box64Core.cmake) before it looks up a block. A
  * unix call the host takes is made there; other gates and the completion
  * address end the run, as the interpreter hook would, without a failed lookup
@@ -750,7 +944,63 @@ int wine_nx_box64_stop_at( x64emu_t *emu, uintptr_t pc )
     struct nx_engine *engine = (struct nx_engine *)emu;
 
     if (!engine->dynarec) return 0;
-    if (!engine->is32bits) return amd64_stop_address( engine, pc );
+#ifdef __SWITCH2__
+    /* The native prolog has returned and the next DB lookup has not
+     * started. A nested run still has its caller's outer pin. */
+    if (wine_nx_box64_recycle_enabled &&
+        (__atomic_load_n(&wine_nx_code_gate.state, __ATOMIC_RELAXED) & NX_DRAIN))
+    {
+        wine_nx_box64_unpin();
+        pin_dispatch(engine->links);
+    }
+    /* DynaRun does not charge the interpreter's per-instruction budget.
+     * Yield at block boundaries for quit polling and for backend failover.
+     * Leave the current RIP intact for the next Wine execution slice. */
+    extern unsigned int wine_nx_box64_publish_error;
+    if (engine->links)
+    {
+        unsigned hits = engine->links->granted - engine->links->remaining;
+        if (hits) {
+            /* Publish diagnostics in batches. Budget and quit checks still
+             * run for every dispatch, without bouncing shared cache lines. */
+            struct nx_link_table *links = engine->links;
+            links->pending_hits += hits;
+            links->pending_returns += links->returns;
+            links->returns = 0;
+            if (links->pending_hits >= 1024) {
+                __atomic_add_fetch(&wine_nx_box64_link_hits, links->pending_hits, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&wine_nx_box64_return_hits, links->pending_returns, __ATOMIC_RELAXED);
+                links->pending_hits = links->pending_returns = 0;
+            }
+            engine->dispatch_count += hits;
+        }
+        if (hits || engine->dispatch_count + 1 + engine->links->remaining > NX_DISPATCH_LIMIT)
+            nx_link_refill(engine->links, engine->dispatch_count + 1, NX_LINK_BUDGET);
+    }
+    if (__atomic_load_n(&wine_nx_box64_publish_error, __ATOMIC_ACQUIRE) ||
+        ++engine->dispatch_count >= NX_DISPATCH_LIMIT)
+    {
+        extern void nx_crash_sample(uint64_t rip) __attribute__((weak));
+        if (nx_crash_sample) nx_crash_sample(pc);
+        engine->status = STATUS_TIMEOUT;
+        return 1;
+    }
+#endif
+    if (!engine->is32bits) {
+        int stop = amd64_stop_address( engine, pc );
+#ifdef __SWITCH2__
+        if (stop && (mem_inline(engine,pc) || leaf_inline(engine,pc)
+#ifdef WINE_NX_VULKAN
+                     || vk_inline(engine,pc)
+#endif
+                     )) {
+            game_pc(emu->ip.q[0]);
+            return 0;
+        }
+        if (!stop) game_pc(pc);
+#endif
+        return stop;
+    }
     if (pc == engine->gates->unix_call && engine->host->unix_call) return !inline_unix_call( engine );
     return pc == engine->gates->syscall || pc == engine->gates->unix_call ||
            (engine->completion && pc == engine->completion);
@@ -820,6 +1070,13 @@ NTSTATUS wine_nx_box64_run( I386_CONTEXT *context, ULONG fs_base,
     wine_nx_box64_dynarec_add_gate( gates->syscall );
     wine_nx_box64_dynarec_add_gate( gates->unix_call );
     wine_nx_box64_dynarec_add_stop( completion_pc );
+#ifdef __SWITCH2__
+    /* The WOW64 gates have been registered before any target can be learned.
+     * Nested callbacks and explicit completion PCs use checked dispatch. */
+    if (use_dynarec && wine_nx_box64_links_enabled && !completion_pc && !previous &&
+        !(context->EFlags & 0x100) && (engine->links = thread_links(1)))
+        nx_link_refill(engine->links, 0, NX_LINK_BUDGET);
+#endif
 #endif
     for (;;)
     {
@@ -831,6 +1088,9 @@ NTSTATUS wine_nx_box64_run( I386_CONTEXT *context, ULONG fs_base,
         fegetenv( &native_fenv );
 #ifdef WINE_NX_BOX64_DYNAREC
         engine->native_fpcr = __builtin_aarch64_get_fpcr();
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+        if (use_dynarec) pin_dispatch(engine->links);
 #endif
         active_engine = engine;
 #ifdef __SWITCH__
@@ -852,6 +1112,10 @@ NTSTATUS wine_nx_box64_run( I386_CONTEXT *context, ULONG fs_base,
             pthread_mutex_unlock( engine->held_mutex );
             engine->held_mutex = NULL;
         }
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+        /* Both normal returns and longjmp recovery have unwound native RETs. */
+        if (use_dynarec && wine_nx_box64_recycle_enabled) wine_nx_box64_unpin();
+#endif
         fesetenv( &native_fenv );
 #ifdef WINE_NX_BOX64_DYNAREC
         if (engine->context_replaced)
@@ -928,6 +1192,13 @@ NTSTATUS wine_nx_box64_run_amd64( AMD64_CONTEXT *context, ULONG_PTR gs_base,
     reset_fpu( &engine->emu );
 #ifdef WINE_NX_BOX64_DYNAREC
     use_dynarec = wine_nx_box64_dynarec_init();
+#ifdef __SWITCH2__
+    /* Keep callback completion gates, nested engines and single stepping
+     * on the existing dispatcher. Fail closed if a table cannot be obtained. */
+    if (use_dynarec && wine_nx_box64_links_enabled && !completion && !previous &&
+        !(context->EFlags & 0x100) && (engine->links = thread_links(0)))
+        nx_link_refill(engine->links, 0, NX_LINK_BUDGET);
+#endif
     if (completion) wine_nx_box64_invalidate( completion, 1, 1 );
 #endif
     status = import_context_amd64( engine, context );
@@ -940,6 +1211,9 @@ NTSTATUS wine_nx_box64_run_amd64( AMD64_CONTEXT *context, ULONG_PTR gs_base,
         fegetenv( &native_fenv );
 #ifdef WINE_NX_BOX64_DYNAREC
         engine->native_fpcr = __builtin_aarch64_get_fpcr();
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+        if (use_dynarec) pin_dispatch(engine->links);
 #endif
         active_engine = engine;
 #ifdef __SWITCH__
@@ -961,6 +1235,10 @@ NTSTATUS wine_nx_box64_run_amd64( AMD64_CONTEXT *context, ULONG_PTR gs_base,
             pthread_mutex_unlock( engine->held_mutex );
             engine->held_mutex = NULL;
         }
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+        /* Both normal returns and longjmp recovery have unwound native RETs. */
+        if (use_dynarec && wine_nx_box64_recycle_enabled) wine_nx_box64_unpin();
+#endif
         fesetenv( &native_fenv );
         status = export_context_amd64( engine, context );
         memcpy( state->mmx, engine->emu.mmx, sizeof(state->mmx) );

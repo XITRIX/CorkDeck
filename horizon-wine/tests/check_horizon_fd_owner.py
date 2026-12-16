@@ -23,7 +23,8 @@ def block(signature):
 
 message = block('struct horizon_fd_message\n')
 queue = block('struct horizon_fd_queue\n')
-push = block('static void horizon_fd_queue_push( struct horizon_fd_queue *queue')
+push = block('static int horizon_fd_queue_push( struct horizon_fd_queue *queue')
+transfer = block('static int horizon_fd_queue_try_dup(')
 pop = block('static int horizon_fd_queue_pop( struct horizon_fd_queue *queue')
 fixture = r'''
 #include <assert.h>
@@ -31,20 +32,38 @@ fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
 #define horizon_cond_wait_quit pthread_cond_wait
-''' + message + queue + push + pop + r'''
+static int fail_dup;
+static int mock_dup(int fd) {
+    if (fail_dup) {if (fail_dup>0) errno=fail_dup; return -1;}
+    return dup(fd);
+}
+#define dup mock_dup
+''' + message + queue + push + transfer + pop + r'''
+#undef dup
 #define CLIENTS 24
 #define ROUNDS 400
 static struct horizon_fd_queue queue = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, NULL };
 static char owners[CLIENTS];
-static pthread_barrier_t barrier;
+/* One-shot start gate also works on macOS, which lacks pthread_barrier_t. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static unsigned arrived;
+static void wait_start(void)
+{
+    pthread_mutex_lock(&gate);
+    if (++arrived == 2*CLIENTS) pthread_cond_broadcast(&ready);
+    while (arrived < 2*CLIENTS) pthread_cond_wait(&ready, &gate);
+    pthread_mutex_unlock(&gate);
+}
 
 /* A client sends two descriptors, as a starting thread does; its values name it. */
 static void *client( void *arg )
 {
     int id = (int)(long)arg, round;
 
-    pthread_barrier_wait( &barrier );
+    wait_start();
     for (round = 0; round < ROUNDS; round++)
     {
         horizon_fd_queue_push( &queue, id * 100000 + round * 2, 0, &owners[id] );
@@ -59,7 +78,7 @@ static void *server( void *arg )
 {
     int id = (int)(long)arg, round;
 
-    pthread_barrier_wait( &barrier );
+    wait_start();
     for (round = 0; round < ROUNDS; round++)
     {
         unsigned int handle;
@@ -78,6 +97,22 @@ int main(void)
     unsigned int handle = 0;
     long i;
 
+    int pair[2];
+    assert(!pipe(pair));
+    fail_dup=EMFILE;
+    assert(horizon_fd_queue_try_dup(&queue,pair[0],42,NULL)==EMFILE);
+    fail_dup=-1;
+    errno=EBADF;
+    assert(horizon_fd_queue_try_dup(&queue,pair[0],42,NULL)==EMFILE);
+    fail_dup=EBADF;
+    assert(horizon_fd_queue_try_dup(&queue,pair[0],42,NULL)==EBADF);
+    assert(!queue.head && !queue.tail);
+    fail_dup=0;
+    assert(!horizon_fd_queue_try_dup(&queue,pair[0],43,NULL));
+    int copy=horizon_fd_queue_pop(&queue,&handle,NULL);
+    assert(copy>=0 && copy!=pair[0] && handle==43);
+    close(copy); close(pair[0]); close(pair[1]);
+
     /* Without owners the queue is first in, first out, as it always was. */
     horizon_fd_queue_push( &queue, 11, 5, NULL );
     horizon_fd_queue_push( &queue, 12, 6, NULL );
@@ -92,7 +127,7 @@ int main(void)
     assert( horizon_fd_queue_pop( &queue, &handle, &owners[1] ) == 21 );
     assert( !queue.head && !queue.tail );
 
-    pthread_barrier_init( &barrier, NULL, 2 * CLIENTS );
+
     for (i = 0; i < CLIENTS; i++)
     {
         assert( !pthread_create( &servers[i], NULL, server, (void *)i ) );

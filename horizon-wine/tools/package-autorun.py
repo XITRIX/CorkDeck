@@ -23,9 +23,6 @@ import sys
 horizon_wine = Path(__file__).resolve().parents[1]
 root = horizon_wine.parent
 tools = horizon_wine / 'tools'
-build = horizon_wine / 'build-autorun'
-stage_root = build / 'sd-card'
-stage = stage_root / 'switch/wine'
 marker = re.search(r'nx-wow64-dynarec-(\d+)', (horizon_wine / 'source/runtime.c').read_text()).group(1)
 toolchain = Path(os.environ.get('WINE_NX_LLVM_MINGW',
                  horizon_wine / 'toolchains/llvm-mingw-20260505-ucrt-macos-universal')) / 'bin'
@@ -37,9 +34,19 @@ parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 parser.add_argument('--amd64', type=Path,
                     default=Path(os.environ.get('WINE_NX_AMD64_PACKAGE', default_amd64)))
 parser.add_argument('--x86', action='store_true', help='ship the x86-only runtime instead of the AMD64 one')
+parser.add_argument('--switch2-build', type=Path, help='package the native Switch 2 NRO from this build directory')
 parser.add_argument('--dlls', type=Path, default=root / 'horizon-dlls/switch/wine',
                     help="the DLL repository's card tree, to check the package against")
 args = parser.parse_args()
+if args.x86 and args.switch2_build:
+    parser.error('--x86 and --switch2-build select different runtimes')
+build = args.switch2_build.resolve() if args.switch2_build else horizon_wine / 'build-autorun'
+stage_root = build / 'sd-card'
+stage = stage_root / 'switch/wine'
+switch2_nro = build / 'wine-nx-runtime.nro'
+if args.switch2_build and (not switch2_nro.is_file() or
+                           b'[INIT] OunceVK OpenGL and Vulkan' not in switch2_nro.read_bytes()):
+    parser.error('No CorkDeck Switch 2 NRO found in the build directory')
 
 
 def compile_setup(source, output, *libs):
@@ -51,10 +58,25 @@ def compile_setup(source, output, *libs):
                    check=True)
 
 
+def archive_package(archive, *verify_options):
+    subprocess.run([sys.executable, str(tools / 'verify-package.py'), str(stage), '--dlls', str(args.dlls),
+                    *verify_options], check=True)
+    with ZipFile(archive, 'w', ZIP_DEFLATED) as z:
+        for path in sorted(stage.rglob('*')):
+            if path.is_file() and path.name != '.DS_Store' and path.suffix != '.log':
+                z.write(path, path.relative_to(stage_root))
+            elif path.is_dir() and not any(path.iterdir()):
+                z.write(path, path.relative_to(stage_root))
+    with ZipFile(archive) as z:
+        assert z.testzip() is None
+        files = len(z.infolist())
+    print(f'{archive} ({archive.stat().st_size / 2**20:.1f} MiB, {files} files)')
+
+
 # --- What Wine reads beside the runtime --------------------------------------
 
 assert (root / 'nls/locale.nls').is_file(), 'Wine locale.nls is required for a complete installation'
-shutil.rmtree(build, ignore_errors=True)
+shutil.rmtree(stage_root if args.switch2_build else build, ignore_errors=True)
 stage.mkdir(parents=True)
 for nls in (root / 'nls').glob('*.nls'):
     (stage / 'share/wine/nls').mkdir(parents=True, exist_ok=True)
@@ -92,6 +114,24 @@ for arch in ('i686', 'x86_64'):
                     '-Wl,--dynamicbase', '-o', str(output), str(tools / 'autorun_prereq_probe.c'),
                     '-ladvapi32', '-lkernel32', '-lntdll'], check=True)
 compile_setup(tools / 'autorun_setup.c', drive / 'windows/autorun-setup.exe', '-lole32', '-ladvapi32')
+
+if args.switch2_build:
+    version_header = (horizon_wine / 'source/app/app_version.h').read_text()
+    version = re.search(r'^#define CORKDECK_VERSION "([^"]+)"', version_header, re.M).group(1)
+    devkit = Path(os.environ.get('DEVKITPRO', '/opt/devkitpro'))
+    shutil.copy2(switch2_nro, stage / switch2_nro.name)
+    shutil.copy2(build / 'licenses/FFmpeg-LGPL-2.1.txt', licenses)
+    shutil.copytree(devkit / 'libounce/licenses', licenses, dirs_exist_ok=True)
+    shutil.copytree(devkit / 'portlibs/switch2/share/licenses/ouncevk', licenses / 'OunceVK')
+    shutil.copy2(horizon_wine / 'assets/steamworks/COPYING.LESSER', licenses / 'Steamworks-LGPL.txt')
+    (stage / 'README.txt').write_text(f'''CorkDeck {version} for Switch 2 kaiHEN
+
+Merge the switch directory into the SD card and open wine-nx-runtime.nro from
+HBMenu. Download the Windows components from Maintenance > Windows components.
+The launcher and Windows games require validation on a physical Switch 2.
+''')
+    archive_package(build / f'CorkDeck-{version}-Switch2-kaiHEN.zip', '--switch2')
+    sys.exit(0)
 
 # WarCraft III: the game is the player's to copy into its folder; the setup
 # writes its settings into the card's registry.
@@ -403,18 +443,4 @@ if args.x86:
 else:
     assert args.amd64.is_file(), f'{args.amd64} is missing; run build-amd64-components.sh, or pass --x86'
     print(f'AMD64 runtime build {merge_amd64(args.amd64, stage_root)} merged')
-subprocess.run([sys.executable, str(tools / 'verify-package.py'), str(stage), '--dlls', str(args.dlls)],
-               check=True)
-
-archive = build / f'autorun-{marker}.zip'
-with ZipFile(archive, 'w', ZIP_DEFLATED) as z:
-    for f in sorted(stage.rglob('*')):
-        if f.is_file() and f.name != '.DS_Store' and f.suffix != '.log':
-            z.write(f, f.relative_to(stage_root))
-        # Empty folders are places to copy a game into, such as drive_c/WarCraft III.
-        elif f.is_dir() and not any(f.iterdir()):
-            z.write(f, f.relative_to(stage_root))
-with ZipFile(archive) as z:
-    assert z.testzip() is None
-    files = len(z.infolist())
-print(f'{archive} ({archive.stat().st_size / 2**20:.1f} MiB, {files} files)')
+archive_package(build / f'autorun-{marker}.zip')

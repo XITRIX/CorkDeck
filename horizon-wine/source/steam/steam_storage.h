@@ -2,6 +2,11 @@
 #define AUTORUN_STEAM_STORAGE_H
 #include <stdint.h>
 /* AppID is the stable identity; display names are only filesystem components. */
+/* Resolve the registered directory even during the marker rename. */
+int steam_storage_update_directory(const char *root,uint32_t app,char out[512]);
+#define STEAM_UPDATE_LOCK ".corkdeck-update-incomplete"
+int steam_update_blocked(const char *root,const char *target);
+int steam_update_recover(const char *root);
 int steam_storage_directory(const char *root,uint32_t app,char out[512]);
 int steam_storage_pending(const char *root,uint32_t app,char original[512]);
 int steam_storage_plan(const char *root,uint32_t app,const char *title,char out[1024]);

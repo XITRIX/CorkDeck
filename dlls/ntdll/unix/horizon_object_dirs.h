@@ -11,12 +11,14 @@
 #define __WINE_HORIZON_OBJECT_DIRS_H
 
 #include <string.h>
+#include "horizon_runtime_paths.h"
 
 enum horizon_object_dir
 {
     HORIZON_OBJECT_DIR_NONE,
     HORIZON_OBJECT_DIR_DOS_DEVICES,   /* \??, \DosDevices, \GLOBAL?? */
-    HORIZON_OBJECT_DIR_NAMED_OBJECTS  /* \BaseNamedObjects, \Sessions\<n>\BaseNamedObjects */
+    HORIZON_OBJECT_DIR_NAMED_OBJECTS, /* session-local BaseNamedObjects */
+    HORIZON_OBJECT_DIR_GLOBAL_NAMED_OBJECTS
 };
 
 #define HORIZON_OBJECT_DIR_STATUS_SUCCESS         0x00000000u
@@ -52,34 +54,92 @@ static inline int horizon_object_dir_path_is( const unsigned char *name, unsigne
     return pos == len;
 }
 
-static inline int horizon_object_dir_from_path( const unsigned char *name, unsigned int len )
+/* Local is relative to the containing directory. Global always refers to
+ * the root BaseNamedObjects directory, as in server/directory.c. */
+static inline int horizon_named_subdir( int dir, const unsigned char *name, unsigned int len )
+{
+    if (dir != HORIZON_OBJECT_DIR_NAMED_OBJECTS && dir != HORIZON_OBJECT_DIR_GLOBAL_NAMED_OBJECTS)
+        return HORIZON_OBJECT_DIR_NONE;
+    if (horizon_object_dir_path_is( name, len, "Local" )) return dir;
+    if (horizon_object_dir_path_is( name, len, "Global" )) return HORIZON_OBJECT_DIR_GLOBAL_NAMED_OBJECTS;
+    return HORIZON_OBJECT_DIR_NONE;
+}
+
+static inline int horizon_object_dir_base( const unsigned char *name, unsigned int len )
 {
     if (horizon_object_dir_path_is( name, len, "\\??" ) ||
         horizon_object_dir_path_is( name, len, "\\DosDevices" ) ||
         horizon_object_dir_path_is( name, len, "\\GLOBAL??" ))
         return HORIZON_OBJECT_DIR_DOS_DEVICES;
+#ifdef __SWITCH2__
+    /* The Horizon server creates the process in session 1. */
+    if (horizon_object_dir_path_is( name, len, "\\BaseNamedObjects" ) ||
+        horizon_object_dir_path_is( name, len, "\\Sessions\\0\\BaseNamedObjects" ))
+        return HORIZON_OBJECT_DIR_GLOBAL_NAMED_OBJECTS;
+    if (horizon_object_dir_path_is( name, len, "\\Sessions\\1\\BaseNamedObjects" ))
+#else
     if (horizon_object_dir_path_is( name, len, "\\BaseNamedObjects" ) ||
         horizon_object_dir_path_is( name, len, "\\Sessions\\#\\BaseNamedObjects" ))
+#endif
         return HORIZON_OBJECT_DIR_NAMED_OBJECTS;
     return HORIZON_OBJECT_DIR_NONE;
+}
+
+static inline int horizon_object_dir_from_path( const unsigned char *name, unsigned int len )
+{
+    int dir = horizon_object_dir_base( name, len );
+#ifdef __SWITCH2__
+    if (!dir && !(len & 1))
+    {
+        unsigned int pos = len;
+        while (pos && (name[pos - 2] != '\\' || name[pos - 1])) pos -= 2;
+        if (!pos) return HORIZON_OBJECT_DIR_NONE;
+        dir = horizon_object_dir_base( name, pos - 2 );
+        if (dir == HORIZON_OBJECT_DIR_DOS_DEVICES && horizon_object_dir_path_is( name + pos, len - pos, "Global" ))
+            return dir;
+        return horizon_named_subdir( dir, name + pos, len - pos );
+    }
+#endif
+    return dir;
 }
 
 struct horizon_object_dir_entry
 {
     const char *name;
     const char *type;
+    const char *target;
 };
 
 static const struct horizon_object_dir_entry horizon_object_dir_dos_devices[] =
 {
-    { "C:", "SymbolicLink" },
-    { "D:", "SymbolicLink" },
-    { "E:", "SymbolicLink" },
-    { "F:", "SymbolicLink" },
-    { "G:", "SymbolicLink" },
-    { "H:", "SymbolicLink" },
-    { "Z:", "SymbolicLink" },
+    /* file.c strips unix_prefixW before passing a native path to devoptab. */
+    { "C:", "SymbolicLink", "\\??\\unix" WINE_NX_RUNTIME_DRIVE_C },
+    { "D:", "SymbolicLink", "\\??\\unixums0:" },
+    { "E:", "SymbolicLink", "\\??\\unixums1:" },
+    { "F:", "SymbolicLink", "\\??\\unixums2:" },
+    { "G:", "SymbolicLink", "\\??\\unixums3:" },
+    { "H:", "SymbolicLink", "\\??\\unixums4:" },
+    { "Z:", "SymbolicLink", "\\??\\unixsdmc:" },
+#ifdef __SWITCH2__
+    /* server/directory.c creates GLOBALROOT with an empty target. */
+    { "Global", "SymbolicLink", "\\??" },
+    { "GLOBALROOT", "SymbolicLink", "" },
+    { "PIPE", "SymbolicLink", "\\Device\\NamedPipe" },
+#endif
 };
+
+#ifdef __SWITCH2__
+static const struct horizon_object_dir_entry horizon_local_links[] =
+{
+    { "Local", "SymbolicLink", "\\Sessions\\1\\BaseNamedObjects" },
+    { "Global", "SymbolicLink", "\\BaseNamedObjects" },
+};
+static const struct horizon_object_dir_entry horizon_global_links[] =
+{
+    { "Local", "SymbolicLink", "\\BaseNamedObjects" },
+    { "Global", "SymbolicLink", "\\BaseNamedObjects" },
+};
+#endif
 
 /* Writes get_directory_entries records - struct directory_entry (name_len,
  * type_len), then the UTF-16 name and type, padded to 4 bytes - starting at
@@ -101,6 +161,13 @@ static inline unsigned int horizon_object_dir_entries( int dir, unsigned int dri
         entries = horizon_object_dir_dos_devices;
         entry_count = sizeof(horizon_object_dir_dos_devices) / sizeof(horizon_object_dir_dos_devices[0]);
     }
+#ifdef __SWITCH2__
+    else if (dir == HORIZON_OBJECT_DIR_NAMED_OBJECTS || dir == HORIZON_OBJECT_DIR_GLOBAL_NAMED_OBJECTS)
+    {
+        entries = dir == HORIZON_OBJECT_DIR_NAMED_OBJECTS ? horizon_local_links : horizon_global_links;
+        entry_count = sizeof(horizon_local_links) / sizeof(horizon_local_links[0]);
+    }
+#endif
     *count = *total_len = 0;
     for (i = 0; i < entry_count && *count < max_count; i++)
     {
@@ -109,7 +176,8 @@ static inline unsigned int horizon_object_dir_entries( int dir, unsigned int dri
         unsigned int type_len = 2 * (unsigned int)strlen( entry->type );
         unsigned int entry_size = (8 + name_len + type_len + 3) & ~3u;
 
-        if (!(drive_mask & (1u << (entry->name[0] - 'A'))) || ordinal++ < index) continue;
+        if (entry->name[1] == ':' && !(drive_mask & (1u << (entry->name[0] - 'A')))) continue;
+        if (ordinal++ < index) continue;
         *total_len += name_len + type_len;
         if (size + entry_size > reply_max)
         {

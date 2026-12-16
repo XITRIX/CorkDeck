@@ -68,6 +68,11 @@ struct steam_script_places
 int steam_install_script_plan( const char *text, size_t size, const struct steam_script_places *places,
                                struct steam_script_plan *plan );
 
+/* For a locally registered executable, return only the matching install path
+ * and optional language. Pointers in values refer to entries in plan. */
+unsigned steam_local_install_values( const struct steam_script_plan *plan, const char *exe,
+                                     const char *dir, const struct steam_script_op *values[2] );
+
 /* Stands for the script and where it was applied, to tell that it was. */
 uint64_t steam_install_script_mark( const char *text, size_t size, const struct steam_script_places *places );
 

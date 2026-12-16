@@ -608,6 +608,52 @@ struct InetContext
     DWORD  error;
 };
 
+#ifdef WINE_NX_SYNC_CRYPTNET
+/* The caller already waits for every operation. Use a synchronous handle
+ * so a pending WinINet completion cannot outlive the stack buffer or the
+ * event context on timeout. Read through EOF, including short reads. */
+static BOOL CRYPT_DownloadObject(DWORD flags, HINTERNET request,
+ struct InetContext *context, PCRYPT_BLOB_ARRAY object, PCRYPT_RETRIEVE_AUX_INFO aux)
+{
+    BYTE chunk[8192], *data = NULL;
+    DWORD length = 0, capacity = 0, count, error;
+
+    for (;;)
+    {
+        if (!InternetReadFile(request, chunk, sizeof(chunk), &count)) goto failed;
+        if (!count) break;
+        if (count > sizeof(chunk) || count > MAXDWORD - length)
+        {
+            SetLastError(ERROR_INVALID_DATA);
+            goto failed;
+        }
+        if (length + count > capacity)
+        {
+            BYTE *next;
+            capacity = capacity && capacity <= MAXDWORD / 2 ? capacity * 2 : length + count;
+            if (capacity < length + count) capacity = length + count;
+            if (capacity < sizeof(chunk)) capacity = sizeof(chunk);
+            next = data ? CryptMemRealloc(data, capacity) : CryptMemAlloc(capacity);
+            if (!next) goto oom;
+            data = next;
+        }
+        memcpy(data + length, chunk, count);
+        length += count;
+    }
+    if (!(object->rgBlob = CryptMemAlloc(sizeof(*object->rgBlob)))) goto oom;
+    object->rgBlob[0].cbData = length;
+    object->rgBlob[0].pbData = data;
+    object->cBlob = 1;
+    return TRUE;
+oom:
+    SetLastError(ERROR_OUTOFMEMORY);
+failed:
+    error = GetLastError();
+    CryptMemFree(data);
+    SetLastError(error);
+    return FALSE;
+}
+#else
 static struct InetContext *CRYPT_MakeInetContext(DWORD dwTimeout)
 {
     struct InetContext *context = CryptMemAlloc(sizeof(struct InetContext));
@@ -705,6 +751,8 @@ static BOOL CRYPT_DownloadObject(DWORD dwRetrievalFlags, HINTERNET hHttp,
     TRACE("returning %d\n", ret);
     return ret;
 }
+
+#endif
 
 /* Finds the object specified by pszURL in the cache.  If it's not found,
  * creates a new cache entry for the object and writes the object to it.
@@ -881,8 +929,10 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
             HINTERNET hInt, hHost;
             struct InetContext *context = NULL;
 
+#ifndef WINE_NX_SYNC_CRYPTNET
             if (dwTimeout)
                 context = CRYPT_MakeInetContext(dwTimeout);
+#endif
             ret = CRYPT_Connect(&components, context, pCredentials, &hInt,
              &hHost);
             if (ret)
@@ -900,7 +950,8 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                  INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI,
                  (DWORD_PTR)context);
 
-                if (hHttp)
+                if (!hHttp) ret = FALSE;
+                else
                 {
                     if (dwTimeout)
                     {
@@ -910,6 +961,11 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                         InternetSetOptionW(hHttp, INTERNET_OPTION_SEND_TIMEOUT,
                          &dwTimeout, sizeof(dwTimeout));
                     }
+#ifdef WINE_NX_SYNC_CRYPTNET
+                    if (dwTimeout)
+                        InternetSetOptionW(hHttp, INTERNET_OPTION_CONNECT_TIMEOUT, &dwTimeout, sizeof(dwTimeout));
+                    ret = HttpSendRequestW(hHttp, NULL, 0, NULL, 0);
+#else
                     ret = HttpSendRequestExW(hHttp, NULL, NULL, 0,
                      (DWORD_PTR)context);
                     if (!ret && GetLastError() == ERROR_IO_PENDING)
@@ -930,6 +986,7 @@ static BOOL WINAPI HTTP_RetrieveEncodedObjectW(LPCWSTR pszURL,
                         else
                             ret = TRUE;
                     }
+#endif
                     if (ret)
                         ret = CRYPT_DownloadObject(dwRetrievalFlags, hHttp,
                          context, pObject, pAuxInfo);

@@ -25,8 +25,8 @@ static int service(struct steam_backend *b, enum steam_service type,
   }
   return 1;
 }
-int steam_backend_app(struct steam_backend *b, uint32_t id,
-                      struct steam_app *out) {
+static int request_app(struct steam_backend *b, uint32_t id, struct steam_app *out,
+                       const uint32_t *wanted, size_t count) {
   unsigned char body[128], app[64];
   struct steam_wire_writer w = {body, sizeof(body), 0, 0},
                            a = {app, sizeof(app), 0, 0};
@@ -118,14 +118,81 @@ int steam_backend_app(struct steam_backend *b, uint32_t id,
           b->error = 3002;
           return 0;
         }
-        if (!kv || !steam_app_parse_language(kv, size, id, b->language[0] ? b->language : "english", out))
-          return 0;
+        const char *language = b->language[0] ? b->language : "english";
+        if (!kv) return 0;
+        if (wanted) {
+          if (!steam_app_parse_source(kv, size, id, wanted, count, out)) return 0;
+        } else if (!steam_app_parse_language(kv, size, id, language, out)) return 0;
         b->error = 0;
         return 1;
       }
     }
   return 0;
 }
+int steam_backend_app(struct steam_backend *b, uint32_t id, struct steam_app *out) {
+  return request_app(b, id, out, NULL, 0);
+}
+
+/* Follow depotfromapp by depot ID, as in DepotDownloader GetSteam3DepotManifest.
+ * Keep the original selection, order, and license source. Group sibling requests
+ * and bound redirects per depot without recursive CM calls on the worker stack. */
+int steam_backend_resolve_depots(struct steam_backend *b, struct steam_app *app) {
+  enum { MAX_SOURCES = 8 };
+  uint32_t history[STEAM_DEPOT_LIMIT][MAX_SOURCES], pending[STEAM_DEPOT_LIMIT];
+  unsigned int depth[STEAM_DEPOT_LIMIT] = {0};
+  uint32_t wanted[STEAM_DEPOT_LIMIT];
+  size_t indices[STEAM_DEPOT_LIMIT], i, j;
+  struct steam_app source;
+  uint64_t total = 0;
+
+  b->error = 3002;
+  if (!app->id || app->count > STEAM_DEPOT_LIMIT) return 0;
+  for (i = 0; i < app->count; ++i) {
+    const struct steam_depot *d = &app->depots[i];
+    if (!d->manifest && (!d->source_app || d->has_manifests)) return 0;
+    pending[i] = d->manifest ? 0 : d->source_app;
+  }
+  for (;;) {
+    uint32_t id;
+    size_t count = 0;
+    for (i = 0; i < app->count && !pending[i]; ++i) {}
+    if (i == app->count) break;
+    id = pending[i];
+    if (id == app->id) return 0;
+    for (; i < app->count; ++i) {
+      if (pending[i] != id) continue;
+      if (depth[i] == MAX_SOURCES) return 0;
+      for (j = 0; j < depth[i]; ++j)
+        if (history[i][j] == id) return 0;
+      history[i][depth[i]++] = id;
+      indices[count] = i;
+      wanted[count++] = app->depots[i].id;
+    }
+    if (!request_app(b, id, &source, wanted, count)) return 0;
+    b->error = 3002;
+    for (j = 0; j < count; ++j) {
+      const struct steam_depot *src = &source.depots[j];
+      i = indices[j];
+      if (!src->manifest) {
+        if (src->has_manifests || !src->source_app) return 0;
+        pending[i] = src->source_app;
+      } else {
+        app->depots[i].manifest = src->manifest;
+        app->depots[i].size = src->size;
+        pending[i] = 0;
+      }
+    }
+  }
+  for (i = 0; i < app->count; ++i) {
+    if (app->depots[i].optional) continue;
+    if (app->depots[i].size > UINT64_MAX - total) return 0;
+    total += app->depots[i].size;
+  }
+  app->total_size = total;
+  b->error = 0;
+  return 1;
+}
+
 int steam_backend_depot(struct steam_backend *b, uint32_t app,
                         const struct steam_depot *depot, unsigned char key[32],
                         uint64_t *code) {

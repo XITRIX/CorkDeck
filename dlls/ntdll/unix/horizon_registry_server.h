@@ -7,6 +7,7 @@
 /* The runtime's folder: system.reg and user.reg are in its registry/, the
  * classes the payload ships in config/. The host test uses a scratch folder. */
 #include "horizon_wic_registry.h"
+#include "horizon_winrt_registry.h"
 #ifndef HORIZON_REGISTRY_DIR
 #include "horizon_runtime_paths.h"
 #define HORIZON_REGISTRY_DIR WINE_NX_RUNTIME_ROOT "/"
@@ -271,9 +272,8 @@ static void horizon_registry_load_hive( struct horizon_reg_key *base, const char
 static void horizon_registry_signal( void *event )
 {
     struct horizon_server_object *object = event;
-    object->signaled = 1;
-    horizon_server_signal_changed_locked();
-    if (!--object->refs) horizon_server_free_object( object );
+    horizon_signal_event_locked( object );
+    release_object( object );
 }
 
 static unsigned int horizon_registry_init(void)
@@ -319,7 +319,10 @@ static unsigned int horizon_registry_init(void)
         static const char user_seed[] =
             "WINE REGISTRY Version 2\n[Software\\\\Wine\\\\Drivers]\n\"Audio\"=\"nxaudio\"\n";
         unsigned int errors = 0;
+        /* Wine's WIDL registers WinRT factories separately from COM CLSIDs.
+         * Load their defaults before the installed classes and saved hives. */
         if (horizon_reg_load( &horizon_registry, machine, machine_seed, sizeof(machine_seed) - 1, &errors ) ||
+            horizon_reg_load( &horizon_registry, machine, winrt_registry_hive, sizeof(winrt_registry_hive) - 1, &errors ) ||
             horizon_reg_load( &horizon_registry, user, user_seed, sizeof(user_seed) - 1, &errors ) || errors)
         {
             horizon_reg_release( &horizon_registry, horizon_registry.root );
@@ -427,8 +430,8 @@ static unsigned int horizon_registry_init(void)
 static int horizon_server_handle_registry_user( struct horizon_server_connection *connection,
                                                 const unsigned char *message )
 {
-    const struct { struct horizon_server_request_header header; unsigned int handle, which_sid; } *req = (const void *)message;
-    struct { struct horizon_server_reply_header header; unsigned int sid_len, pad; } reply = {0};
+    const struct get_token_sid_request *req = (const void *)message;
+    struct get_token_sid_reply reply = {0};
     static const struct { unsigned char revision, count, authority[6]; unsigned int sub[5]; } sid =
         {1, 5, {0,0,0,0,0,5}, {21,0,0,0,1000}};
     if (req->handle != 0xfffffffau && req->handle != 0xfffffffcu)
@@ -436,23 +439,23 @@ static int horizon_server_handle_registry_user( struct horizon_server_connection
         struct horizon_server_handle_entry *entry;
         pthread_mutex_lock( &horizon_server_objects_mutex );
         entry = horizon_server_find_handle_locked( req->handle );
-        if (!entry) reply.header.error = HORIZON_STATUS_INVALID_HANDLE;
+        if (!entry) reply.__header.error = HORIZON_STATUS_INVALID_HANDLE;
         else if (entry->object->type != HORIZON_SERVER_OBJECT_TOKEN)
-            reply.header.error = 0xc0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
+            reply.__header.error = 0xc0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
         else if (!(entry->access & 0x0008u))
-            reply.header.error = 0xc0000022u; /* STATUS_ACCESS_DENIED / TOKEN_QUERY */
+            reply.__header.error = 0xc0000022u; /* STATUS_ACCESS_DENIED / TOKEN_QUERY */
         pthread_mutex_unlock( &horizon_server_objects_mutex );
     }
-    if (!reply.header.error && req->which_sid != 1)
-        reply.header.error = HORIZON_STATUS_NOT_IMPLEMENTED;
-    if (!reply.header.error)
+    if (!reply.__header.error && req->which_sid != 1)
+        reply.__header.error = HORIZON_STATUS_NOT_IMPLEMENTED;
+    if (!reply.__header.error)
     {
         reply.sid_len = sizeof(sid);
-        if (req->header.reply_size < sizeof(sid)) reply.header.error = HORIZON_STATUS_BUFFER_TOO_SMALL;
-        else reply.header.reply_size = sizeof(sid);
+        if (req->__header.reply_size < sizeof(sid)) reply.__header.error = HORIZON_STATUS_BUFFER_TOO_SMALL;
+        else reply.__header.reply_size = sizeof(sid);
     }
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply),
-                                        &sid, reply.header.reply_size );
+                                        &sid, reply.__header.reply_size );
 }
 
 static unsigned int horizon_registry_key( unsigned int handle, struct horizon_reg_key **key )
@@ -517,14 +520,14 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
                                            const unsigned char *message,
                                            const unsigned char *data, unsigned int data_size )
 {
-    const struct horizon_server_request_header *header = (const void *)message;
+    const struct request_header *header = (const void *)message;
     union
     {
-        struct horizon_server_reply_header header;
-        struct horizon_create_key_reply create;
-        struct horizon_enum_key_reply key;
-        struct horizon_get_key_value_reply value;
-        struct horizon_enum_key_value_reply enum_value;
+        struct reply_header __header;
+        struct create_key_reply create;
+        struct enum_key_reply key;
+        struct get_key_value_reply value;
+        struct enum_key_value_reply enum_value;
     } reply;
     struct horizon_reg_key *key = NULL;
     struct horizon_server_handle_entry *entry;
@@ -542,16 +545,16 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         return horizon_server_write_status( connection->reply_fd, HORIZON_REG_NO_MEMORY );
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if ((status = horizon_registry_init())) goto done;
-    if (header->req == HORIZON_REQ_CREATE_KEY || header->req == HORIZON_REQ_OPEN_KEY)
+    if (header->req == REQ_create_key || header->req == REQ_open_key)
     {
         struct horizon_reg_key *base = NULL;
         unsigned int parent, attributes, options = 0, classlen = 0;
         const unsigned short *name, *class = NULL;
         unsigned int len;
-        if (header->req == HORIZON_REQ_CREATE_KEY)
+        if (header->req == REQ_create_key)
         {
-            const struct horizon_create_key_request *req = (const void *)message;
-            const struct horizon_object_attributes *attr = (const void *)data;
+            const struct create_key_request *req = (const void *)message;
+            const struct object_attributes *attr = (const void *)data;
             struct horizon_object_name parsed;
             unsigned int offset;
             if (data_size < sizeof(*attr)) { status = HORIZON_REG_INVALID_PARAMETER; goto done; }
@@ -567,7 +570,7 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         }
         else
         {
-            const struct horizon_open_key_request *req = (const void *)message;
+            const struct open_key_request *req = (const void *)message;
             parent = req->parent;
             attributes = req->attributes;
             name = (const void *)data;
@@ -575,14 +578,14 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         }
         if ((len | classlen) & 1) { status = HORIZON_REG_INVALID_PARAMETER; goto done; }
         if (parent && (status = horizon_registry_key( parent, &base ))) goto done;
-        if (header->req == HORIZON_REQ_CREATE_KEY)
+        if (header->req == REQ_create_key)
             status = horizon_reg_create( &horizon_registry, base, name, len, attributes,
                                          options, class, classlen, &key );
         else status = horizon_reg_open( &horizon_registry, base, name, len, attributes, &key );
         if (tracing)
         {
             trace_at = snprintf( trace, sizeof(trace), "[REG] %s ",
-                                 header->req == HORIZON_REQ_CREATE_KEY ? "create" : "open" );
+                                 header->req == REQ_create_key ? "create" : "open" );
             if (base)
             {
                 trace_at = horizon_registry_trace_path( trace, trace_at, sizeof(trace), base );
@@ -602,19 +605,19 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         goto done;
     }
     /* All remaining registry requests begin with hkey at offset 12. */
-    if ((status = horizon_registry_key( ((const struct horizon_delete_key_request *)message)->hkey, &key )))
+    if ((status = horizon_registry_key( ((const struct delete_key_request *)message)->hkey, &key )))
         goto done;
     switch (header->req)
     {
-    case HORIZON_REQ_DELETE_KEY:
+    case REQ_delete_key:
         status = horizon_reg_delete( &horizon_registry, key );
         break;
-    case HORIZON_REQ_RENAME_KEY:
+    case REQ_rename_key:
         status = horizon_reg_rename( &horizon_registry, key, (const void *)data, data_size );
         break;
-    case HORIZON_REQ_ENUM_KEY:
+    case REQ_enum_key:
     {
-        const struct horizon_enum_key_request *req = (const void *)message;
+        const struct enum_key_request *req = (const void *)message;
         struct horizon_reg_key_info info;
         status = horizon_reg_enum_key( key, req->index, req->info_class, &info, out, max, &size );
         reply.key.subkeys = info.subkeys;
@@ -628,15 +631,15 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
         reply.key.namelen = info.namelen;
         break;
     }
-    case HORIZON_REQ_SET_KEY_VALUE:
+    case REQ_set_key_value:
     {
-        const struct horizon_set_key_value_request *req = (const void *)message;
+        const struct set_key_value_request *req = (const void *)message;
         if (req->namelen > data_size || (req->namelen & 1)) status = HORIZON_REG_INVALID_PARAMETER;
         else status = horizon_reg_set_value( &horizon_registry, key, (const void *)data, req->namelen,
                                              req->type, data + req->namelen, data_size - req->namelen );
         break;
     }
-    case HORIZON_REQ_GET_KEY_VALUE:
+    case REQ_get_key_value:
         status = horizon_reg_get_value( key, (const void *)data, data_size, &reply.value.type,
                                         &reply.value.total, out, max, &size );
         if (tracing)
@@ -647,29 +650,30 @@ static int horizon_server_handle_registry( struct horizon_server_connection *con
             trace_at = horizon_registry_trace_name( trace, trace_at, sizeof(trace), (const void *)data, data_size );
         }
         break;
-    case HORIZON_REQ_ENUM_KEY_VALUE:
+    case REQ_enum_key_value:
     {
-        const struct horizon_enum_key_value_request *req = (const void *)message;
+        const struct enum_key_value_request *req = (const void *)message;
         status = horizon_reg_enum_value( key, req->index, req->info_class, &reply.enum_value.type,
                                          &reply.enum_value.total, &reply.enum_value.namelen, out, max, &size );
         break;
     }
-    case HORIZON_REQ_DELETE_KEY_VALUE:
+    case REQ_delete_key_value:
         status = horizon_reg_delete_value( &horizon_registry, key, (const void *)data, data_size );
         break;
-    case HORIZON_REQ_SET_REGISTRY_NOTIFICATION:
+    case REQ_set_registry_notification:
     {
-        const struct horizon_set_registry_notification_request *req = (const void *)message;
+        const struct set_registry_notification_request *req = (const void *)message;
         entry = horizon_server_find_handle_locked( req->event );
         if (!entry || entry->object->type != HORIZON_SERVER_OBJECT_EVENT)
             status = HORIZON_STATUS_INVALID_HANDLE;
         else
         {
-            status = horizon_reg_notify( key, req->hkey, entry->object, req->subtree, req->filter );
+            unsigned int handle = horizon_server_find_handle_locked( req->hkey )->handle;
+            status = horizon_reg_notify( key, handle, entry->object, req->subtree, req->filter );
             if (status == HORIZON_REG_PENDING)
             {
-                entry->object->refs++;
-                entry->object->signaled = 0;
+                grab_object( entry->object );
+                entry->object->event.signaled = 0;
             }
         }
         break;
@@ -683,8 +687,8 @@ done:
         if (trace_at + 16 < sizeof(trace)) snprintf( trace + trace_at, sizeof(trace) - trace_at, " -> %08x", status );
         wine_nx_runtime_trace( trace );
     }
-    reply.header.error = status;
-    reply.header.reply_size = size;
+    reply.__header.error = status;
+    reply.__header.reply_size = size;
     status = horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), out, size );
     free(out);
     return status;

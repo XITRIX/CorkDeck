@@ -4,7 +4,21 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 cc=${CC:-cc}
-flags='-std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-pie -no-pie'
+flags='-std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined'
+case $(uname -s) in
+    Darwin)
+        flags="$flags -D_DARWIN_C_SOURCE"
+        export CPATH="$root/tests/darwin${CPATH:+:$CPATH}"
+        # Use the same mbedTLS 2 headers and libraries throughout the suite.
+        brew_path=$(command -v brew || true)
+        prefix=${MBEDTLS_PREFIX:-${brew_path%/bin/brew}/opt/mbedtls@2}
+        if [ -f "$prefix/include/mbedtls/sha256.h" ]; then
+            export CPATH="$prefix/include:$CPATH"
+            flags="$flags -L$prefix/lib"
+        fi
+        ;;
+    *) flags="$flags -fno-pie -no-pie" ;;
+esac
 $cc $flags -Wno-deprecated-declarations "$root/tests/steam_prerequisites_host.c" \
     "$root/source/steam/steam_file.c" "$root/source/steam/steam_content.c" "$root/source/steam/steam_wire.c" \
     -lcurl -lmbedcrypto -llzma -lzstd -lz -o "$build/prerequisites"
@@ -47,6 +61,9 @@ $cc $flags "$root/tests/steam_file_host.c" -o "$build/file"
 $cc $flags "$root/tests/steam_servers_host.c" "$root/source/steam/steam_backend.c" \
     "$root/source/steam/steam_app.c" "$root/source/steam/steam_settings.c" "$root/source/steam/steam_file.c" "$root/source/steam/steam_wire.c" -o "$build/servers"
 "$build/servers"
+$cc $flags "$root/tests/steam_shared_depots.c" "$root/source/steam/steam_backend.c" \
+    "$root/source/steam/steam_app.c" "$root/source/steam/steam_settings.c" "$root/source/steam/steam_file.c" "$root/source/steam/steam_wire.c" -o "$build/shared-depots"
+"$build/shared-depots"
 $cc $flags "$root/tests/steam_diagnostics_host.c" "$root/source/steam/steam_diagnostics.c" -o "$build/diagnostics"
 "$build/diagnostics"
 $cc $flags "$root/tests/steam_install_script_host.c" "$root/source/steam/steam_install_script.c" -o "$build/install-script"

@@ -48,10 +48,10 @@ static int woken;
 static void horizon_sync_notify_legacy_locked( void ) { woken++; }
 #define HORIZON_SELECT_ALERTABLE 1
 struct horizon_server_connection { struct horizon_server_object *thread; };
-struct horizon_select_request { unsigned flags; };
+struct select_request { unsigned flags; };
 struct horizon_sync_waiter {
     struct horizon_server_connection *connection;
-    const struct horizon_select_request *request;
+    const struct select_request *request;
     struct horizon_sync_waiter *next;
     int notified;
 };
@@ -72,7 +72,7 @@ int main( void )
     struct horizon_server_object thread = { 0 };
     struct horizon_server_object unrelated = { 0 };
     struct horizon_server_connection own = { &thread }, other = { &unrelated };
-    struct horizon_select_request alertable = { HORIZON_SELECT_ALERTABLE }, plain = { 0 };
+    struct select_request alertable = { HORIZON_SELECT_ALERTABLE }, plain = { 0 };
     struct horizon_sync_waiter waits[3] = {
         { &own, &alertable, &waits[1], 0 }, { &own, &plain, &waits[2], 0 }, { &other, &alertable, NULL, 0 }
     };

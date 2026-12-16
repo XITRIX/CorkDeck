@@ -1,0 +1,21 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 97df7a0..86c24a1 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -237,6 +237,16 @@ namespace dxvk {
+     if (FAILED(hr))
+       return hr;
+     
++    // A private image cannot satisfy the shared texture contract. Reject
++    // the request before validation-only success or a KMT metadata export.
++    constexpr UINT sharing = D3D11_RESOURCE_MISC_SHARED
++                           | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
++                           | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
++    if ((desc.MiscFlags & sharing) && !m_dxvkDevice->features().khrExternalMemoryWin32) {
++      Logger::warn("D3D11: Shared texture unavailable without Win32 external memory");
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++
+     if (!ppTexture2D)
+       return S_FALSE;
+     

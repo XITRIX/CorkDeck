@@ -9,7 +9,6 @@ that ends inside its last section's page, and loading it failed with
 STATUS_INVALID_IMAGE_FORMAT."""
 from pathlib import Path
 import os
-import re
 import struct
 import subprocess
 import tempfile
@@ -28,11 +27,6 @@ def block(marker):
     return source[start:end]
 
 
-struct_start = source.index('struct horizon_pe_image_info\n{')
-struct_text = source[struct_start:source.index('};', struct_start) + 2]
-defines = '\n'.join(line for line in source.splitlines()
-                    if re.match(r'#define HORIZON_(IMAGE_|STATUS_(SUCCESS|NO_MEMORY|INVALID_IMAGE_FORMAT))', line))
-
 fixture = f'''
 #include <errno.h>
 #include <stdio.h>
@@ -41,45 +35,60 @@ fixture = f'''
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#define max(a,b) ((a) > (b) ? (a) : (b))
-typedef int BOOL;
-{defines}
-{struct_text}
-struct horizon_server_object {{ int unused; }};
-static unsigned short horizon_process_machine = HORIZON_IMAGE_FILE_MACHINE_I386;
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "wine/server_protocol.h"
+#include "winternl.h"
+static unsigned short horizon_process_machine = IMAGE_FILE_MACHINE_I386;
 static unsigned int horizon_server_errno_status( int error ) {{ return 0xc0000000u | (unsigned int)error; }}
-{block('static unsigned int horizon_server_read_exact_at(')}
-{block('static unsigned short horizon_get_le16(')}
-{block('static unsigned int horizon_get_le32(')}
-{block('static unsigned long long horizon_get_le64(')}
-{block('static int horizon_pe_data_dir(')}
-{block('static size_t horizon_server_read_pe_dir(')}
-static unsigned int horizon_server_build_shared_image( int fd, const unsigned char *sections,
-                                                       unsigned int section_count, unsigned int align_mask,
-                                                       unsigned long long file_size,
-                                                       struct horizon_server_object **shared_file )
+static int is_machine_64bit( WORD m ) {{ return m == IMAGE_FILE_MACHINE_ARM64 || m == IMAGE_FILE_MACHINE_AMD64; }}
+#include "horizon_pe_image.h"
+static int build_shared_mapping( struct mapping *pe, size_t mask, int fd, IMAGE_SECTION_HEADER *sec, unsigned count )
 {{
-    *shared_file = NULL;
-    return HORIZON_STATUS_SUCCESS;
+    return 1;
 }}
-{block('static unsigned int horizon_server_read_pe_image_info(')}
+{block('static unsigned int horizon_server_utf16_name_len(')}
+{block('static void horizon_server_write_utf16_name(')}
+{block('static unsigned char *horizon_image_reply(')}
+#include <assert.h>
+static void test_reply(void)
+{{
+    struct mapping pe = {{ .ver_len = 4, .ver_res = "abcd", .exp_len = 2, .exp_name = "ef" }};
+    unsigned int base = sizeof(pe.image);
+    for (unsigned int limit = 0; limit <= base + 14; limit++)
+    {{
+        struct get_mapping_info_reply r = {{0}};
+        unsigned char *data = horizon_image_reply( &pe, "xy", limit, &r );
+        assert( r.total == base + 10 && r.__header.reply_size <= limit );
+        assert( r.ver_len == (limit >= base + 4 ? 4 : 0) );
+        assert( r.name_len == (limit >= base + 8 ? 4 : 0) );
+        if (r.ver_len) assert( !memcmp( data + base, "abcd", 4 ) );
+        if (r.name_len) assert( !memcmp( data + base + 4, "x\\0y\\0", 4 ) );
+        if (limit >= r.total) assert( !memcmp( data + base + 8, "ef", 2 ) );
+        free( data );
+    }}
+}}
 int main( int argc, char **argv )
 {{
     int i;
 
+    test_reply();
     if (argc < 2) return 2;
     horizon_process_machine = strtoul( argv[1], NULL, 16 );
     for (i = 2; i < argc; i++)
     {{
-        struct horizon_pe_image_info info;
-        struct horizon_server_object *shared_file;
+        struct mapping pe = {{0}};
         int fd = open( argv[i], O_RDONLY );
-        unsigned int status = horizon_server_read_pe_image_info( fd, &info, &shared_file );
+        assert( lseek(fd, 7, SEEK_SET) == 7 );
+        unsigned int status = horizon_server_read_pe_image_info( fd, &pe );
+        struct pe_image_info info = pe.image;
+        assert( lseek(fd, 0, SEEK_CUR) == 7 );
 
         printf( "%d %08x %x %x %x %x %x %x %x %x %x %x %x\\n", i - 2, status,
                 info.map_size, info.header_map_size, info.image_flags, info.alignment, info.machine,
                 info.is_hybrid, info.contains_code, info.loader_flags, info.header_size,
                 info.wine_builtin, info.wine_fakedll );
+        horizon_image_cleanup( &pe );
         close( fd );
     }}
     return 0;
@@ -118,7 +127,7 @@ def pe64(path, machine, hybrid=False, truncate_cfg=False, builtin=False):
     struct.pack_into('<Q', opt, 24, 0x180000000)
     struct.pack_into('<II', opt, 32, 0x1000, 0x200)
     struct.pack_into('<II', opt, 56, 0x2000, 0x400)
-    struct.pack_into('<HH', opt, 68, 2, 0x40)
+    struct.pack_into('<HH', opt, 68, 2, 0x140)
     struct.pack_into('<QQ', opt, 72, 0x100000, 0x1000)
     struct.pack_into('<I', opt, 108, 16)
     struct.pack_into('<II', opt, 112 + 5 * 8, 0x1200, 0x10)
@@ -147,7 +156,9 @@ def pe64(path, machine, hybrid=False, truncate_cfg=False, builtin=False):
 with tempfile.TemporaryDirectory(prefix='wine-nx-image-info-') as tmp:
     tmp = Path(tmp)
     (tmp / 'test.c').write_text(fixture)
-    subprocess.run(['cc', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
+    subprocess.run(['python3', root / 'horizon-wine/tools/wine_server_image.py', tmp / 'wine_server_image.inc'], check=True)
+    subprocess.run(['cc', '-D__WINESRC__', '-DWINE_UNIX_LIB', '-I', str(root / 'include'), '-I', str(tmp),
+                    '-I', str(root / 'dlls/ntdll/unix'), '-fno-sanitize-recover=all', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
                     str(tmp / 'test.c'), '-o', str(tmp / 'test')], check=True)
 
     # SizeOfImage 0x678e4e: the last section's page runs to 0x679000 (speed.exe's layout).
@@ -165,6 +176,22 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-image-info-') as tmp:
         out = subprocess.run([str(tmp / 'test'), f'{machine:x}'] + [str(p) for p in paths], check=True,
                              capture_output=True, text=True).stdout.splitlines()
         return {labels[int(line.split()[0])]: [int(v, 16) for v in line.split()[1:]] for line in out}
+
+    for name, flags in [('il', 1), ('required', 3), ('preferred', 0x20001), ('mixed', 0)]:
+        path = tmp / (name + '.exe')
+        image = bytearray((tmp / 'aligned.exe').read_bytes())
+        struct.pack_into('<II', image, 0x40 + 24 + 96 + 14 * 8, 0x1100, 72)
+        struct.pack_into('<IHHIII', image, 0x1100, 72, 2, 5, 0, 0, flags)
+        path.write_bytes(image)
+    managed = ['il', 'required', 'preferred', 'mixed']
+    rows = run(0x14c, managed, [tmp / (n + '.exe') for n in managed])
+    for name, expected in zip(managed, (3, 2, 0x23, 0)):
+        assert rows[name][0] == 0 and rows[name][8] == 1 and rows[name][3] == expected, rows[name]
+
+    if samples := os.environ.get('WINE_NX_PE32_SAMPLES'):
+        for name, row in run(0x14c, samples.split(os.pathsep), samples.split(os.pathsep)).items():
+            assert row[0] == 0, (name, row)
+            print(Path(name).name, 'size', hex(row[1]), 'flags', hex(row[3]), 'CLR', row[8])
 
     names = ['unaligned', 'aligned', 'align64k', 'late-section', 'flat', 'wraps']
     rows = run(0x14c, names, [tmp / (n + '.exe') for n in names])

@@ -3305,6 +3305,31 @@ static unsigned int get_system_process_info( SYSTEM_INFORMATION_CLASS class, voi
 C_ASSERT( sizeof(struct thread_info) <= sizeof(SYSTEM_THREAD_INFORMATION) );
 C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
 
+#ifdef __SWITCH2__
+    /* Horizon has no list_processes transport. Snapshot the live Wine
+     * process from the same registry used by NtGetNextThread. */
+    {
+        UNICODE_STRING image = {0};
+        unsigned int chars, pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
+        static unsigned int logged;
+        extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+        if (peb && peb->ProcessParameters) image = peb->ProcessParameters->ImagePathName;
+        chars = image.Length / sizeof(WCHAR);
+        if (!image.Buffer) chars = 0;
+        for (i = chars; i && image.Buffer[i-1] != '\\' && image.Buffer[i-1] != '/'; --i) {}
+        ret = horizon_process_snapshot( pid, image.Buffer ? image.Buffer + i : NULL, chars - i,
+                                        class == SystemExtendedProcessInformation, info, size, len );
+        if (!ret && wine_nx_runtime_trace && __atomic_fetch_add( &logged, 1, __ATOMIC_RELAXED ) < 8)
+        {
+            SYSTEM_PROCESS_INFORMATION *p = info;
+            char line[128];
+            snprintf( line, sizeof(line), "[NXPROC] snapshot pid=%u threads=%u handles=%u extended=%u",
+                      pid, (unsigned)p->dwThreadCount, (unsigned)p->HandleCount, class == SystemExtendedProcessInformation );
+            wine_nx_runtime_trace( line );
+        }
+        return ret;
+    }
+#endif
     if (class == SystemExtendedProcessInformation)
         thread_info_size = sizeof(SYSTEM_EXTENDED_THREAD_INFORMATION);
     else

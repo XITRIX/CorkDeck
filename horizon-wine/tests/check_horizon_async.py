@@ -6,6 +6,7 @@ The completion rule is server/async.c's async_set_result, and a program built on
 Asio -- EA's launcher emulation among them -- hangs for good on any case where
 it differs: a packet it waits for that never comes, or one it did not expect."""
 from pathlib import Path
+from wine_protocol import declarations, wire_struct
 import re
 import subprocess
 import tempfile
@@ -168,7 +169,7 @@ int main( void )
 
 with tempfile.TemporaryDirectory() as tmp:
     source = Path(tmp) / 'async.c'
-    source.write_text(fixture.replace('@HEADER@', header))
+    source.write_text(fixture.replace('@HEADER@', declarations() + wire_struct('async_data') + '\n' + header))
     binary = Path(tmp) / 'async'
     subprocess.run(['cc', '-Wall', '-Werror', '-o', str(binary), str(source)], check=True)
     print(subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout.strip())

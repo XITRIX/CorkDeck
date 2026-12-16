@@ -4,12 +4,19 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from wine_protocol import declarations, wire_struct
 
 root = Path(__file__).resolve().parents[2]
 source = (root / "dlls/ntdll/unix/horizon.c").read_text()
 
 
 def declaration(name):
+    if name.endswith('_shm_t'):
+        header = (root / "include/wine/server_protocol.h").read_text()
+        decl = re.search(r"^typedef volatile struct\n\{[^}]*\} " + name + ";", header, re.M)[0]
+        return decl.replace('__int64', 'long long')
+    if not name.startswith("horizon_"):
+        return wire_struct(name)
     start = source.index("struct " + name + "\n{")
     return source[start:source.index("\n};", start) + 3]
 
@@ -24,7 +31,7 @@ def function(name):
     return source[start:end]
 
 
-fixture = r'''
+fixture = declarations() + r'''
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -35,22 +42,22 @@ fixture = r'''
 '''
 fixture += "\n".join(re.findall(
     r"^#define HORIZON_(?:STATUS_(?:SUCCESS|INVALID_HANDLE|NO_MEMORY|ACCESS_DENIED)|"
-    r"REQ_SET_(?:FOCUS|ACTIVE)_WINDOW|CAPTURE_\w+|SET_CARET_\w+|CARET_STATE_\w+)\s+.*$",
+    r"CAPTURE_\w+|SET_CARET_\w+|CARET_STATE_\w+)\s+.*$",
     source, re.M))
 fixture += "\n" + "\n".join(declaration(name) for name in (
-    "horizon_server_request_header", "horizon_server_reply_header", "horizon_obj_locator",
-    "horizon_rectangle", "horizon_shared_cursor", "horizon_desktop_shm",
-    "horizon_input_shm", "horizon_thread_input",
-    "horizon_get_thread_input_request", "horizon_get_thread_input_reply",
-    "horizon_input_window_request", "horizon_input_window_reply",
-    "horizon_set_foreground_window_request", "horizon_set_foreground_window_reply",
-    "horizon_set_capture_window_request", "horizon_set_capture_window_reply",
-    "horizon_set_caret_window_request", "horizon_set_caret_window_reply",
-    "horizon_set_caret_info_request", "horizon_set_caret_info_reply"))
+    "obj_locator",
+    "rectangle", "shared_cursor", "desktop_shm_t", "input_shm_t", "horizon_thread_input",
+    "get_thread_input_request", "get_thread_input_reply",
+    "set_focus_window_request", "set_focus_window_reply",
+    "set_foreground_window_request", "set_foreground_window_reply",
+    "set_capture_window_request", "set_capture_window_reply",
+    "set_caret_window_request", "set_caret_window_reply",
+    "set_caret_info_request", "set_caret_info_reply"))
 fixture += r'''
+typedef struct horizon_shared_object shared_object_t;
 struct horizon_shared_object {
     unsigned long long seq, id;
-    union { struct horizon_input_shm input; } shm;
+    union { input_shm_t input; } shm;
 };
 static struct horizon_shared_object objects[16];
 static unsigned char *horizon_session_data = (void *)objects;
@@ -81,16 +88,16 @@ static unsigned int horizon_server_flush_session_range_locked(unsigned long long
     return 0;
 }
 static unsigned int horizon_server_alloc_shared_object_locked(unsigned long long size,
-                                                              struct horizon_obj_locator *loc)
+                                                              struct obj_locator *loc)
 {
     if (fail_alloc) return HORIZON_STATUS_NO_MEMORY;
-    assert(allocations < 16 && size == sizeof(struct horizon_input_shm));
+    assert(allocations < 16 && size == sizeof(input_shm_t));
     loc->offset = allocations++ * sizeof(*objects);
     loc->id = ++horizon_session_next_id;
     objects[allocations - 1].id = loc->id;
     return 0;
 }
-static struct horizon_shared_object *horizon_server_shared_object_locked(struct horizon_obj_locator loc)
+static struct horizon_shared_object *horizon_server_shared_object_locked(struct obj_locator loc)
 { return (void *)(horizon_session_data + loc.offset); }
 static struct horizon_user_window *horizon_server_find_window_locked(unsigned int hwnd)
 {
@@ -113,14 +120,14 @@ tests = r'''
 static void set_window(unsigned int tid, unsigned int hwnd, int which)
 {
     struct horizon_server_connection conn = {tid, 0};
-    struct horizon_input_window_request req = {.handle = hwnd};
+    struct set_focus_window_request req = {.handle = hwnd};
     horizon_server_handle_set_input_window(&conn, (void *)&req, which);
 }
-static struct horizon_set_foreground_window_reply foreground(unsigned int tid, unsigned int hwnd)
+static struct set_foreground_window_reply foreground(unsigned int tid, unsigned int hwnd)
 {
     struct horizon_server_connection conn = {tid, 0};
-    struct horizon_set_foreground_window_request req = {.handle = hwnd};
-    struct horizon_set_foreground_window_reply reply;
+    struct set_foreground_window_request req = {.handle = hwnd};
+    struct set_foreground_window_reply reply;
     horizon_server_handle_set_foreground_window(&conn, (void *)&req);
     memcpy(&reply, result, sizeof(reply));
     return reply;
@@ -128,12 +135,12 @@ static struct horizon_set_foreground_window_reply foreground(unsigned int tid, u
 int main(void)
 {
     struct horizon_server_connection main_conn = {4, 0}, render_conn = {16, 0};
-    struct horizon_get_thread_input_request get = {.tid = 4};
-    struct horizon_get_thread_input_reply got;
-    struct horizon_set_foreground_window_reply fg;
-    struct horizon_set_capture_window_request capture = {.handle = 0x10030};
-    struct horizon_set_caret_window_request caret = {.handle = 0x10030, .width = 1, .height = 10};
-    struct horizon_set_caret_info_request info = {.flags = HORIZON_SET_CARET_HIDE, .hide = -1};
+    struct get_thread_input_request get = {.tid = 4};
+    struct get_thread_input_reply got;
+    struct set_foreground_window_reply fg;
+    struct set_capture_window_request capture = {.handle = 0x10030};
+    struct set_caret_window_request caret = {.handle = 0x10030, .width = 1, .height = 10};
+    struct set_caret_info_request info = {.flags = HORIZON_SET_CARET_HIDE, .hide = -1};
     struct horizon_thread_input *main_input, *render_input, *reused;
 
     fail_alloc = 1;
@@ -141,7 +148,7 @@ int main(void)
     fail_alloc = 0;
     horizon_server_handle_get_thread_input(&main_conn, (void *)&get);
     memcpy(&got, result, sizeof(got));
-    assert(got.locator.id && !got.header.error);
+    assert(got.locator.id && !got.__header.error);
     main_input = horizon_server_thread_input_locked(4, 0);
     assert(main_input && main_input->locator.id == got.locator.id);
     get.tid = 999;
@@ -149,10 +156,10 @@ int main(void)
     memcpy(&got, result, sizeof(got));
     assert(!got.locator.id && allocations == 1);
 
-    set_window(4, 0x10030, HORIZON_REQ_SET_ACTIVE_WINDOW);
-    set_window(4, 0x10030, HORIZON_REQ_SET_FOCUS_WINDOW);
+    set_window(4, 0x10030, REQ_set_active_window);
+    set_window(4, 0x10030, REQ_set_focus_window);
     fg = foreground(4, 0x10030);
-    assert(!fg.header.error && !fg.previous && !fg.send_msg_old && !fg.send_msg_new);
+    assert(!fg.__header.error && !fg.previous && !fg.send_msg_old && !fg.send_msg_new);
     assert(horizon_server_input_shared_locked(0) == main_input->shared);
     horizon_server_handle_set_capture_window(&main_conn, (void *)&capture);
     horizon_server_handle_set_caret_window(&main_conn, (void *)&caret);
@@ -162,22 +169,22 @@ int main(void)
     render_input = horizon_server_thread_input_locked(16, 1);
     assert(render_input != main_input && !render_input->shared->active && !render_input->shared->focus);
     fg = foreground(16, 0x10044);
-    assert(!fg.header.error && fg.previous == 0x10030 && fg.send_msg_old && !fg.send_msg_new);
+    assert(!fg.__header.error && fg.previous == 0x10030 && fg.send_msg_old && !fg.send_msg_new);
     assert(!main_input->shared->foreground && render_input->shared->foreground);
     assert(horizon_server_input_shared_locked(0) == render_input->shared);
     assert(!render_input->shared->active); /* No synchronous deactivation of the main thread. */
-    set_window(16, 0x10044, HORIZON_REQ_SET_ACTIVE_WINDOW);
-    set_window(16, 0x10048, HORIZON_REQ_SET_FOCUS_WINDOW);
+    set_window(16, 0x10044, REQ_set_active_window);
+    set_window(16, 0x10048, REQ_set_focus_window);
     assert(main_input->shared->active == 0x10030 && main_input->shared->focus == 0x10030);
     assert(render_input->shared->active == 0x10044 && render_input->shared->focus == 0x10048);
-    set_window(16, 0x10030, HORIZON_REQ_SET_ACTIVE_WINDOW);
-    struct horizon_input_window_reply input_reply;
+    set_window(16, 0x10030, REQ_set_active_window);
+    struct set_focus_window_reply input_reply;
     memcpy(&input_reply, result, sizeof(input_reply));
-    assert(input_reply.header.error == HORIZON_STATUS_ACCESS_DENIED);
+    assert(input_reply.__header.error == HORIZON_STATUS_ACCESS_DENIED);
     assert(render_input->shared->active == 0x10044);
-    set_window(16, 0x9999, HORIZON_REQ_SET_FOCUS_WINDOW);
+    set_window(16, 0x9999, REQ_set_focus_window);
     memcpy(&input_reply, result, sizeof(input_reply));
-    assert(input_reply.header.error == HORIZON_STATUS_INVALID_HANDLE);
+    assert(input_reply.__header.error == HORIZON_STATUS_INVALID_HANDLE);
 
     capture.handle = 0x10044;
     horizon_server_handle_set_capture_window(&render_conn, (void *)&capture);
@@ -192,11 +199,11 @@ int main(void)
     fg = foreground(4, 0x10044);
     assert(fg.previous == 0x10030 && !fg.send_msg_old && fg.send_msg_new);
     fg = foreground(4, 0x9999);
-    assert(fg.header.error == HORIZON_STATUS_INVALID_HANDLE && horizon_foreground_input == render_input);
+    assert(fg.__header.error == HORIZON_STATUS_INVALID_HANDLE && horizon_foreground_input == render_input);
     horizon_server_release_input_locked(0);
     assert(horizon_foreground_input == render_input);
 
-    struct horizon_desktop_shm desktop = {.keystate_serial = 7};
+    desktop_shm_t desktop = {.keystate_serial = 7};
     struct horizon_input_message key = {.tid = 4, .device = HORIZON_IMDT_KEYBOARD,
                                         .msg = HORIZON_KBD_WM_KEYDOWN};
     desktop.keystate[0x10] = 0x80;

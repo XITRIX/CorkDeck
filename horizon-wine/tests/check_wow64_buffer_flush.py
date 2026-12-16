@@ -37,6 +37,7 @@ fixture = r'''
 #define GL_MAP_INVALIDATE_BUFFER_BIT 8
 #define GL_MAP_FLUSH_EXPLICIT_BIT 16
 #define GL_MAP_PERSISTENT_BIT 64
+#define GL_OUT_OF_MEMORY 0x505
 #define GL_INVALID_OPERATION 0x502
 #define GL_INVALID_VALUE 0x501
 #define GL_BUFFER_SIZE 0x8764
@@ -52,7 +53,14 @@ struct opengl_funcs {
     void (*p_glGetBufferParameteriv)(GLenum, GLenum, GLint *);
     void (*p_glUnmapNamedBuffer)(GLuint);
     void (*p_glUnmapBuffer)(GLenum);
+    void *(*p_wglGetProcAddress)(const char *);
 };
+#define PFN_glGetNamedBufferParameteriv __typeof__(funcs->p_glGetNamedBufferParameteriv)
+#define PFN_glGetBufferParameteriv __typeof__(funcs->p_glGetBufferParameteriv)
+#define PFN_glUnmapBuffer __typeof__(funcs->p_glUnmapBuffer)
+#define PFN_glUnmapNamedBuffer __typeof__(funcs->p_glUnmapNamedBuffer)
+static void *resolve(const char *proc);
+
 typedef struct { const struct opengl_funcs *glTable; } TEB;
 struct vk_device { void *vk_device; VkResult (*p_vkFlushMappedMemoryRanges)(void *, int, VkMappedMemoryRange *); };
 struct buffer {
@@ -78,7 +86,8 @@ static int buffer_vm_alloc(TEB *teb, struct buffer *buffer, size_t size)
     (void)teb;
     if (fail_alloc) return 0;
     if (buffer->vm_size >= size) return 1;
-    buffer->vm_ptr = realloc(buffer->vm_ptr, size);
+    free(buffer->vm_ptr);
+    assert(!posix_memalign(&buffer->vm_ptr, 4096, size));
     assert(buffer->vm_ptr);
     memset(buffer->vm_ptr, 0x5a, size);
     buffer->vm_size = size;
@@ -87,6 +96,7 @@ static int buffer_vm_alloc(TEB *teb, struct buffer *buffer, size_t size)
 static void wine_nx_nouveau_cpu_clean_range(void *ptr, size_t size) { (void)ptr; (void)size; clean_calls++; }
 static void unmap_vk_buffer(struct buffer *buffer) { (void)buffer; abort(); }
 '''
+fixture += source[source.index('#define NX_GL_PROC'):source.index('extern void wine_nx_runtime_trace',source.index('#define NX_GL_PROC'))]
 fixture += block('static void flush_buffer(')
 mapping = block('static void *wow64_map_buffer(')
 # Native and Vulkan direct mappings bypass the copy-buffer fallback tested here.
@@ -94,11 +104,20 @@ fixture += mapping[:mapping.index('    if (buffer && buffer->map_ptr)')]
 fixture += mapping[mapping.index('    if (!ptr) return NULL;'):]
 fixture += block('static BOOL wow64_unmap_buffer(')
 fixture += r'''
+static int no_query;
+static void *resolve(const char *proc)
+{
+    if (!strcmp(proc, "glUnmapNamedBuffer") || !strcmp(proc, "glUnmapBuffer")) return native_unmap;
+    if (!strcmp(proc, "glGetNamedBufferParameteriv") || !strcmp(proc, "glGetBufferParameteriv"))
+        return no_query ? NULL : (void *)get_size;
+    abort();
+}
 int main(void)
 {
-    const struct opengl_funcs funcs = {get_size, get_size, native_unmap, native_unmap};
+    const struct opengl_funcs funcs = {get_size, get_size, native_unmap, native_unmap, NULL};
     TEB teb = {&funcs};
-    unsigned char *host = malloc(128), *mapped;
+    unsigned char *host, *mapped;
+    assert(!posix_memalign((void **)&host,4096,128));
     assert(host && (uintptr_t)host > UINT32_MAX);
     struct buffer buffer = {.size = 64};
     memset(host, 0x33, 128);
@@ -145,13 +164,40 @@ int main(void)
     flush_buffer(&teb, registered, 31, 1);
     assert(host[31] == 0x88 && wow64_unmap_buffer(&teb, registered));
     free(registered->vm_ptr); free(registered);
+    memset(host,0x33,128);
+    mapped = wow64_map_buffer(&teb,&buffer,1,0,37,64,
+                              GL_MAP_WRITE_BIT | GL_MAP_READ_BIT | GL_MAP_FLUSH_EXPLICIT_BIT,host+37);
+    assert(mapped && ((uintptr_t)mapped & 4095)==37 && !memcmp(mapped,host+37,64));
+    mapped[2]=0x55;
+    flush_buffer(&teb,&buffer,2,1);
+    assert(host[39]==0x55);
+    mapped[2]=0x77;
+    mapped[3]=0x66;
+    assert(wow64_unmap_buffer(&teb,&buffer) && host[39]==0x55 && host[40]==0x33);
+    assert(!wow64_map_buffer(&teb,&buffer,1,0,37,SIZE_MAX,GL_MAP_WRITE_BIT,host+37));
+    assert(native_unmaps==2);
     buffer.pinned = buffer.explicit_flush = 1;
     buffer.map_ptr = host;
     buffer.map_length = 64;
     buffer.map_access = GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT;
     flush_buffer(&teb, &buffer, 1, 3);
     assert(clean_calls == 1 && wine_nx_gl_explicit_flushes == 1);
-    free(buffer.vm_ptr); free(host);
+    free(buffer.vm_ptr);
+    struct opengl_funcs lazy = {.p_wglGetProcAddress = resolve};
+    teb.glTable = &lazy;
+    for (unsigned name = 0; name < 2; ++name) {
+        registered = NULL;
+        no_query = 1;
+        assert(!wow64_map_buffer(&teb, NULL, 1, name, 0, 0, GL_MAP_READ_BIT, host));
+        assert(last_error == GL_INVALID_OPERATION && !registered && native_unmaps == 3+(int)name);
+        no_query = 0;
+        assert(wow64_map_buffer(&teb, NULL, 1, name, 0, 0, GL_MAP_READ_BIT, host));
+        assert(registered && registered->size == 64 && wow64_unmap_buffer(&teb,registered));
+        free(registered->vm_ptr); free(registered);
+    }
+    lazy.p_wglGetProcAddress = NULL;
+    assert(!wow64_map_buffer(&teb, NULL, 1, 0, 0, 0, GL_MAP_READ_BIT, host));
+    free(host);
     puts("WoW64 GL buffers: partial flush, offsets, unmap, reuse, read/write and pinned paths passed");
 }
 '''

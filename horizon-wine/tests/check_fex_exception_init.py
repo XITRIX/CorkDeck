@@ -9,7 +9,10 @@ horizon_wine = Path(__file__).resolve().parents[1]
 source_dir = Path(os.environ.get('WINE_NX_FEX_DIR', horizon_wine / 'toolchains/fex-2609'))
 source = (source_dir / 'Source/Windows/WOW64/Module.cpp').read_text()
 start = source.index('bool BTCpuResetToConsistentStateImpl(')
-end = source.index('    if (Context::HandleSuspendInterrupt', start)
+# 2612 handles JIT guard pages before the suspend interrupt.
+end = source.find('    if (FEX::Windows::JITGuardPage::HandleJITGuardPage', start)
+if end == -1:
+    end = source.index('    if (Context::HandleSuspendInterrupt', start)
 entry = source[start:end] + '    return false;\n  }\n  return false;\n}\n'
 fixture = r'''
 #include <FEXCore/Utils/SHMStats.h>
@@ -19,7 +22,7 @@ constexpr unsigned EXCEPTION_ACCESS_VIOLATION = 0xc0000005;
 struct NativeContext { uint64_t X25; };
 struct Record { unsigned ExceptionCode; uint64_t ExceptionInformation[2]; };
 struct EXCEPTION_POINTERS { Record* ExceptionRecord; NativeContext* ContextRecord; };
-struct ThreadState { FEXCore::SHMStats::ThreadStats* ThreadStats; };
+struct ThreadState { FEXCore::SHMStats::ThreadStats* ThreadStats; void* CallRetStackBase; };
 static ThreadState* current;
 struct TLS { ThreadState* ThreadState() const { return current; } };
 static TLS GetTLS() { return {}; }
@@ -60,6 +63,12 @@ int main() {
   ThreadState thread {};
   current = &thread;
   stack_handles = true;
+#ifdef FEX_NX_GUEST_IMAGE
+  // A thread without a predictor has no guard pages to recover.
+  assert(!BTCpuResetToConsistentStateImpl(&pointers));
+  assert(!stack_calls);
+#endif
+  thread.CallRetStackBase = &thread;
   assert(BTCpuResetToConsistentStateImpl(&pointers));
   FEXCore::SHMStats::ThreadStats stats {};
   thread.ThreadStats = &stats;
@@ -70,6 +79,9 @@ int main() {
 '''
 with tempfile.TemporaryDirectory(prefix='fex-exception-init-') as directory:
     path = Path(directory)
+    # The original Switch module always uses a prediction stack.
+    if 'FEX_NX_GUEST_IMAGE' in source:
+        fixture = '#define FEX_NX_GUEST_IMAGE 1\n' + fixture
     (path / 'entry.cpp').write_text(fixture + entry + tests)
     cxx = arm64_host.compiler(os.environ.get('WINE_NX_HOST_CXX', '/usr/bin/clang++'), cxx=True)
     subprocess.run(cxx + arm64_host.flags(['-std=c++20', '-DARCHITECTURE_arm64=1', '-Wall', '-Wextra', '-Werror',

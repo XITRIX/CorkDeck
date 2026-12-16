@@ -9,7 +9,7 @@ source = (horizon_wine / 'source/fex_exceptions.c').read_text().replace(
 tests = r'''
 #include <assert.h>
 #include <stdio.h>
-static int fail_create;
+static int fail_create, fail_close;
 int threadTlsAlloc(void (*destroy)(void *))
 {
     pthread_key_t key;
@@ -24,7 +24,19 @@ Result __real_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack, 
     *t = (Thread){.entry = entry, .arg = arg};
     return 0;
 }
-Result __real_threadClose(Thread *t) { return t->started ? pthread_join(t->native, NULL) : 0; }
+Result __real_threadClose(Thread *t)
+{
+    if (fail_close) return 1;
+    if (t->started)
+    {
+        int rc = pthread_join(t->native, NULL);
+        struct exception_thread *owner = t->arg;
+        /* All TLS destructors have returned. Storage must still be live. */
+        assert(owner->slot->dump && owner->slot->stack_top && owner->slot->tls);
+        return rc;
+    }
+    return 0;
+}
 static void *run(void *arg)
 {
     Thread *t = arg;
@@ -61,6 +73,21 @@ int main(void)
     assert(__wrap_threadCreate(&threads[i], entry, NULL, NULL, 16384, 0, 0));
     for (i = 0; i < FEX_EXCEPTION_SLOTS; i++) assert(!__wrap_threadClose(&threads[i]));
     empty();
+    for (i = 0; i < 2; i++)
+        assert(!__wrap_threadCreate(&threads[i], entry, NULL, NULL, 16384, 0, 0));
+    struct fex_exception_slot *a = ((struct exception_thread *)threads[0].arg)->slot;
+    struct fex_exception_slot *b = ((struct exception_thread *)threads[1].arg)->slot;
+    pthread_mutex_lock(&slots_lock);
+    publish_slot(a, 1234);
+    publish_slot(b, 1234);
+    pthread_mutex_unlock(&slots_lock);
+    assert(a->tls == UINTPTR_MAX && a->dump && b->tls == 1234);
+    fail_close = 1;
+    assert(__wrap_threadClose(&threads[0]) && a->dump && b->dump);
+    fail_close = 0;
+    assert(!__wrap_threadClose(&threads[0]) && b->tls == 1234 && b->dump);
+    assert(!__wrap_threadClose(&threads[1]));
+    empty();
     for (n = 0; n < 128; n++)
     {
         for (i = 0; i < 4; i++)
@@ -72,14 +99,15 @@ int main(void)
         for (i = 0; i < 4; i++) assert(!__wrap_threadClose(&threads[i]));
         empty();
     }
-    puts("paging thread contexts: creation failure, slot exhaustion, unstarted cleanup and 512 thread lifetimes passed");
+    puts("native thread contexts: creation failure, slot exhaustion, unstarted cleanup and 512 thread lifetimes passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='autorun-swap-threads-') as directory:
     unit = Path(directory) / 'threads.c'
     binary = Path(directory) / 'threads'
     unit.write_text(source + tests)
-    subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-pthread', '-DWINE_NX_SWAP_POC',
-                    '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
-                    '-I' + str(horizon_wine / 'tests/swap_threads'), str(unit), '-o', str(binary)], check=True)
-    subprocess.run([str(binary)], check=True)
+    for platform in ('WINE_NX_SWAP_POC', '__SWITCH2__'):
+        subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-pthread', '-D' + platform,
+                        '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
+                        '-I' + str(horizon_wine / 'tests/swap_threads'), str(unit), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)

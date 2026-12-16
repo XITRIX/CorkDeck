@@ -6,8 +6,8 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'dlls/ntdll/unix/horizon.c').read_text()
-start = source.index('void horizon_continue_context( const CONTEXT *context )')
-end = source.index('\n}\n', start) + 3
+start = source.index('void horizon_continue_native_context( const CONTEXT *context )')
+end = source.index('\n}\n', source.index('void horizon_continue_context( const CONTEXT *context )')) + 3
 function = source[start:end]
 asm_start = function.index('    __asm__ volatile(')
 asm_end = function.index('    horizon_restore_exception_context', asm_start)
@@ -30,6 +30,11 @@ typedef struct {
 static ThreadExceptionDump result;
 /* Under FEX the translator continues the context; it gets the same x18 rule. */
 static int uses_fex, fex_calls;
+#ifdef __SWITCH2__
+static int ec;
+static int is_arm64ec(void) { return ec; }
+static ULONG_PTR pLdrInitializeThunk = 1000, pRtlUserThreadStart = 2000;
+#endif
 static CONTEXT fex_resume;
 static int horizon_uses_fex(void) { return uses_fex; }
 static void wine_nx_fex_continue_context(const CONTEXT *context) { fex_resume = *context; fex_calls++; }
@@ -57,6 +62,20 @@ int main(void) {
     ctx.ContextFlags = 0x400007;
     horizon_continue_context(&ctx);
     assert(fex_calls == 2 && fex_resume.X18 == 0x7ffc0000 && fex_resume.X[17] == 117 && ctx.X18 == 118);
+#ifdef __SWITCH2__
+    ctx.Pc = 0x7ffff9ad58;
+    horizon_continue_native_context(&ctx);
+    assert(fex_calls == 2 && result.pc.x == ctx.Pc && result.sp.x == ctx.Sp);
+    assert(result.cpu_gprs[18].x == 0x7ffc0000 && !memcmp(result.fpu_gprs, ctx.V, sizeof(ctx.V)));
+    ec = 1;
+    ctx.Pc = 0x7ffedac13e;
+    horizon_continue_context(&ctx);
+    assert(fex_calls == 2 && result.pc.x == ctx.Pc && result.sp.x == ctx.Sp);
+    assert(result.cpu_gprs[18].x == 0x7ffc0000 && !memcmp(result.fpu_gprs, ctx.V, sizeof(ctx.V)));
+    ctx.ContextFlags |= CONTEXT_ARM64_X18;
+    horizon_continue_context(&ctx);
+    assert(fex_calls == 2 && result.cpu_gprs[18].x == 118);
+#endif
     puts("NtContinue context conversion: integer/control/SIMD and implicit/explicit x18, natively and under FEX, passed");
 }
 '''
@@ -64,5 +83,6 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-continue-') as tmp:
     c = Path(tmp) / 'test.c'
     exe = Path(tmp) / 'test'
     c.write_text(fixture + function + tests)
-    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    for flags in ([], ['-D__SWITCH2__']):
+        subprocess.run(['clang', *flags, '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)

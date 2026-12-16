@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "steam_prerequisites.h"
 #include "../launcher_pe.h"
+#include "../launcher_ue_libraries.h"
 #include "steam_content.h"
 #include "steam_file.h"
 #include <curl/curl.h>
@@ -15,7 +16,9 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
-static const struct steam_prereq_catalog catalog[4] = {
+struct mono_file { uint32_t offset, size, mask; const char *name; };
+#include "wine_mono_index.h"
+static const struct steam_prereq_catalog catalog[] = {
     {"Visual C++ v14 (2015-2022), x86", "VC14-x86.exe",
      "https://download.visualstudio.microsoft.com/download/pr/"
      "bd1c8d9d-ba95-4eee-bc6e-df1fcc876373/"
@@ -45,9 +48,12 @@ static const struct steam_prereq_catalog catalog[4] = {
      "https://client-update.steamstatic.com/"
      "bins_win64.zip.119a215939f1426cff28bdf03a5c55fcd865720c",
      "5c9337cc6712adc696db81d483cc63663559bcf8604539f6b745883f505526d6",
-     64658652, 0x14c}};
+     64658652, 0x14c},
+    {"Wine Mono " MONO_VERSION, "wine-mono-" MONO_VERSION "-x86.tar.xz",
+     "https://dl.winehq.org/wine/wine-mono/" MONO_VERSION "/wine-mono-" MONO_VERSION "-x86.tar.xz",
+     MONO_ARCHIVE_SHA, MONO_ARCHIVE_SIZE, 0}};
 const struct steam_prereq_catalog *steam_prereq_catalog(unsigned int arch) {
-  return arch < 4 ? catalog + arch : NULL;
+  return arch < sizeof(catalog) / sizeof(*catalog) ? catalog + arch : NULL;
 }
 static int regular(const char *p) {
   struct stat s;
@@ -80,26 +86,37 @@ static int path(const char *root, const char *leaf, char out[512], int create) {
   n = snprintf(out, 512, "%s/%s", p, leaf);
   return n > 0 && n < 512;
 }
-/* The libraries of Microsoft's Visual C++ 2015-2022 package, MFC among them. */
-static int vc14_library(const char *name) {
-  return !strncasecmp(name, "vcruntime140", 12) ||
-         !strncasecmp(name, "msvcp140", 8) || !strncasecmp(name, "mfc140", 6) ||
-         !strncasecmp(name, "mfcm140", 7) || !strcasecmp(name, "concrt140.dll") ||
-         !strcasecmp(name, "vcomp140.dll") || !strcasecmp(name, "vccorlib140.dll") ||
-         !strcasecmp(name, "vcamp140.dll");
+/* File-based detection, following the Winetricks vcrun2022 recipe.
+ * Exact contents of the two pinned packages above, verified by the optional
+ * host package tests. Unknown/debug imports cannot be fixed by downloading
+ * a retail package. Only the x64 cabinet supplies vcruntime140_1.dll. */
+static const char *const vc14_common[] = {
+    "concrt140.dll", "mfc140.dll", "mfc140chs.dll", "mfc140cht.dll",
+    "mfc140deu.dll", "mfc140enu.dll", "mfc140esn.dll", "mfc140fra.dll",
+    "mfc140ita.dll", "mfc140jpn.dll", "mfc140kor.dll", "mfc140rus.dll",
+    "mfc140u.dll", "mfcm140.dll", "mfcm140u.dll", "msvcp140.dll",
+    "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll", "vcamp140.dll", "vccorlib140.dll",
+    "vcomp140.dll", "vcruntime140.dll", "vcruntime140_threads.dll"
+};
+static const char *vc14_library(const char *name, unsigned int arch) {
+  if (arch > STEAM_PREREQ_X64) return NULL;
+  if (arch == STEAM_PREREQ_X64 && !strcasecmp(name, "vcruntime140_1.dll"))
+    return "vcruntime140_1.dll";
+  for (size_t i = 0; i < sizeof(vc14_common) / sizeof(*vc14_common); ++i)
+    if (!strcasecmp(name, vc14_common[i])) return vc14_common[i];
+  return NULL;
 }
-static unsigned int need(const char *name) {
+static unsigned int need(const char *name, unsigned int arch) {
   /* An adjacent API DLL alone does not provide the Steam client interfaces.
    * This is an advisory dependency, not an ownership or readiness verdict. */
   if (!strcasecmp(name, "steam_api.dll") ||
       !strcasecmp(name, "steam_api64.dll"))
     return STEAM_PREREQ_STEAMWORKS;
-  if (!strcasecmp(name, "vcruntime140.dll") ||
-      !strncasecmp(name, "vcruntime140_", 13) ||
-      !strcasecmp(name, "msvcp140.dll") || !strncasecmp(name, "msvcp140_", 9) ||
-      !strcasecmp(name, "concrt140.dll") || vc14_library(name))
+  if (vc14_library(name, arch))
     return STEAM_PREREQ_VC14;
-  if (!strncasecmp(name, "msvcr", 5) || !strncasecmp(name, "msvcp", 5))
+  if (!strncasecmp(name, "msvcr", 5) ||
+      (!strncasecmp(name, "msvcp", 5) && strncasecmp(name, "msvcp140", 8)))
     return STEAM_PREREQ_LEGACY_VC;
   if (!strncasecmp(name, "d3dx", 4) || !strncasecmp(name, "xinput1_3", 9) ||
       !strncasecmp(name, "xaudio2_7", 9))
@@ -110,7 +127,7 @@ static unsigned int need(const char *name) {
 }
 /* steam_prereq_missing listens to the names pe_imports reads. Called from the
  * interface's thread only. */
-static void (*import_seen)(void *, const char *);
+static void (*import_seen)(void *, const char *, int);
 static void *import_context;
 static int pe_imports(const char *file, struct steam_prereq_requirements *v,
                       int main) {
@@ -133,6 +150,16 @@ static int pe_imports(const char *file, struct steam_prereq_requirements *v,
       !launcher_pe_read_at(&pe, off, nt, 24 + dir + 8))
     goto fail;
   count = launcher_u32(nt + 24 + dir - 4);
+  /* The CLR directory identifies a managed image even when mscoree.dll
+   * is already present. Native programs can optionally load mscoree too. */
+  if (main && count > 14 && launcher_u16(nt + 20) >= dir + 15 * 8 &&
+      launcher_pe_read_at(&pe, (uint64_t)off + 24 + dir + 14 * 8, desc, 8) &&
+      launcher_u32(desc) && launcher_u32(desc + 4) >= 72 &&
+      launcher_pe_read_rva(&pe, launcher_u32(desc), desc, 16) &&
+      launcher_u32(desc) >= 72 && launcher_u32(desc + 8) && launcher_u32(desc + 12)) {
+    v->needs |= STEAM_PREREQ_DOTNET;
+    v->managed = 1;
+  }
   if (main)
     v->architecture = machine == 0x8664 ? 1 : 0;
   ++v->files;
@@ -175,9 +202,9 @@ static int pe_imports(const char *file, struct steam_prereq_requirements *v,
       }
       if (j == sizeof(name))
         goto fail;
-      v->needs |= need(name);
+      v->needs |= need(name, machine == 0x8664);
       if (import_seen)
-        import_seen(import_context, name);
+        import_seen(import_context, name, k != 0);
     }
   }
   launcher_pe_close(&pe);
@@ -225,26 +252,88 @@ static void script_hints(const char *file,
       strstr(text, "ue4prereq") || strstr(text, "ueprereq"))
     v->needs |= STEAM_PREREQ_CUSTOM;
 }
+/* Steamworks Common Redistributables. Use the selected depot manifests,
+ * including on existing installs. Never infer a dependency from the game ID. */
+unsigned int steam_prereq_depots(const char *game) {
+  char file[768], line[768];
+  unsigned int mask = 0, lines = 0;
+  FILE *f;
+  if (!game || snprintf(file, sizeof(file), "%s/autorun-steam-install.ini", game) >= (int)sizeof(file) ||
+      !regular(file) || !(f = fopen(file, "rb"))) return 0;
+  while (lines++ < 512 && fgets(line, sizeof(line), f)) {
+    size_t n;
+    unsigned long id;
+    if (!strchr(line, '\n') && !feof(f)) { mask = 0; break; }
+    if (strncmp(line, "depot.", 6) || strspn(line+6, "0123456789") != 6 || line[12] != '=') continue;
+    n = strspn(line+13, "0123456789");
+    if (!n || n > 20 || strspn(line+13, "0") == n || line[13+n+strspn(line+13+n, "\r\n")]) continue;
+    id = strtoul(line+6, NULL, 10);
+    if (id >= 228981 && id <= 228985) mask |= STEAM_PREREQ_LEGACY_VC;
+    else if (id >= 228986 && id <= 228989) mask |= STEAM_PREREQ_VC14;
+    else if (id == 228990) mask |= STEAM_PREREQ_DX_HELPERS;
+    else if (id == 229020) mask |= STEAM_PREREQ_OPENAL;
+  }
+  if (ferror(f)) mask = 0;
+  fclose(f);
+  return mask;
+}
+
+/* A stale filename or a DLL for the other architecture is not a usable
+ * VC runtime. Keep other Wine builtins under the loader's machine rules. */
+static int vc_image(const char *path, unsigned int arch) {
+  struct launcher_pe pe;
+  unsigned char dos[64], nt[26];
+  int ok;
+  if (!launcher_pe_open(&pe, path)) return 0;
+  ok = launcher_pe_read_at(&pe, 0, dos, sizeof(dos)) &&
+       launcher_pe_read_at(&pe, launcher_u32(dos+60), nt, sizeof(nt)) &&
+       launcher_u16(nt+4) == (arch ? 0x8664 : 0x14c) &&
+       launcher_u16(nt+24) == (arch ? 0x20b : 0x10b) && (launcher_u16(nt+22) & 0x2000);
+  launcher_pe_close(&pe);
+  return ok;
+}
 struct missing_scan {
   struct steam_prereq_missing *out;
-  char folder[512], system[512];
+  char folder[512], system[512], package[512];
 };
-static void missing_seen(void *opaque, const char *name) {
+static void missing_seen(void *opaque, const char *name, int delayed) {
   struct missing_scan *m = opaque;
+  const char *vc;
   char p[768];
   unsigned int i;
   /* API sets are names the loader resolves itself, not files. */
   if (!strncasecmp(name, "api-ms-", 7) || !strncasecmp(name, "ext-ms-", 7) ||
       strchr(name, '/') || strchr(name, '\\'))
     return;
-  if (snprintf(p, sizeof(p), "%s/%s", m->folder, name) < (int)sizeof(p) && regular(p))
-    return;
-  if (snprintf(p, sizeof(p), "%s/%s", m->system, name) < (int)sizeof(p) && regular(p))
-    return;
+  vc = vc14_library(name, m->out->architecture);
+  for (unsigned int folder = 0; folder < 2; folder++) {
+    for (unsigned int alias = 0; alias < 2; alias++) {
+      if (alias && (!vc || !strcmp(vc, name))) break;
+      if (snprintf(p, sizeof(p), "%s/%s", folder ? m->system : m->folder,
+                   alias ? vc : name) >= (int)sizeof(p) || !regular(p)) continue;
+      if (!vc || vc_image(p, m->out->architecture)) return;
+      /* A wrong DLL beside the game shadows the system copy. Preserve it. */
+      goto missing;
+    }
+  }
+missing:
+  if (m->package[0]) {
+    for (i = 0; i < UE_LIB_COUNT; ++i) {
+      if (strcasecmp(name, ue_libraries[i].name)) continue;
+      if (ue_library_present(m->package, i)) return;
+      m->out->repair |= 1u << i;
+      /* A delayed SDK import can be optional. Report it separately from
+       * startup failures, but still try to recover the exact shipped file. */
+      if (delayed) {
+        m->out->delayed |= 1u << i;
+        return;
+      }
+    }
+  }
   for (i = 0; i < m->out->count; ++i)
     if (!strcasecmp(m->out->names[i], name))
       return;
-  if (vc14_library(name))
+  if (vc)
     m->out->vc14 = 1;
   if (m->out->count == sizeof(m->out->names) / sizeof(m->out->names[0]) ||
       strlen(name) >= sizeof(m->out->names[0])) {
@@ -253,8 +342,8 @@ static void missing_seen(void *opaque, const char *name) {
   }
   strcpy(m->out->names[m->out->count++], name);
 }
-int steam_prereq_missing(const char *root, const char *exe,
-                         struct steam_prereq_missing *out) {
+int steam_prereq_check(const char *root, const char *exe, unsigned int depots,
+                       struct steam_prereq_missing *out) {
   struct steam_prereq_requirements v = {0};
   struct missing_scan m = {.out = out};
   char *slash;
@@ -272,6 +361,10 @@ int steam_prereq_missing(const char *root, const char *exe,
   if (!read || v.architecture > 1)
     return 0;
   out->architecture = v.architecture;
+  out->managed = v.managed;
+#ifdef __SWITCH2__
+  if (v.architecture) ue_package(exe, m.package, sizeof(m.package));
+#endif
   if (snprintf(m.system, sizeof(m.system), "%s/drive_c/windows/%s", root,
                v.architecture ? "system32" : "syswow64") >= (int)sizeof(m.system) ||
       !directory(m.system, 0))
@@ -281,24 +374,18 @@ int steam_prereq_missing(const char *root, const char *exe,
   import_context = &m;
   read = pe_imports(exe, &v, 1);
   import_seen = NULL;
+  if (read && (depots & STEAM_PREREQ_VC14)) {
+    missing_seen(&m, "vcruntime140.dll", 0);
+    missing_seen(&m, "msvcp140.dll", 0);
+  }
   out->limited |= v.limited;
   return read;
 }
-/* One automatic attempt for an architecture: a second would end as the first. */
-int steam_prereq_tried(const char *root, unsigned int arch, int mark) {
-  char leaf[64], p[512];
-  snprintf(leaf, sizeof(leaf), "VC14-%s.added", arch ? "x64" : "x86");
-  if (!path(root, leaf, p, mark))
-    return 0;
-  if (mark) {
-    FILE *f = fopen(p, "wb");
-    if (f)
-      fclose(f);
-    return f != NULL;
-  }
-  return regular(p);
-}
 #include <dirent.h>
+int steam_prereq_missing(const char *root, const char *exe,
+                         struct steam_prereq_missing *out) {
+  return steam_prereq_check(root, exe, 0, out);
+}
 unsigned int steam_prereq_inspect(const char *game, const char *exe,
                                   const char *script,
                                   struct steam_prereq_requirements *v) {
@@ -312,6 +399,7 @@ unsigned int steam_prereq_inspect(const char *game, const char *exe,
   n = strlen(game);
   if (!directory(game, 0))
     return STEAM_PREREQ_PATH;
+  v->needs |= steam_prereq_depots(game);
   if (exe && *exe) {
     if (strncmp(exe, game, n) || exe[n] != '/' ||
         strlen(exe + n + 1) >= sizeof(relative))
@@ -570,7 +658,7 @@ static int unpack_name(const char *name, unsigned int arch, char out[64]) {
     return 0;
   memcpy(out, name, n);
   out[n] = 0;
-  return vc14_library(out);
+  return vc14_library(out, arch) != NULL;
 }
 static void unpack_file(struct unpacking *u, const char *name, const unsigned char *data, size_t size) {
   char p[768], tmp[784];
@@ -662,7 +750,7 @@ unsigned int steam_prereq_unpack(const char *root, unsigned int arch, unsigned i
   char package[512], system[512];
   struct statvfs v;
   *added = *kept = 0;
-  if (!c || !path(root, c->file, package, 0) || !steam_prereq_cached(root, arch))
+  if (arch > STEAM_PREREQ_X64 || !c || !path(root, c->file, package, 0) || !steam_prereq_cached(root, arch))
     return STEAM_PREREQ_INTEGRITY;
   if (snprintf(system, sizeof(system), "%s/drive_c/windows/%s", root, arch ? "system32" : "syswow64") >=
           (int)sizeof(system) || !directory(system, 0))
@@ -984,7 +1072,7 @@ unsigned int steam_prereq_prepare(const char *root, unsigned int arch,
   char leaf[64], p[512], text[256];
   const struct steam_prereq_catalog *c = steam_prereq_catalog(arch);
   out[0] = 0;
-  if (!c)
+  if (!c || arch > STEAM_PREREQ_X64)
     return STEAM_PREREQ_PATH;
   if (probe) {
     static unsigned int sequence;
@@ -1059,12 +1147,16 @@ const char *steam_prereq_error_text(unsigned int e) {
   case STEAM_PREREQ_FILESYSTEM:
     return "Could not save prerequisite files. Check SD filesystem.";
   case STEAM_PREREQ_NETWORK:
-    return "Microsoft HTTPS download failed. Check Wi-Fi and console clock.";
+    return "Download failed. Check Wi-Fi and the console clock.";
   case STEAM_PREREQ_INTEGRITY:
     return "Installer length or SHA-256 verification failed. Nothing was "
            "launched.";
   case STEAM_PREREQ_SPACE:
-    return "Not enough free SD space for the installer.";
+    return "Not enough free SD space. Free some space and press Play again.";
+  case STEAM_PREREQ_CONFLICT:
+    return "A different Wine Mono installation is present. Existing files were kept.";
+  case STEAM_PREREQ_MEMORY:
+    return "Not enough memory to unpack Wine Mono. Restart CorkDeck and try again.";
   case STEAM_PREREQ_CANCELLED:
     return "Cancelled. Partial prerequisite download removed.";
   case STEAM_PREREQ_PROBE_MISSING:
@@ -1075,4 +1167,150 @@ const char *steam_prereq_error_text(unsigned int e) {
   default:
     return "Unsafe or unavailable prerequisite path.";
   }
+}
+
+/* Wine Mono ships one XZ archive for both Windows architectures. The index is
+ * generated against the pinned MSI. Never interpret paths, links or commands
+ * from the downloaded archive. Stream the selected ranges in tar order. */
+#include <lzma.h>
+#define MONO_ROOT "/drive_c/windows/mono/mono-2.0/"
+#define MONO_COUNT (sizeof(mono_files) / sizeof(*mono_files))
+
+static int mono_path(char out[768], const char *root, const struct mono_file *file) {
+  int n = snprintf(out, 768, "%s" MONO_ROOT "%s", root, file->name);
+  return n > 0 && n < 768;
+}
+
+/* Return the number of bytes still needed. The same check works on cards
+ * provisioned offline and after an interrupted install, without marker files. */
+static unsigned int mono_plan(const char *root, unsigned int arch, uint64_t *needed) {
+  char name[768];
+  struct stat st;
+  *needed = 0;
+  if (arch > STEAM_PREREQ_X64)
+    return STEAM_PREREQ_PATH;
+  for (size_t i = 0; i < MONO_COUNT; ++i) {
+    const struct mono_file *file = &mono_files[i];
+    if (!(file->mask & (1u << arch))) continue;
+    if (!mono_path(name, root, file)) return STEAM_PREREQ_PATH;
+    if (!lstat(name, &st)) {
+      if (!S_ISREG(st.st_mode) || (uint64_t)st.st_size != file->size)
+        return STEAM_PREREQ_CONFLICT;
+    } else if (errno == ENOENT) {
+      *needed += file->size;
+    } else return STEAM_PREREQ_FILESYSTEM;
+  }
+  return 0;
+}
+
+int steam_mono_ready(const char *root, unsigned int arch) {
+  uint64_t needed;
+  return !mono_plan(root, arch, &needed) && !needed;
+}
+
+struct mono_reader {
+  lzma_stream stream;
+  FILE *archive;
+  unsigned char in[65536], out[65536];
+  struct steam_prereq_progress progress;
+  const struct steam_prereq_callbacks *cb;
+};
+
+static unsigned int mono_read(struct mono_reader *reader, uint64_t end, FILE *file) {
+  lzma_stream *stream = &reader->stream;
+  while (stream->total_out < end) {
+    size_t n = end - stream->total_out;
+    if (reader->cb && reader->cb->cancel && reader->cb->cancel(reader->cb->context))
+      return STEAM_PREREQ_CANCELLED;
+    if (!stream->avail_in) {
+      stream->avail_in = fread(reader->in, 1, sizeof(reader->in), reader->archive);
+      if (!stream->avail_in) return STEAM_PREREQ_INTEGRITY;
+      stream->next_in = reader->in;
+    }
+    if (n > sizeof(reader->out)) n = sizeof(reader->out);
+    stream->next_out = reader->out;
+    stream->avail_out = n;
+    lzma_ret result = lzma_code(stream, LZMA_RUN);
+    if (result == LZMA_MEM_ERROR || result == LZMA_MEMLIMIT_ERROR) return STEAM_PREREQ_MEMORY;
+    if (result != LZMA_OK && !(result == LZMA_STREAM_END && stream->total_out == end))
+      return STEAM_PREREQ_INTEGRITY;
+    n -= stream->avail_out;
+    if (file && n && fwrite(reader->out, 1, n, file) != n) return STEAM_PREREQ_FILESYSTEM;
+    reader->progress.downloaded = stream->total_out;
+    if (reader->cb && reader->cb->progress)
+      reader->cb->progress(reader->cb->context, &reader->progress);
+  }
+  return 0;
+}
+
+static unsigned int mono_add(struct mono_reader *reader, const char *root, const struct mono_file *entry) {
+  char target[768], tmp[800];
+  unsigned int error;
+  struct stat st;
+  FILE *file;
+  int fd;
+  if (!mono_path(target, root, entry)) return STEAM_PREREQ_PATH;
+  if (!lstat(target, &st))
+    return S_ISREG(st.st_mode) && (uint64_t)st.st_size == entry->size ? 0 : STEAM_PREREQ_CONFLICT;
+  if (errno != ENOENT) return STEAM_PREREQ_FILESYSTEM;
+  for (char *p = target + strlen(root) + 1; (p = strchr(p, '/')); ++p) {
+    *p = 0;
+    if (!directory(target, 1)) return STEAM_PREREQ_PATH;
+    *p = '/';
+  }
+  if (reader->stream.total_out > entry->offset) return STEAM_PREREQ_INTEGRITY;
+  if ((error = mono_read(reader, entry->offset, NULL))) return error;
+  snprintf(tmp, sizeof(tmp), "%s.corkdeck-new", target);
+  if (unlink(tmp) && errno != ENOENT) return STEAM_PREREQ_FILESYSTEM;
+  fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) return STEAM_PREREQ_FILESYSTEM;
+  if (!(file = fdopen(fd, "wb"))) {
+    close(fd);
+    unlink(tmp);
+    return STEAM_PREREQ_FILESYSTEM;
+  }
+  error = mono_read(reader, (uint64_t)entry->offset + entry->size, file);
+  if (!error && (fflush(file) || fsync(fd))) error = STEAM_PREREQ_FILESYSTEM;
+  if (fclose(file)) error = STEAM_PREREQ_FILESYSTEM;
+  if (!error && (!lstat(target, &st) || errno != ENOENT || rename(tmp, target)))
+    error = STEAM_PREREQ_FILESYSTEM;
+  if (error) unlink(tmp);
+  return error;
+}
+
+unsigned int steam_mono_install(const char *root, unsigned int arch, const struct steam_prereq_callbacks *cb) {
+  char package[512];
+  struct statvfs fs;
+  struct mono_reader *reader;
+  uint64_t needed;
+  unsigned int error = mono_plan(root, arch, &needed);
+  if (error || !needed) return error;
+  if (!path(root, catalog[STEAM_PREREQ_MONO].file, package, 1)) return STEAM_PREREQ_PATH;
+  if (!statvfs(root, &fs) && fs.f_frsize) {
+    uint64_t reserve = needed + (MONO_COUNT * 2 + 2) * (uint64_t)fs.f_frsize;
+    if (!regular(package)) reserve += MONO_ARCHIVE_SIZE;
+    if ((uint64_t)fs.f_bavail * fs.f_frsize < reserve) return STEAM_PREREQ_SPACE;
+  }
+  if ((error = steam_prereq_fetch(root, STEAM_PREREQ_MONO, cb))) return error;
+  /* The download path also verifies cached input. The loader DLL comes
+   * last, so a partially written prefix is never advertised as ready. */
+  reader = calloc(1, sizeof(*reader));
+  if (!reader) return STEAM_PREREQ_MEMORY;
+  reader->stream = (lzma_stream)LZMA_STREAM_INIT;
+  reader->cb = cb;
+  reader->progress.installing = 1;
+  reader->progress.total = (uint64_t)mono_files[MONO_COUNT-1].offset + mono_files[MONO_COUNT-1].size;
+  if (!(reader->archive = fopen(package, "rb"))) error = STEAM_PREREQ_FILESYSTEM;
+  else if (lzma_stream_decoder(&reader->stream, 80u * 1024u * 1024u, 0) != LZMA_OK)
+    error = STEAM_PREREQ_MEMORY;
+  else {
+    for (size_t i = 0; i < MONO_COUNT && !error; ++i)
+      if (mono_files[i].mask & (1u << arch)) error = mono_add(reader, root, &mono_files[i]);
+    if (!error && !steam_mono_ready(root, arch)) error = STEAM_PREREQ_FILESYSTEM;
+  }
+  if (reader->archive) fclose(reader->archive);
+  lzma_end(&reader->stream);
+  free(reader);
+  if (!error || error == STEAM_PREREQ_CANCELLED) steam_prereq_discard(root, STEAM_PREREQ_MONO);
+  return error;
 }

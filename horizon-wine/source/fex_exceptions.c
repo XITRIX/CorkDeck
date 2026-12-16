@@ -2,7 +2,10 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
-#ifdef WINE_NX_SWAP_POC
+/* Native service and graphics threads can fault before any Wine attachment.
+ * Keep their exception storage until libnx finishes thread TLS cleanup. */
+#if defined(WINE_NX_SWAP_POC) || defined(__SWITCH2__)
+#define NX_NATIVE_EXCEPTION_TLS
 #include <switch.h>
 #endif
 
@@ -18,9 +21,12 @@ struct fex_exception_slot
 
 struct fex_exception_slot wine_nx_fex_exception_slots[FEX_EXCEPTION_SLOTS];
 static pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
-#ifdef WINE_NX_SWAP_POC
+#ifdef NX_NATIVE_EXCEPTION_TLS
 static int slot_key = -1;
-#define get_slot() threadTlsGet( slot_key )
+/* Wrapped threads have a close owner. Only externally created threads
+ * need a TLS destructor to reclaim their exception storage. */
+static __thread struct fex_exception_slot *wrapped_slot;
+#define get_slot() (wrapped_slot ? wrapped_slot : threadTlsGet( slot_key ))
 static int set_slot( void *slot ) { threadTlsSet( slot_key, slot ); return 0; }
 #else
 static pthread_key_t slot_key;
@@ -40,9 +46,25 @@ static void detach( void *pointer )
     pthread_mutex_unlock( &slots_lock );
 }
 
+/* Caller holds slots_lock. The kernel can recycle TLS addresses before a
+ * zombie is joined. Retire that association before publishing its successor.
+ * The old owner still holds the allocation until its own threadClose. */
+static void publish_slot( struct fex_exception_slot *slot, uintptr_t tls )
+{
+#ifdef NX_NATIVE_EXCEPTION_TLS
+    for (unsigned int i = 0; i < FEX_EXCEPTION_SLOTS; i++)
+    {
+        struct fex_exception_slot *old = &wine_nx_fex_exception_slots[i];
+        if (__atomic_load_n( &old->tls, __ATOMIC_RELAXED ) == tls)
+            __atomic_store_n( &old->tls, UINTPTR_MAX, __ATOMIC_RELEASE );
+    }
+#endif
+    __atomic_store_n( &slot->tls, tls, __ATOMIC_RELEASE );
+}
+
 static void make_key(void)
 {
-#ifdef WINE_NX_SWAP_POC
+#ifdef NX_NATIVE_EXCEPTION_TLS
     if ((slot_key = threadTlsAlloc( detach )) < 0) key_error = ENOMEM;
 #else
     key_error = pthread_key_create( &slot_key, detach );
@@ -72,7 +94,7 @@ int wine_nx_fex_exception_attach(void)
             slot->dump = slot->stack_top = NULL;
             break;
         }
-        __atomic_store_n( &slot->tls, tls, __ATOMIC_RELEASE );
+        publish_slot( slot, tls );
         error = 0;
         break;
     }
@@ -82,8 +104,8 @@ int wine_nx_fex_exception_attach(void)
 
 void wine_nx_fex_exception_detach(void)
 {
-    /* The paging build keeps the context until libnx's thread TLS teardown. */
-#ifndef WINE_NX_SWAP_POC
+    /* Native wrappers retain the context through thread TLS teardown. */
+#ifndef NX_NATIVE_EXCEPTION_TLS
     void *slot;
     pthread_once( &slot_once, make_key );
     if (key_error || !(slot = get_slot())) return;
@@ -94,7 +116,7 @@ void wine_nx_fex_exception_detach(void)
 
 _Static_assert( sizeof(struct fex_exception_slot) == 24, "exception slot ABI" );
 
-#ifdef WINE_NX_SWAP_POC
+#ifdef NX_NATIVE_EXCEPTION_TLS
 struct exception_thread
 {
     Thread *thread;
@@ -102,7 +124,6 @@ struct exception_thread
     void *arg;
     struct fex_exception_slot *slot;
     struct exception_thread *next;
-    int entered;
 };
 static struct exception_thread *exception_threads;
 
@@ -110,10 +131,11 @@ static void exception_thread_entry( void *arg )
 {
     struct exception_thread *start = arg;
     uintptr_t tls;
-    start->entered = 1;
-    set_slot( start->slot );
+    wrapped_slot = start->slot;
     __asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );
-    __atomic_store_n( &start->slot->tls, tls, __ATOMIC_RELEASE );
+    pthread_mutex_lock( &slots_lock );
+    publish_slot( start->slot, tls );
+    pthread_mutex_unlock( &slots_lock );
     start->entry( start->arg );
 }
 
@@ -157,15 +179,25 @@ Result __wrap_threadCreate( Thread *thread, ThreadFunc entry, void *arg, void *s
 Result __wrap_threadClose( Thread *thread )
 {
     struct exception_thread **link, *start = NULL;
-    Result rc = __real_threadClose( thread );
-    if (R_FAILED(rc)) return rc;
+    Result rc;
+
+    /* Take the exact record before threadClose permits reuse of Thread *.
+     * Do not hold the list lock across a join or any native teardown. */
     pthread_mutex_lock( &slots_lock );
     for (link = &exception_threads; *link; link = &(*link)->next)
         if ((*link)->thread == thread) { start = *link; *link = start->next; break; }
     pthread_mutex_unlock( &slots_lock );
-    if (start)
+    rc = __real_threadClose( thread );
+    if (start && R_FAILED(rc))
     {
-        if (!start->entered) detach( start->slot );
+        pthread_mutex_lock( &slots_lock );
+        start->next = exception_threads;
+        exception_threads = start;
+        pthread_mutex_unlock( &slots_lock );
+    }
+    else if (start)
+    {
+        detach( start->slot );
         free( start );
     }
     return rc;

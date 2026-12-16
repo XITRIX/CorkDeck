@@ -17,6 +17,11 @@ unsigned int steam_cm_last_type(const struct steam_cm *c){(void)c;return 782;}
 int steam_cm_tick(struct steam_cm *c){(void)c;return 0;}
 int steam_cm_call(struct steam_cm *c,enum steam_service t,uint64_t id,uint32_t s,uint64_t j,const void *b,size_t n,struct steam_cm_message *m)
 {(void)c;(void)t;(void)id;(void)s;(void)j;(void)b;(void)n;(void)m;return 0;}
+int steam_backend_resolve_depots(struct steam_backend *b,struct steam_app *app)
+{ (void)b; (void)app; assert(0); return 0; }
+int steam_install_repair_libraries(struct steam_backend *b,const char *r,uint32_t a,
+                                   const struct steam_install_callbacks *c,unsigned mask)
+{ (void)b; (void)r; (void)a; (void)c; (void)mask; assert(0); return 0; }
 int steam_install_run(struct steam_backend *b,const char *r,uint32_t a,const struct steam_install_callbacks *c)
 {(void)b;(void)r;(void)a;(void)c;return 0;}
 static unsigned int discards;

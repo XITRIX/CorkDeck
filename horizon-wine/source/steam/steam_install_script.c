@@ -336,6 +336,47 @@ int steam_install_script_plan( const char *text, size_t size, const struct steam
     return ok;
 }
 
+unsigned steam_local_install_values( const struct steam_script_plan *plan, const char *exe,
+                                     const char *dir, const struct steam_script_op *values[2] )
+{
+    static const char root[] = "\\Registry\\Machine\\Software\\";
+    const struct steam_script_op *path = NULL;
+    size_t len = strlen( exe );
+    unsigned i;
+
+    if (len <= 4 || strcasecmp( exe + len - 4, ".exe" )) return 0;
+    /* A loose script has no installation marker tying it to this app.
+     * Require a unique Software\Publisher\Product matching the executable
+     * and pointing at the directory that actually contains it. */
+    for (i = 0; i < plan->count; ++i)
+    {
+        const struct steam_script_op *op = &plan->ops[i];
+        const char *publisher, *product;
+        if (op->kind != STEAM_SCRIPT_STRING || strcasecmp( op->name, "PATH_APPLICATION" ) ||
+            strcasecmp( op->text, dir ) || strncasecmp( op->key, root, sizeof(root) - 1 )) continue;
+        publisher = op->key + sizeof(root) - 1;
+        product = strchr( publisher, '\\' );
+        if (!product || product == publisher || strlen( product + 1 ) != len - 4 ||
+            strncasecmp( product + 1, exe, len - 4 )) continue;
+        if (path) return 0;
+        path = op;
+    }
+    if (!path) return 0;
+    values[0] = path;
+    for (i = 0; i < plan->count; ++i)
+    {
+        const struct steam_script_op *op = &plan->ops[i];
+        if (op->kind != STEAM_SCRIPT_STRING || strcasecmp( op->key, path->key ) ||
+            strcasecmp( op->name, "LANGUAGE" )) continue;
+        len = strlen( op->text );
+        if (len < 2 || len > 16 || strspn( op->text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-" ) != len)
+            continue;
+        values[1] = op;
+        return 2;
+    }
+    return 1;
+}
+
 uint64_t steam_install_script_mark( const char *text, size_t size, const struct steam_script_places *places )
 {
     /* The last word changes when what a script is turned into changes, so

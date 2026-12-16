@@ -33,6 +33,7 @@ fixture = r'''
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
 #define HORIZON_CURRENT_THREAD_HANDLE 0xfffffffeu
+#define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define max(a,b) ((a) > (b) ? (a) : (b))
 
 typedef struct { long long QuadPart; } LARGE_INTEGER;
@@ -54,11 +55,15 @@ struct horizon_server_handle_entry
     struct horizon_server_object *object;
 };
 struct horizon_server_connection { int reply_fd; };
-struct horizon_set_timer_request { unsigned int handle; long long expire; int period; };
-struct horizon_set_timer_reply { struct { unsigned int error; } header; int signaled; };
-struct horizon_cancel_timer_request { unsigned int handle; };
-struct horizon_cancel_timer_reply { struct { unsigned int error; } header; int signaled; };
-
+typedef unsigned int obj_handle_t, data_size_t;
+typedef long long timeout_t;
+typedef unsigned long long client_ptr_t;
+'''
+wire = (root / 'include/wine/server_protocol.h').read_text()
+for name in ('request_header', 'reply_header', 'set_timer_request', 'set_timer_reply',
+             'cancel_timer_request', 'cancel_timer_reply'):
+    fixture += re.search(r'^struct ' + name + r'\s*\{[^}]*\};', wire, re.M)[0] + '\n'
+fixture += r'''
 static long long clock_ns100 = 130000000000000000LL;   /* an ordinary NT time */
 static void NtQuerySystemTime( LARGE_INTEGER *now ) { now->QuadPart = clock_ns100; }
 static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy) { (void)o; (void)satisfy; }
@@ -89,7 +94,7 @@ static unsigned int horizon_server_find_typed_object_locked( unsigned int handle
 }
 
 /* Both replies carry the same error and previous state. */
-static struct horizon_set_timer_reply last_reply;
+static struct set_timer_reply last_reply;
 static int horizon_server_write_reply( int fd, const void *data, unsigned int size,
                                        const void *extra, unsigned int extra_size )
 {
@@ -121,7 +126,7 @@ static void timer_consume_signal( struct horizon_server_object *object )
 
 static void set_timer( unsigned int handle, long long expire, int period )
 {
-    struct horizon_set_timer_request request = { handle, expire, period };
+    struct set_timer_request request = { .handle = handle, .expire = expire, .period = period };
     struct horizon_server_connection connection = { 1 };
 
     horizon_server_handle_set_timer( &connection, (const unsigned char *)&request );
@@ -129,7 +134,7 @@ static void set_timer( unsigned int handle, long long expire, int period )
 
 static void cancel_timer( unsigned int handle )
 {
-    struct horizon_cancel_timer_request request = { handle };
+    struct cancel_timer_request request = { .handle = handle };
     struct horizon_server_connection connection = { 1 };
 
     horizon_server_handle_cancel_timer( &connection, (const unsigned char *)&request );
@@ -144,7 +149,7 @@ int main(void)
 
     /* Setting a timer does not signal it, and a wait on it looks again. */
     set_timer( 1, -16 * MS, 0 );
-    assert( !last_reply.header.error && !last_reply.signaled );
+    assert( !last_reply.__header.error && !last_reply.signaled );
     assert( objects[0].timer_when == clock_ns100 + 16 * MS && !timer_is_signaled( &objects[0] ) );
     assert( horizon_server_handle_polls_locked( 1 ) && horizon_server_handle_polls_locked( 2 ) );
     horizon_server_update_timers_locked();
@@ -204,7 +209,7 @@ int main(void)
     cancel_timer( 1 );
     assert( !horizon_server_timers );
     set_timer( 2, -MS, 0 );  /* not a timer: refused, and nothing is armed */
-    assert( last_reply.header.error == HORIZON_STATUS_INVALID_HANDLE );
+    assert( last_reply.__header.error == HORIZON_STATUS_INVALID_HANDLE );
     assert( !horizon_server_timers );
 
     puts( "Waitable timers: set does not signal, expiry does, reset, previous state, periods, "

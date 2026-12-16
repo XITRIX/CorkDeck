@@ -20,6 +20,7 @@ def function(marker):
 
 fixture = r'''
 #include <assert.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,9 @@ struct vulkan_device {
     struct { VkDevice device; } host;
     PFN_vkGetMemoryHostPointerPropertiesEXT p_vkGetMemoryHostPointerPropertiesEXT;
     PFN_vkAllocateMemory p_vkAllocateMemory;
+    PFN_vkFreeMemory p_vkFreeMemory;
+    VkDeviceMemory nx_image_block;
+    uint32_t nx_image_type, nx_image_requests;
     PFN_vkMapMemory p_vkMapMemory;
     PFN_vkMapMemory2KHR p_vkMapMemory2KHR;
     PFN_vkUnmapMemory p_vkUnmapMemory;
@@ -61,13 +65,37 @@ struct device_memory {
     struct { struct { VkDeviceMemory device_memory; } host; } obj;
     VkDeviceSize size;
     void *vm_map;
+    struct vulkan_device *cached_device;
+    struct device_memory *cached_next;
 } memory;
+static unsigned cache_ops;
+static void armDCacheFlush(void *addr, size_t size)
+{
+    assert(addr == (void *)0x12f90000 && size == 4194304);
+    ++cache_ops;
+}
+static struct device_memory *nx_cached_maps;
+static pthread_mutex_t nx_cached_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct vulkan_device *vulkan_device_from_handle(VkDevice d)
 { assert(d == (VkDevice)1); return &device; }
 static struct device_memory *device_memory_from_handle(VkDeviceMemory m)
 { assert(m == (VkDeviceMemory)2); return &memory; }
 static void horizon_get_address_space_limits(void **start, void **limit)
 { *start = (void *)0x200000; *limit = (void *)host_limit; }
+static unsigned native_requests, native_frees;
+static VkResult native_alloc(VkDevice d, const VkMemoryAllocateInfo *info,
+                             const VkAllocationCallbacks *cb, VkDeviceMemory *out)
+{
+    assert(d == (VkDevice)3 && !cb && info->allocationSize == 64 * 1048576);
+    native_requests++;
+    *out = (VkDeviceMemory)123;
+    return VK_SUCCESS;
+}
+static void native_free(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *cb)
+{
+    assert(d == (VkDevice)3 && !cb && m == (VkDeviceMemory)123);
+    native_frees++;
+}
 static void nx_vk_trace(const char *format, ...) { (void)format; }
 static BOOL nx_memory_log_failure(void) { return TRUE; }
 static size_t host_free, free_queries;
@@ -128,6 +156,9 @@ static VkResult host_map2(VkDevice d, const VkMemoryMapInfoKHR *info, void **p)
 }
 static void host_unmap(VkDevice d, VkDeviceMemory m)
 { assert(d == (VkDevice)3 && m == (VkDeviceMemory)4); unmaps++; }
+static VkMemoryDedicatedAllocateInfo retry_resource = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+static VkMemoryAllocateFlagsInfo retry_flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                                .pNext = &retry_resource};
 static VkResult host_allocate(VkDevice d, const VkMemoryAllocateInfo *info,
                               const VkAllocationCallbacks *callbacks, VkDeviceMemory *m)
 {
@@ -135,6 +166,9 @@ static VkResult host_allocate(VkDevice d, const VkMemoryAllocateInfo *info,
     assert(d == (VkDevice)3 && !callbacks);
     assert(imported && imported->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
     assert(imported->pHostPointer == allocation_pointer && info->allocationSize == 256 * 1048576);
+    assert(imported->pNext == &retry_flags && retry_flags.pNext == &retry_resource);
+    assert(!(retry_flags.flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT));
+    if (retry_resource.buffer) assert(retry_flags.flags == VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
     device_allocations++;
     if (!device_allocation_result) *m = (VkDeviceMemory)4;
     return device_allocation_result;
@@ -147,6 +181,12 @@ for marker in ('void wine_nx_vulkan_set_host_reserve(',
                'static BOOL nx_uses_32bit_address_space(',
                'static BOOL nx_driver_maps_preferred(',
                'static BOOL nx_can_import_fragmented_memory(',
+               'static BOOL nx_image_block_request(',
+               'static VkResult nx_image_block_retry(',
+               'static void nx_trim_image_block(',
+               'static void nx_cache_mapping(',
+               'void wine_nx_vk_sync_cached(',
+               'static BOOL nx_cached_buffer_type(',
                'static VkResult import_external_host_memory(',
                'static VkResult allocate_external_host_memory(',
                'static VkResult win32u_vkMapMemory2KHR(',
@@ -158,7 +198,7 @@ static VkResult retry_fragmented_allocation(VkResult res, unsigned *attempts, BO
 {
     struct vulkan_device *device = vulkan_device_from_handle((VkDevice)1);
     VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                 .allocationSize = 256 * 1048576};
+                                 .allocationSize = 256 * 1048576, .pNext = &retry_flags};
     VkMemoryAllocateInfo *alloc_info = &info;
     VkImportMemoryHostPointerInfoEXT host_pointer_info = {0};
     VkDeviceMemory host_device_memory = VK_NULL_HANDLE;
@@ -168,7 +208,7 @@ static VkResult retry_fragmented_allocation(VkResult res, unsigned *attempts, BO
     unsigned alloc_attempts = 1;
     void *mapping = NULL;
 '''
-fixture += function('    if (res == VK_ERROR_OUT_OF_HOST_MEMORY && host_import_retry)')
+fixture += function('    if (host_import_retry && (res == VK_ERROR_OUT_OF_HOST_MEMORY')
 fixture += r'''
     memory.vm_map = mapping;
     *attempts = alloc_attempts;
@@ -219,17 +259,17 @@ int main(int argc, char **argv)
         flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         assert(!nx_can_import_fragmented_memory(&info));
         flags.flags = VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
-        assert(!nx_can_import_fragmented_memory(&info));
+        assert(nx_can_import_fragmented_memory(&info) == (!wow64 && host_limit > 0x100000000ULL));
         info.pNext = &capture;
         capture.opaqueCaptureAddress = 65536;
         assert(!nx_can_import_fragmented_memory(&info));
         info.pNext = &dedicated;
         assert(nx_can_import_fragmented_memory(&info) == (!wow64 && host_limit > 0x100000000ULL));
         dedicated.image = (VkImage)1;
-        assert(!nx_can_import_fragmented_memory(&info));
+        assert(nx_can_import_fragmented_memory(&info) == (!wow64 && host_limit > 0x100000000ULL));
         dedicated.image = VK_NULL_HANDLE;
         dedicated.buffer = (VkBuffer)1;
-        assert(!nx_can_import_fragmented_memory(&info));
+        assert(nx_can_import_fragmented_memory(&info) == (!wow64 && host_limit > 0x100000000ULL));
         dedicated.sType = VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_MEMORY_ALLOCATE_INFO_NV;
         assert(!nx_can_import_fragmented_memory(&info));
         dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM;
@@ -326,11 +366,169 @@ int main(int argc, char **argv)
         allocation_result = 1;
         assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_HOST_MEMORY, &attempts, &reclaim) == VK_ERROR_OUT_OF_HOST_MEMORY);
         assert(device_allocations == 2 && !memory.vm_map && attempts == 1 && reclaim && frees == 6);
+        assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY, &attempts, &reclaim) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(device_allocations == 2 && !memory.vm_map && attempts == 1 && frees == 6);
+        allocation_result = 0;
+        host_type_bits = 1;
+        device_allocation_result = VK_SUCCESS;
+        retry_resource.buffer = (VkBuffer)1;
+        retry_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+        assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY, &attempts, &reclaim) == VK_SUCCESS);
+        assert(device_allocations == 3 && memory.vm_map == allocation_pointer && attempts == 2 && !reclaim);
+        NtFreeVirtualMemory(GetCurrentProcess(), &memory.vm_map, &size, MEM_RELEASE);
+        assert(frees == 7);
+        assert(retry_flags.flags == (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT));
+        retry_resource.buffer = VK_NULL_HANDLE;
+        retry_resource.image = (VkImage)1;
+        device_allocation_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY, &attempts, &reclaim) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(device_allocations == 4 && attempts == 2 && memory.vm_map == allocation_pointer);
+        assert(retry_flags.flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT);
+        NtFreeVirtualMemory(GetCurrentProcess(), &memory.vm_map, &size, MEM_RELEASE);
+        retry_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        assert(retry_fragmented_allocation(VK_ERROR_OUT_OF_DEVICE_MEMORY, &attempts, &reclaim) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(device_allocations == 4 && attempts == 1 && !memory.vm_map && frees == 8);
+
+        /* The host exposes only the cached type for an ordinary UMA block. */
+        const uint32_t uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        physical.memory_properties.memoryTypeCount = 3;
+        VkMemoryType *types = physical.memory_properties.memoryTypes;
+        types[1] = (VkMemoryType){uma, 0};
+        types[2] = (VkMemoryType){uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0};
+        host_type_bits = 1u << 2;
+        retry_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        alloc = (VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                      .memoryTypeIndex=1, .allocationSize=64*mib, .pNext=&retry_flags};
+        imported = (VkImportMemoryHostPointerInfoEXT){0};
+        assert(allocate_external_host_memory(&device,&alloc,uma,&imported)==VK_ERROR_FEATURE_NOT_PRESENT);
+        retry_resource.image = VK_NULL_HANDLE;
+        types[2].heapIndex = 1;
+        assert(allocate_external_host_memory(&device,&alloc,uma,&imported)==VK_ERROR_FEATURE_NOT_PRESENT);
+        types[2].heapIndex = 0;
+        types[2].propertyFlags &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        assert(allocate_external_host_memory(&device,&alloc,uma,&imported)==VK_ERROR_FEATURE_NOT_PRESENT);
+        assert(frees == 11 && alloc.memoryTypeIndex == 1 && !imported.pHostPointer);
+        types[2].propertyFlags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        assert(allocate_external_host_memory(&device,&alloc,uma,&imported)==VK_SUCCESS);
+        assert(alloc.memoryTypeIndex==2 && alloc.allocationSize==64*mib && alloc.pNext==&imported);
+        assert(imported.pHostPointer==allocation_pointer && imported.pNext==&retry_flags);
+        NtFreeVirtualMemory(GetCurrentProcess(), &imported.pHostPointer, &size, MEM_RELEASE);
+        assert(frees == 12);
+
+        /* A host-import success was followed by an unsupported tiled image
+         * bind. Keep these allocation and memory type flags unchanged. */
+        const uint32_t local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        types[0] = (VkMemoryType){local, 0};
+        types[2].propertyFlags &= ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        imported = (VkImportMemoryHostPointerInfoEXT){0};
+        alloc.memoryTypeIndex = 0;
+        alloc.pNext = &retry_flags;
+        assert(allocate_external_host_memory(&device,&alloc,local,&imported)==VK_ERROR_FEATURE_NOT_PRESENT);
+        assert(!nx_image_block_request(&alloc,local));
+        retry_flags.flags = VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+        retry_resource.image = (VkImage)1;
+        assert(!nx_image_block_request(&alloc,local));
+        retry_resource.image = VK_NULL_HANDLE;
+        assert(nx_image_block_request(&alloc,local));
+        host_free = 3000*mib;
+        device.p_vkAllocateMemory = native_alloc;
+        device.p_vkFreeMemory = native_free;
+        VkDeviceMemory out = (VkDeviceMemory)42;
+        VkResult oom = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        for(int i=0;i<4;i++) {
+            assert(nx_image_block_retry(&device,&alloc,local,VK_SUCCESS,&out)==VK_SUCCESS);
+            assert(native_requests == (i>0) && out == (VkDeviceMemory)42);
+        }
+        assert(nx_image_block_retry(&device,&alloc,local,VK_ERROR_DEVICE_LOST,&out)==VK_ERROR_DEVICE_LOST);
+        assert(nx_image_block_retry(&device,&alloc,local,oom,&out)==VK_SUCCESS);
+        assert(out == (VkDeviceMemory)123 && !native_frees && !device.nx_image_block);
+        assert(nx_image_block_retry(&device,&alloc,local,oom,&out)==oom);
+        device.nx_image_requests = 1;
+        assert(nx_image_block_retry(&device,&alloc,local,VK_SUCCESS,&out)==VK_SUCCESS);
+        alloc.memoryTypeIndex = 1;
+        assert(nx_image_block_retry(&device,&alloc,uma,oom,&out)==VK_SUCCESS);
+        assert(native_requests==3 && native_frees==1 && !device.nx_image_block);
+        device.nx_image_requests = 1;
+        host_free = 512*mib;
+        alloc.memoryTypeIndex = 0;
+        assert(nx_image_block_retry(&device,&alloc,local,VK_SUCCESS,&out)==VK_SUCCESS);
+        assert(native_requests==3 && !device.nx_image_block);
+    }
+    /* The unused native image reserve must be returned exactly once,
+     * even if the driver doesn't see an OOM before Wine does. */
+    device.p_vkFreeMemory = native_free;
+    device.nx_image_block = (VkDeviceMemory)123;
+    unsigned before = native_frees;
+    host_free = 1024*mib;
+    nx_trim_image_block(&device);
+    assert(native_frees == before && device.nx_image_block);
+    host_free = 810*mib;
+    nx_trim_image_block(&device);
+    nx_trim_image_block(&device);
+    assert(native_frees == before+1 && !device.nx_image_block);
+
+    /* Replay Celeste's low 4 MiB upload buffer on a wide host. */
+    if (host_limit > 0x100000000ULL) {
+        zero_bits = UINT32_MAX;
+        teb.WowTebOffset = 0x2000;
+        allocation_pointer = (void *)0x12f90000;
+        physical.map_placed_align = 0;
+        physical.memory_properties.memoryTypeCount = 3;
+        VkMemoryType *types = physical.memory_properties.memoryTypes;
+        types[1] = (VkMemoryType){7,0};
+        types[2] = (VkMemoryType){11,1};
+        host_type_bits = 4;
+        alloc = (VkMemoryAllocateInfo){.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                      .memoryTypeIndex=1, .allocationSize=4*mib};
+        imported = (VkImportMemoryHostPointerInfoEXT){0};
+        assert(!nx_cached_buffer_type(&physical.memory_properties,4,&alloc,7));
+        types[2].heapIndex = 0;
+        alloc.pNext = &retry_resource;
+        retry_resource.image = (VkImage)1;
+        assert(!nx_cached_buffer_type(&physical.memory_properties,4,&alloc,7));
+        alloc.pNext = NULL;
+        assert(!nx_cached_buffer_type(&physical.memory_properties,0,&alloc,7));
+        assert(allocate_external_host_memory(&device,&alloc,7,&imported)==VK_SUCCESS);
+        assert(alloc.memoryTypeIndex==2 && imported.pHostPointer==allocation_pointer && cache_ops==1);
+        memory.cached_device = &device;
+        memory.size = alloc.allocationSize;
+        memory.vm_map = imported.pHostPointer;
+        assert(win32u_vkMapMemory((VkDevice)1,(VkDeviceMemory)2,0,VK_WHOLE_SIZE,0,&p)==VK_SUCCESS);
+        assert(p==allocation_pointer && cache_ops==2 && nx_cached_maps==&memory);
+        struct vulkan_device other = {0};
+        wine_nx_vk_sync_cached(&other);
+        assert(cache_ops==2);
+        wine_nx_vk_sync_cached(&device);
+        assert(cache_ops==3);
+        nx_cache_mapping(&memory,FALSE);
+        nx_cache_mapping(&memory,FALSE);
+        wine_nx_vk_sync_cached(&device);
+        assert(cache_ops==4 && !nx_cached_maps);
     }
     puts("Vulkan: guest-width policy, imports, fragmented allocation recovery, mapping APIs and failure cleanup passed");
 }
 '''
 
+# Persistent DXVK mappings must be synchronized even with the timeline
+# semaphore and Submit2 entry points. Cover the generated 32-bit thunks.
+thunks = (root / 'dlls/winevulkan/vulkan_thunks.c').read_text()
+for name in ('vkGetFenceStatus','vkWaitForFences','vkWaitSemaphores','vkWaitSemaphoresKHR',
+             'vkGetSemaphoreCounterValue','vkGetSemaphoreCounterValueKHR','vkQueueWaitIdle','vkDeviceWaitIdle'):
+    body = thunks.split('static NTSTATUS thunk32_' + name + '(', 1)[1].split('return STATUS_SUCCESS;', 1)[0]
+    hook = 'NX_VK_SYNC_QUEUE(params)' if name == 'vkQueueWaitIdle' else 'NX_VK_SYNC_DEVICE(params)'
+    assert body.index('params->result = ') < body.index(hook)
+for name in ('vkQueuePresentKHR','vkQueueSubmit','vkQueueSubmit2','vkQueueSubmit2KHR',
+             'vkAcquireNextImageKHR','vkWaitForFences','vkWaitSemaphores','vkWaitSemaphoresKHR','vkMapMemory'):
+    body = thunks.split('static NTSTATUS thunk32_' + name + '(', 1)[1].split('return STATUS_SUCCESS;', 1)[0]
+    detail = body.split('NX_GPU_BEGIN(' + name + ', ', 1)[1].split(');', 1)[0]
+    assert detail in ('0','params->timeout','params->submitCount','params->size')
+    assert body.index('NX_GPU_BEGIN(') < body.index('params->result = ') < body.index('NX_GPU_END(' + name + ', params->result)')
+for fn, dispatch in [('win32u_vkQueueSubmit','device->p_vkQueueSubmit('),('queue_submit','p_vkQueueSubmit2(')]:
+    body = function('static VkResult ' + fn + '(')
+    assert body.index('wine_nx_vk_sync_cached( queue->device )') < body.index('res = ' + dispatch)
+assert 'nx_cache_mapping( memory, FALSE )' in function('static VkResult win32u_vkUnmapMemory2KHR(')
+assert 'nx_cache_mapping( memory, FALSE )' in function('static void win32u_vkFreeMemory(')
 allocation = function('static VkResult win32u_vkAllocateMemory(')
 assert '!nx_driver_maps_preferred() &&' in allocation
 assert 'allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info )' in allocation
@@ -338,7 +536,7 @@ with tempfile.TemporaryDirectory(prefix='vulkan-wow64-mapping-') as directory:
     directory = Path(directory)
     (directory / 'test.c').write_text(fixture)
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-D__SWITCH__', '-DWINE_NX_SWAP_POC', '-D_WIN64', '-DWINE_UNIX_LIB',
+                    '-fsanitize=address,undefined', '-D__SWITCH__', '-D__SWITCH2__', '-DWINE_NX_SWAP_POC', '-D_WIN64', '-DWINE_UNIX_LIB',
                     '-D__WINESRC__', '-I', str(root / 'include'), str(directory / 'test.c'),
                     '-o', str(directory / 'test')], check=True)
     for limit in ('0x100000000', '0x1000000000', '0x8000000000'):

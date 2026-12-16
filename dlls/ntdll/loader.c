@@ -4184,6 +4184,25 @@ static WINE_MODREF *wine_nx_find_ntdll_bruteforce(void)
     return NULL;
 }
 
+/* Bootstrap RTL status raises must reach the mapped ARM64 ntdll. The
+ * Windows ABI uses x18 for the TEB. The native runtime reserves it. */
+static void (WINAPI *wine_nx_pe_raise)( EXCEPTION_RECORD * );
+
+void WINAPI RtlRaiseException( EXCEPTION_RECORD *record )
+{
+    if (wine_nx_pe_raise)
+    {
+        ULONG_PTR saved;
+        TEB *teb = NtCurrentTeb();
+        __asm__ volatile( "mov %0, x18\n\tmov x18, %1" : "=&r"(saved) : "r"(teb) : "memory" );
+        wine_nx_pe_raise( record );
+        __asm__ volatile( "mov x18, %0" :: "r"(saved) : "memory" );
+        return;
+    }
+    wine_nx_trace( "[LDR] exception before PE dispatch setup status=%08x", (unsigned)record->ExceptionCode );
+    NtTerminateProcess( NtCurrentProcess(), record->ExceptionCode );
+}
+
 static void wine_nx_patch_ntdll_dispatchers(void)
 {
     static BOOL patched;
@@ -4232,6 +4251,7 @@ static void wine_nx_patch_ntdll_dispatchers(void)
     if (pe_teb) *pe_teb = NtCurrentTeb();
     /* the page is not always at 0x7ffe0000 on Horizon (virtual_alloc_first_teb) */
     if (pe_user_shared_data) *pe_user_shared_data = user_shared_data;
+    wine_nx_pe_raise = RtlFindExportedRoutineByName( ntdll->ldr.DllBase, "RtlRaiseException" );
     patched = TRUE;
 
     wine_nx_trace( "[LDR] PE ntdll dispatchers patched syscall=%p unix=%p handle=%p teb=%p",
@@ -4454,7 +4474,9 @@ NTSTATUS wine_nx_loader_bootstrap( const UNICODE_STRING *main_nt_name )
 }
 
 /* Load only native modules here. The x86 ntdll loader owns guest imports/TLS. */
-NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize, BOOL fex )
+#include "../../horizon-wine/fex/guest_image.h"
+NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize, BOOL fex,
+                                       const struct nx_guest_image *image )
 {
     const WCHAR *names[] = { L"ntdll.dll", L"wow64.dll", L"wow64win.dll",
                             fex ? L"libwow64fex.dll" : L"winebox64.dll" };
@@ -4473,6 +4495,22 @@ NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *native_ntdll, void **initialize,
     }
     if (!status)
     {
+        if (image && image->size)
+        {
+            struct nx_guest_image *slots[3];
+            for (i = 0; i < ARRAY_SIZE(slots); i++)
+            {
+                slots[i] = RtlFindExportedRoutineByName( loaded[i+1]->ldr.DllBase, "__wine_nx_guest_image_v1" );
+                if (!slots[i])
+                {
+                    wine_nx_trace( "[GUEST-IMAGE] module %u lacks alias support", i+1 );
+                    RtlLeaveCriticalSection( &loader_section );
+                    return STATUS_REVISION_MISMATCH;
+                }
+            }
+            for (i = 0; i < ARRAY_SIZE(slots); i++) *slots[i] = *image;
+            wine_nx_trace( "[GUEST-IMAGE] WoW64, win32u bridge and FEX configured" );
+        }
         node_ntdll = loaded[0]->ldr.DdagNode;
         wine_nx_patch_ntdll_dispatchers();
         status = alloc_thread_tls();
@@ -5137,25 +5175,36 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
     WINE_MODREF *wm = NULL;
     NTSTATUS nts;
     ULONG flags = 0;
-    WCHAR *dllname;
+    WCHAR local_name[128], *name = local_name, *dllname;
+    HMODULE loaded = NULL;
     WCHAR *path_name = NULL, *dummy;
     char namebuf[128];
 
     wine_nx_restore_pe_teb();
+    /* LdrLoadDll takes a counted name. The extension and search path
+     * helpers both require a terminated string, even at a page boundary. */
+    if (!libname || !libname->Buffer || libname->Length % sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+    if (libname->Length >= sizeof(local_name) &&
+        !(name = RtlAllocateHeap( GetProcessHeap(), 0, libname->Length + sizeof(WCHAR) )))
+        return STATUS_NO_MEMORY;
+    memcpy( name, libname->Buffer, libname->Length );
+    name[libname->Length / sizeof(WCHAR)] = 0;
     wine_nx_trace( "[NXLDR] enter name=%s search=%p flags_ptr=%p module_ptr=%p teb=%p",
                    wine_nx_us_ascii( libname, namebuf, sizeof(namebuf) ), search_path,
                    load_flags, hModule, NtCurrentTeb() );
-    dllname = append_dll_ext( libname->Buffer );
+    dllname = append_dll_ext( name );
 
     if (load_flags) flags = *load_flags;
     if (!search_path || ((ULONG_PTR)search_path & 1))
     {
-        nts = LdrGetDllPath( libname->Buffer, (ULONG_PTR)search_path & load_library_search_flags,
+        nts = LdrGetDllPath( name, (ULONG_PTR)search_path & load_library_search_flags,
                              &path_name, &dummy );
         wine_nx_trace( "[NXLDR] path name=%s status=%08x path=%p",
                        namebuf, (unsigned int)nts, path_name );
         if (nts)
         {
+            if (name != local_name) RtlFreeHeap( GetProcessHeap(), 0, name );
             RtlFreeHeap( GetProcessHeap(), 0, dllname );
             return nts;
         }
@@ -5164,7 +5213,7 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
 
     RtlEnterCriticalSection( &loader_section );
 
-    nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );
+    nts = load_dll( path_name, dllname ? dllname : name, flags, &wm, FALSE );
     wine_nx_trace( "[NXLDR] load name=%s status=%08x wm=%p",
                    namebuf, (unsigned int)nts, wm );
 
@@ -5179,13 +5228,14 @@ NTSTATUS WINAPI DECLSPEC_HOTPATCH LdrLoadDll(LPCWSTR search_path, DWORD *load_fl
             wm = NULL;
         }
     }
-    if (wm) *hModule = wm->ldr.DllBase;
+    if (wm) *hModule = loaded = wm->ldr.DllBase;
 
     RtlLeaveCriticalSection( &loader_section );
+    if (name != local_name) RtlFreeHeap( GetProcessHeap(), 0, name );
     RtlFreeHeap( GetProcessHeap(), 0, dllname );
     if (path_name != search_path) RtlReleasePath( path_name );
     wine_nx_trace( "[NXLDR] return name=%s status=%08x module=%p",
-                   namebuf, (unsigned int)nts, wm ? wm->ldr.DllBase : NULL );
+                   namebuf, (unsigned int)nts, loaded );
     return nts;
 }
 

@@ -2,8 +2,18 @@ cmake_minimum_required(VERSION 3.18)
 
 project(wine_nx_probe LANGUAGES C CXX ASM)
 
+if(NINTENDO_SWITCH2)
+    set(LIBNX "${NX_ROOT}")
+    get_filename_component(DEVKITA64 "${CMAKE_C_COMPILER}/../.." ABSOLUTE)
+    add_compile_definitions(SWITCH=1 NX _GNU_SOURCE)
+    add_compile_options(-ffixed-x18 "-idirafter${DEVKITPRO}/portlibs/switch/include")
+endif()
+
 set(WINE_NX_BOOT_BUNDLE "" CACHE PATH "Verified Atmosphere/HOC boot payload bundle")
 if(WINE_NX_BOOT_BUNDLE)
+    if(NINTENDO_SWITCH2)
+        message(FATAL_ERROR "The Atmosphere boot bundle is for the original Switch")
+    endif()
     set(WINE_NX_BOOT_ROMFS_FILES "")
     foreach(file setup_boot_manifest.h romfs/setup/loader-stock.kip romfs/setup/loader-hoc.kip
                  romfs/setup/mesosphere.bin
@@ -21,12 +31,38 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Compile Wine's own object lifetime and wait algorithms into both hosts.
+set(WINE_SERVER_CORE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_core.inc")
+set(WINE_SERVER_TABLE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_table.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_core.py" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}"
+    DEPENDS tools/wine_server_core.py ../server/object.h ../server/object.c
+            ../server/handle.c ../server/thread.c ../server/event.c ../server/semaphore.c ../server/mutex.c VERBATIM)
+set(WINE_SERVER_CONTEXT "${CMAKE_CURRENT_BINARY_DIR}/wine_server_context.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_CONTEXT}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_context.py" "${WINE_SERVER_CONTEXT}"
+    DEPENDS tools/wine_server_context.py ../server/thread.c VERBATIM)
+set(WINE_SERVER_IMAGE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_image.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_IMAGE}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_image.py" "${WINE_SERVER_IMAGE}"
+    DEPENDS tools/wine_server_image.py ../server/mapping.c VERBATIM)
+set(WINE_SERVER_ATOM "${CMAKE_CURRENT_BINARY_DIR}/wine_server_atom.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_ATOM}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_atom.py" "${WINE_SERVER_ATOM}"
+    DEPENDS tools/wine_server_atom.py ../server/atom.c ../server/unicode.c VERBATIM)
+set(WINE_SERVER_HOOK "${CMAKE_CURRENT_BINARY_DIR}/wine_server_hook.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_HOOK}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_hook.py" "${WINE_SERVER_HOOK}"
+    DEPENDS tools/wine_server_hook.py ../server/hook.c VERBATIM)
+add_custom_target(wine-server-core DEPENDS "${WINE_SERVER_HOOK}" "${WINE_SERVER_CONTEXT}" "${WINE_SERVER_ATOM}" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}" "${WINE_SERVER_IMAGE}")
+
 add_library(wine-horizon OBJECT
     ../dlls/ntdll/unix/horizon.c
+    ../dlls/ntdll/unix/horizon_atoms.c
+    ../dlls/ntdll/unix/horizon_hooks.c
 )
 
 target_compile_definitions(wine-horizon PRIVATE
-    __SWITCH__
     HORIZON_STANDALONE_SYNTAX
     HORIZON_NO_LIBNX_EXCEPTION_HANDLER
 )
@@ -36,11 +72,6 @@ target_compile_options(wine-horizon PRIVATE
     -Wall
     -Wextra
     -Werror=implicit-function-declaration
-)
-
-target_include_directories(wine-horizon PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/syntax"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../dlls/ntdll/unix"
 )
 
 set(WINE_SWITCH_NTDLL_DEFS
@@ -62,16 +93,35 @@ set(WINE_SWITCH_NTDLL_INCLUDES
     "${CMAKE_CURRENT_SOURCE_DIR}/../dlls/ntdll/unix"
 )
 
+# The standalone probes and the runtime use the same Wine ABI definitions.
+target_include_directories(wine-horizon PRIVATE ${WINE_SWITCH_NTDLL_INCLUDES})
+target_compile_definitions(wine-horizon PRIVATE ${WINE_SWITCH_NTDLL_DEFS})
+
 add_library(wine-horizon-real OBJECT
     ../dlls/ntdll/unix/horizon.c
+    ../dlls/ntdll/unix/horizon_atoms.c
+    ../dlls/ntdll/unix/horizon_hooks.c
     ../dlls/ntdll/unix/horizon_network.c
     ../dlls/ntdll/unix/horizon_nsi.c
 )
 
+foreach(target wine-horizon wine-horizon-real)
+    add_dependencies(${target} wine-server-core)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endforeach()
+
 target_compile_definitions(wine-horizon-real PRIVATE ${WINE_SWITCH_NTDLL_DEFS})
 
+option(WINE_NX_KAIHEN_VM "Build the experimental kaiHEN guest mapping backend" OFF)
+if(WINE_NX_KAIHEN_VM)
+    if(NOT NINTENDO_SWITCH2)
+        message(FATAL_ERROR "WINE_NX_KAIHEN_VM requires the Switch 2 devkit")
+    endif()
+    target_compile_definitions(wine-horizon-real PRIVATE WINE_NX_KAIHEN_VM)
+endif()
+
 target_compile_options(wine-horizon-real PRIVATE
-    -std=gnu99
+    $<IF:$<BOOL:${WINE_NX_KAIHEN_VM}>,-std=gnu11,-std=gnu99>
     -Wall
     -Wextra
     -Werror=implicit-function-declaration
@@ -157,6 +207,9 @@ add_library(wine-virtual-real OBJECT
 )
 
 target_compile_definitions(wine-virtual-real PRIVATE ${WINE_SWITCH_NTDLL_DEFS})
+if(WINE_NX_KAIHEN_VM)
+    target_compile_definitions(wine-virtual-real PRIVATE WINE_NX_KAIHEN_VM)
+endif()
 
 target_compile_options(wine-virtual-real PRIVATE
     -std=gnu99
@@ -276,7 +329,28 @@ target_include_directories(wine-loader-unix-real PRIVATE ${WINE_SWITCH_NTDLL_INC
 
 add_library(wine-ntdll-loader-real OBJECT
     ../dlls/ntdll/loader.c
+    ../dlls/ntdll/rtl.c
+    ../dlls/ntdll/rtlbitmap.c
+    ../dlls/ntdll/rtlstr.c
+    ../dlls/ntdll/locale.c
+    ../dlls/ntdll/sync.c
+    ../dlls/ntdll/env.c
+    ../dlls/ntdll/exception.c
+    ../dlls/ntdll/path.c
 )
+
+# Both Wine halves share an ELF here. Keep the Unix exports, just as a
+# separate ntdll.so would, and give the PE definitions private names.
+set_property(SOURCE ../dlls/ntdll/rtlstr.c APPEND PROPERTY COMPILE_DEFINITIONS
+    RtlInitUnicodeString=wine_nx_pe_RtlInitUnicodeString)
+foreach(name IN ITEMS RtlCustomCPToUnicodeN RtlDowncaseUnicodeChar RtlInitCodePageTable
+        RtlUTF8ToUnicodeN RtlUnicodeToCustomCPN RtlUnicodeToUTF8N RtlUpcaseUnicodeChar)
+    set_property(SOURCE ../dlls/ntdll/locale.c APPEND PROPERTY COMPILE_DEFINITIONS
+        "${name}=wine_nx_pe_${name}")
+endforeach()
+# Include zlib before the Windows headers define FAR.
+set_property(SOURCE ../dlls/ntdll/rtl.c APPEND PROPERTY COMPILE_OPTIONS
+    "-include" "zlib.h" "-D_vsnprintf=vsnprintf")
 
 target_compile_definitions(wine-ntdll-loader-real PRIVATE
     __SWITCH__
@@ -607,23 +681,6 @@ target_link_options(wine-nx-ntdll-file-smoke PRIVATE -Wl,--gc-sections)
 
 target_link_libraries(wine-nx-ntdll-file-smoke PRIVATE nx)
 
-# The homebrew loader a forwarder is built around: the same nx-hbloader sphaira
-# uses, built here as the exefs of the program NCA the launcher installs. Its
-# own address space is patched into the NPDM when a forwarder is made.
-add_executable(wine-nx-hbl
-    hbl/source/main.c
-    hbl/source/trampoline.s
-)
-set_target_properties(wine-nx-hbl PROPERTIES SUFFIX ".elf" C_STANDARD 11 C_EXTENSIONS ON)
-target_compile_definitions(wine-nx-hbl PRIVATE VERSION="3.0.0")
-target_link_options(wine-nx-hbl PRIVATE -Wl,-wrap,exit)
-target_link_libraries(wine-nx-hbl PRIVATE nx)
-
-add_executable(autorun-game-forwarder source/game_forwarder.c)
-set_target_properties(autorun-game-forwarder PROPERTIES SUFFIX ".elf" C_STANDARD 11)
-target_link_options(autorun-game-forwarder PRIVATE -Wl,--gc-sections)
-target_link_libraries(autorun-game-forwarder PRIVATE nx)
-
 add_executable(wine-nx-runtime
     source/runtime.c
     source/performance.c
@@ -632,10 +689,11 @@ add_executable(wine-nx-runtime
     source/sd_cache.c
     source/wow64_box64_bridge.c
     source/ntdll_pe_compat.c
-    source/ws2_32_unix_stub.c
+    source/ws2_32_unix.c
+    source/crypt32_unix.c
     source/dnsapi_unix.c
     source/audio_unix.c
-    source/wma_unix.c
+    source/wma_unix.c source/media_unix.c
     source/xinput_unix.c
     source/thread_profile.c
     source/shader_ram_cache.c
@@ -684,9 +742,23 @@ target_sources(wine-nx-runtime PRIVATE
     source/steam/steam_cdn.c source/steam/steam_diagnostics.c source/steam/steam_file.c
     source/steam/steam_artwork.c source/diagnostics/lan_log.c
     vendor/qrcodegen/qrcodegen.c
-    source/launcher_setup.c source/setup_boot.c source/forwarder.c
     source/launcher_dlls.c source/horizon_dlls.c source/horizon_dlls_curl.c source/net_ca.c
     "${CMAKE_CURRENT_BINARY_DIR}/horizon_dll_features.h")
+if(NOT NINTENDO_SWITCH2)
+    target_sources(wine-nx-runtime PRIVATE source/launcher_setup.c source/setup_boot.c source/forwarder.c)
+else()
+    target_sources(wine-nx-runtime PRIVATE source/diagnostics/hen_health.c source/diagnostics/crash_recorder.c
+        source/diagnostics/native_report.c
+        source/kaihen_jit.c)
+    # Pull in the SDK's public Jit hooks, which libounce references weakly.
+    target_link_libraries(wine-nx-runtime PRIVATE kaihen)
+    foreach(symbol abort exit _exit _Exit svcExitProcess diagAbortWithResult __assert_func svcBreak)
+        target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+    set_property(SOURCE source/diagnostics/crash_recorder.c source/wow64_box64_engine.c
+        source/arm64ec_box64_unix.c ../dlls/ntdll/unix/thread.c APPEND PROPERTY COMPILE_OPTIONS
+        -fno-omit-frame-pointer -fno-optimize-sibling-calls)
+endif()
 # What this runtime reports to the DLL repository's manifest, read from the same
 # sources horizon-dlls/tools/build-dlls.py reads what each file requires from.
 execute_process(COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/runtime_features.py" --sources
@@ -705,11 +777,29 @@ endif()
 
 set_target_properties(wine-nx-runtime PROPERTIES SUFFIX ".elf")
 
-# What the launcher carries to build a forwarder with: the loader's exefs and
-# the icons the console shows for each of the two it can make.
-find_program(ELF2NSO elf2nso HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
-find_program(NPDMTOOL npdmtool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
-if(ELF2NSO AND NPDMTOOL)
+if(NOT NINTENDO_SWITCH2)
+    # The homebrew loader a forwarder is built around: the same nx-hbloader sphaira
+    # uses, built here as the exefs of the program NCA the launcher installs. Its
+    # own address space is patched into the NPDM when a forwarder is made.
+    add_executable(wine-nx-hbl
+        hbl/source/main.c
+        hbl/source/trampoline.s
+    )
+    set_target_properties(wine-nx-hbl PROPERTIES SUFFIX ".elf" C_STANDARD 11 C_EXTENSIONS ON)
+    target_compile_definitions(wine-nx-hbl PRIVATE VERSION="3.0.0")
+    target_link_options(wine-nx-hbl PRIVATE -Wl,-wrap,exit)
+    target_link_libraries(wine-nx-hbl PRIVATE nx)
+
+    add_executable(autorun-game-forwarder source/game_forwarder.c)
+    set_target_properties(autorun-game-forwarder PROPERTIES SUFFIX ".elf" C_STANDARD 11)
+    target_link_options(autorun-game-forwarder PRIVATE -Wl,--gc-sections)
+    target_link_libraries(autorun-game-forwarder PRIVATE nx)
+
+    find_program(ELF2NSO elf2nso HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
+    find_program(NPDMTOOL npdmtool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
+    if(NOT ELF2NSO OR NOT NPDMTOOL)
+        message(FATAL_ERROR "elf2nso and npdmtool are needed to build the forwarder loader")
+    endif()
     set(HBL_NSO "${CMAKE_CURRENT_BINARY_DIR}/hbl-main")
     set(HBL_NPDM "${CMAKE_CURRENT_BINARY_DIR}/hbl-main.npdm")
     set(GAME_FORWARDER_NSO "${CMAKE_CURRENT_BINARY_DIR}/game-forwarder-main")
@@ -731,47 +821,49 @@ if(ELF2NSO AND NPDMTOOL)
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hbl/hbl.json"
         VERBATIM
     )
-    add_custom_command(
-        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/forwarder_embed.c"
-        COMMAND "${CMAKE_COMMAND}" -E env python3
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/make-embed.py"
-                "${CMAKE_CURRENT_BINARY_DIR}/forwarder_embed.c"
-                wine_nx_hbl_main "${HBL_NSO}"
-                wine_nx_game_forwarder_main "${GAME_FORWARDER_NSO}"
-                wine_nx_hbl_npdm "${HBL_NPDM}"
-                wine_nx_icon_any "${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg"
-                wine_nx_logo "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo.png"
-                corkdeck_font "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Manrope-SemiBold.ttf"
-                corkdeck_steam_api "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api.dll"
-                corkdeck_steam_api64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api64.dll"
-                corkdeck_steam_client "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steamclient-local.dll"
-                corkdeck_steam_engine_init "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start.dll"
-                corkdeck_steam_engine_init64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start64.dll"
-                corkdeck_engine_ntdll "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll.dll"
-                corkdeck_engine_ntdll64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll64.dll"
-                corkdeck_cacert "${CMAKE_CURRENT_SOURCE_DIR}/assets/cacert.pem"
-        DEPENDS "${HBL_NSO}" "${HBL_NPDM}" "${GAME_FORWARDER_NSO}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api64.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steamclient-local.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start64.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll64.dll"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/cacert.pem"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Manrope-SemiBold.ttf"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg"
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo.png"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/make-embed.py"
-        VERBATIM
-    )
-else()
-    message(FATAL_ERROR "elf2nso and npdmtool are needed to build the forwarder loader")
+    set(FORWARDER_ASSETS wine_nx_hbl_main "${HBL_NSO}"
+        wine_nx_game_forwarder_main "${GAME_FORWARDER_NSO}" wine_nx_hbl_npdm "${HBL_NPDM}")
+    set(FORWARDER_DEPENDS "${HBL_NSO}" "${HBL_NPDM}" "${GAME_FORWARDER_NSO}")
 endif()
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/forwarder_embed.c"
+    COMMAND "${CMAKE_COMMAND}" -E env python3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/make-embed.py"
+            "${CMAKE_CURRENT_BINARY_DIR}/forwarder_embed.c"
+            ${FORWARDER_ASSETS}
+            wine_nx_icon_any "${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg"
+            wine_nx_logo "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo.png"
+            corkdeck_font "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Manrope-SemiBold.ttf"
+            corkdeck_steam_api "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api.dll"
+            corkdeck_steam_api64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api64.dll"
+            corkdeck_steam_client "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steamclient-local.dll"
+            corkdeck_steam_engine_init "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start.dll"
+            corkdeck_steam_engine_init64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start64.dll"
+            corkdeck_engine_ntdll "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll.dll"
+            corkdeck_engine_ntdll64 "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll64.dll"
+            corkdeck_cacert "${CMAKE_CURRENT_SOURCE_DIR}/assets/cacert.pem"
+    DEPENDS ${FORWARDER_DEPENDS}
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steam_api64.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/steamclient-local.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-start64.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/steamworks/corkdeck-engine-ntdll64.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/cacert.pem"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Manrope-SemiBold.ttf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/make-embed.py"
+    VERBATIM
+)
 # libnx's service macros use C11's static_assert, which the rest of the tree,
 # built as gnu99, does not have.
 set_source_files_properties(source/forwarder.c PROPERTIES COMPILE_OPTIONS "-std=gnu11")
-set_source_files_properties(source/audio_unix.c source/wma_unix.c source/xinput_unix.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
+set_source_files_properties(source/audio_unix.c source/wma_unix.c source/media_unix.c source/xinput_unix.c PROPERTIES COMPILE_DEFINITIONS WINE_UNIX_LIB)
+if(NINTENDO_SWITCH2)
+    target_sources(wine-nx-runtime PRIVATE source/media_hw.c)
+endif()
 include(cmake/Wma.cmake)
 target_include_directories(wine-nx-runtime PRIVATE "${WINE_NX_PE_BUILD_DIR}/include")
 find_package(Git QUIET)
@@ -809,6 +901,26 @@ endif()
 if(NOT AUTORUN_BUILD_EPOCH MATCHES "^[0-9]+$")
     set(AUTORUN_BUILD_EPOCH 0)
 endif()
+if(NINTENDO_SWITCH2)
+    # Feed Wine's built-in WINE_MANIFEST resources to its SetupAPI registrar.
+    set(prefix_manifests
+        atl80/atl80.manifest atl90/atl90.manifest comctl32_v6/comctl32.manifest
+        gdiplus/gdiplus.manifest gdiplus/gdiplus11.manifest
+        msvcr80/msvcr80.manifest msvcr90/msvcr90.manifest
+        msxml3/msxml3.manifest msxml4/msxml4.manifest msxml6/msxml6.manifest)
+    list(TRANSFORM prefix_manifests PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/../dlls/")
+    foreach(manifest IN LISTS prefix_manifests)
+        get_filename_component(module_dir "${manifest}" DIRECTORY)
+        list(APPEND prefix_makefiles "${module_dir}/Makefile.in")
+    endforeach()
+    set(prefix_table "${CMAKE_CURRENT_BINARY_DIR}/wine_prefix.h")
+    add_custom_command(OUTPUT "${prefix_table}"
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_prefix.py" "${prefix_table}" ${prefix_manifests}
+        DEPENDS tools/wine_prefix.py tools/setupapi_manifest.c assets/dotnetfakedlls.inf
+            ../include/wine/list.h ../dlls/setupapi/fakedll.c ${prefix_makefiles} ${prefix_manifests}
+        VERBATIM)
+    target_sources(wine-nx-runtime PRIVATE "${prefix_table}")
+endif()
 configure_file(cmake/autorun_version.h.in autorun_version.h @ONLY)
 target_include_directories(wine-nx-runtime PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -843,6 +955,9 @@ if(WINE_NX_BOX64_INTERPRETER OR WINE_NX_BOX64_DYNAREC)
     if(WINE_NX_BOX64_DYNAREC)
         wine_nx_add_box64_core(wine-nx-box64-core DYNAREC)
         target_sources(wine-nx-runtime PRIVATE source/wow64_box64_dynarec.c)
+        if(NINTENDO_SWITCH2)
+            target_sources(wine-nx-runtime PRIVATE source/box64_link.S)
+        endif()
     else()
         wine_nx_add_box64_core(wine-nx-box64-core)
     endif()
@@ -864,6 +979,9 @@ if(WINE_NX_FEX)
     target_compile_definitions(wine-virtual-real PRIVATE WINE_NX_FEX)
     target_compile_definitions(wine-nx-runtime PRIVATE WINE_NX_FEX)
     target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=__libnx_exception_entry")
+    if(NINTENDO_SWITCH2)
+        target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=threadCreate -Wl,--wrap=threadClose)
+    endif()
 endif()
 
 target_compile_definitions(wine-nx-runtime PRIVATE ${WINE_SWITCH_NTDLL_DEFS})
@@ -880,16 +998,20 @@ target_compile_options(wine-nx-runtime PRIVATE
 target_include_directories(wine-nx-runtime PRIVATE ${WINE_SWITCH_NTDLL_INCLUDES})
 
 target_sources(wine-nx-runtime PRIVATE source/horizon_virtmem.c source/low_window.c source/native_heap.c)
-# Upstream 19466bf0: native_heap.c counts small allocations, so Mesa's memory
-# budget (os_get_available_system_memory) is answered without walking the heap.
-set_property(SOURCE source/native_heap.c APPEND PROPERTY COMPILE_OPTIONS -O2)
-foreach(symbol _sbrk_r _free_r _malloc_usable_size_r _mallinfo_r _memalign_r _realloc_r
-        _malloc_r _calloc_r os_get_available_system_memory)
-    target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
-endforeach()
+if(NOT NINTENDO_SWITCH2)
+    # Mesa's memory budget is answered without walking newlib's heap.
+    set_property(SOURCE source/native_heap.c APPEND PROPERTY COMPILE_OPTIONS -O2)
+    foreach(symbol _sbrk_r _free_r _malloc_usable_size_r _mallinfo_r _memalign_r _realloc_r
+            _malloc_r _calloc_r os_get_available_system_memory)
+        target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+endif()
 
 option(WINE_NX_SWAP_POC "Build experimental SD-backed guest memory paging" OFF)
 if(WINE_NX_SWAP_POC)
+    if(NINTENDO_SWITCH2)
+        message(FATAL_ERROR "The experimental swap build requires the original Switch allocator")
+    endif()
     if(NOT WINE_NX_FEX)
         message(FATAL_ERROR "WINE_NX_SWAP_POC requires the per-thread FEX exception entry")
     endif()
@@ -940,25 +1062,38 @@ find_library(SWITCH_MINIZIP minizip HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" 
 find_library(SWITCH_MBEDTLS mbedtls HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_MBEDX509 mbedx509 HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
 find_library(SWITCH_MBEDCRYPTO mbedcrypto HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
-find_library(SWITCH_WSLAY wslay HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
-find_library(SWITCH_LZMA lzma HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib" REQUIRED)
+set(CORKDECK_PORTLIBS_EXTRA "" CACHE PATH "Additional Switch portlibs prefix for wslay and liblzma")
+set(CORKDECK_STEAM_PORTLIBS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+if(CORKDECK_PORTLIBS_EXTRA)
+    list(PREPEND CORKDECK_STEAM_PORTLIBS "${CORKDECK_PORTLIBS_EXTRA}/lib")
+    target_include_directories(wine-nx-runtime SYSTEM PRIVATE "${CORKDECK_PORTLIBS_EXTRA}/include")
+endif()
+find_library(SWITCH_WSLAY wslay PATHS ${CORKDECK_STEAM_PORTLIBS}
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+find_library(SWITCH_LZMA lzma PATHS ${CORKDECK_STEAM_PORTLIBS}
+    NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
 target_link_libraries(wine-nx-runtime PRIVATE ${SWITCH_WSLAY} ${SWITCH_LZMA})
-# devkitPro's Mesa for OpenGL through EGL on the GPU (nouveau over nvservices);
-# its nouveau compiler is C++.
-find_library(SWITCH_EGL EGL HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
-find_library(SWITCH_GLAPI glapi HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
-find_library(SWITCH_DRM_NOUVEAU drm_nouveau HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+if(NINTENDO_SWITCH2)
+    find_library(SWITCH_EGL EGL PATHS "${OUNCE_PORTLIBS}/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(SWITCH_VULKAN vulkan PATHS "${OUNCE_PORTLIBS}/lib" NO_DEFAULT_PATH REQUIRED)
+else()
+    find_library(SWITCH_EGL EGL HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+    find_library(SWITCH_GLAPI glapi HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+    find_library(SWITCH_DRM_NOUVEAU drm_nouveau HINTS "$ENV{DEVKITPRO}/portlibs/switch/lib")
+endif()
 # mesa-switch: Mesa 26 with OpenGL through nvc0 and loaderless NVK Vulkan, both
 # over its own Horizon backend, so without libdrm_nouveau. The switch-dev image
 # has it in portlibs, where it is used unless this names another build. It is
 # linked in one archive group because EGL, GL, glapi and Vulkan share Mesa's
 # utility libraries.
 set(WINE_NX_MESA_SWITCH_DEFAULT "")
-if(EXISTS "$ENV{DEVKITPRO}/portlibs/switch/lib/libvulkan.a")
+if(NOT NINTENDO_SWITCH2 AND EXISTS "$ENV{DEVKITPRO}/portlibs/switch/lib/libvulkan.a")
     set(WINE_NX_MESA_SWITCH_DEFAULT "$ENV{DEVKITPRO}/portlibs/switch/lib")
 endif()
 set(WINE_NX_MESA_SWITCH_DIR "${WINE_NX_MESA_SWITCH_DEFAULT}" CACHE PATH "Folder with mesa-switch's libEGL.a, libGL.a, libglapi.a and libvulkan.a")
-if(WINE_NX_MESA_SWITCH_DIR)
+if(NINTENDO_SWITCH2 AND WINE_NX_MESA_SWITCH_DIR)
+    message(FATAL_ERROR "The Switch 2 build uses OunceVK")
+elseif(WINE_NX_MESA_SWITCH_DIR)
     message(STATUS "Mesa: mesa-switch, ${WINE_NX_MESA_SWITCH_DIR}")
     foreach(lib EGL GL glapi vulkan mesa_util_c11 blake3 mesa_util mesa_util_simd xmlconfig)
         if(NOT EXISTS "${WINE_NX_MESA_SWITCH_DIR}/lib${lib}.a")
@@ -980,22 +1115,45 @@ if(WINE_NX_MESA_SWITCH_DIR)
     set(SWITCH_GLAPI "")
     set(SWITCH_DRM_NOUVEAU "")
     target_include_directories(wine-nx-runtime BEFORE PRIVATE "${WINE_NX_MESA_SWITCH_DIR}/../include")
+    target_compile_definitions(wine-win32u-real PRIVATE WINE_NX_MESA_SWITCH)
+endif()
+if(NINTENDO_SWITCH2 OR WINE_NX_MESA_SWITCH_DIR)
     target_link_options(wine-nx-runtime PRIVATE
         -Wl,-u,vk_icdGetInstanceProcAddr -Wl,-u,vk_icdNegotiateLoaderICDInterfaceVersion -pthread)
-    target_compile_definitions(wine-nx-runtime PRIVATE WINE_NX_MESA_SWITCH)
+    target_compile_definitions(wine-nx-runtime PRIVATE WINE_NX_VULKAN)
     target_sources(wine-nx-runtime PRIVATE source/vulkan_probe.c)
-    set_source_files_properties(source/vulkan_probe.c PROPERTIES
-        INCLUDE_DIRECTORIES "${WINE_NX_MESA_SWITCH_DIR}/../include")
 
     # Vulkan for Windows programs: win32u's Vulkan over NVK, the display driver's
     # VK_NN_vi_surface (dlls/win32u/winnx_vulkan.c), and winevulkan's unix side
     # with its tables renamed like opengl32's (source/winevulkan_unix.c).
     target_sources(wine-win32u-real PRIVATE ../dlls/win32u/winnx_vulkan.c)
-    target_compile_definitions(wine-win32u-real PRIVATE WINE_NX_MESA_SWITCH)
-    target_compile_definitions(wine-virtual-real PRIVATE WINE_NX_MESA_SWITCH)
+    target_compile_definitions(wine-win32u-real PRIVATE WINE_NX_VULKAN)
+    target_compile_definitions(wine-virtual-real PRIVATE WINE_NX_VULKAN)
+    set(vk_thunks "${CMAKE_CURRENT_SOURCE_DIR}/../dlls/winevulkan/vulkan_thunks.c")
+    if(NINTENDO_SWITCH2)
+        # Instrument the common 64-bit thunk so Wine fallback and fast
+        # dispatch use the same polling policy. Leave generated Wine sources intact.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${vk_thunks}")
+        file(READ "${vk_thunks}" vk_source)
+        set(vk_query_start "    struct vkGetQueryPoolResults_params *params = args;")
+        string(FIND "${vk_source}" "${vk_query_start}" vk_query_pos)
+        if(vk_query_pos EQUAL -1)
+            message(FATAL_ERROR "Wine Vulkan query thunk changed")
+        endif()
+        string(REPLACE "${vk_query_start}" "${vk_query_start}\n    extern unsigned long long horizon_interrupt_time(void);\n    extern void nx_vk_query_done(struct vkGetQueryPoolResults_params *, unsigned long long);\n    unsigned long long nx_begin=horizon_interrupt_time();" vk_source "${vk_source}")
+        set(vk_tail "params->stride, params->flags);\n    return STATUS_SUCCESS;\n}\n#endif /* _WIN64 */\n\nstatic NTSTATUS thunk32_vkGetQueryPoolResults")
+        string(FIND "${vk_source}" "${vk_tail}" vk_end_pos)
+        if(vk_end_pos EQUAL -1)
+            message(FATAL_ERROR "Wine Vulkan query result path changed")
+        endif()
+        string(REPLACE "${vk_tail}" "params->stride, params->flags);\n    nx_vk_query_done(params,nx_begin);\n    return STATUS_SUCCESS;\n}\n#endif /* _WIN64 */\n\nstatic NTSTATUS thunk32_vkGetQueryPoolResults" vk_source "${vk_source}")
+        include(source/vk_descriptor_batch.cmake)
+        set(vk_thunks "${CMAKE_CURRENT_BINARY_DIR}/vk_query_thunks.c")
+        file(WRITE "${vk_thunks}" "${vk_source}")
+    endif()
     add_library(wine-winevulkan-unix-real OBJECT
         ../dlls/winevulkan/vulkan.c
-        ../dlls/winevulkan/vulkan_thunks.c
+        "${vk_thunks}"
         source/winevulkan_unix.c
     )
     target_compile_definitions(wine-winevulkan-unix-real PRIVATE
@@ -1015,6 +1173,8 @@ if(WINE_NX_MESA_SWITCH_DIR)
     )
     target_sources(wine-nx-runtime PRIVATE $<TARGET_OBJECTS:wine-winevulkan-unix-real>)
     # Upstream e7168c3f: the shader compiler's temporary allocations are reused.
+endif()
+if(WINE_NX_MESA_SWITCH_DIR)
     option(WINE_NX_SHADER_ALLOC_CACHE "Reuse temporary native shader compiler allocations" ON)
     if(WINE_NX_SHADER_ALLOC_CACHE)
         target_sources(wine-nx-runtime PRIVATE source/shader_compile.c source/shader_alloc_cache.c)
@@ -1045,7 +1205,10 @@ target_link_libraries(wine-nx-runtime PRIVATE
     ${SWITCH_SDL2_TTF} ${SWITCH_SDL2}
     ${SWITCH_CURL} ${SWITCH_MBEDTLS} ${SWITCH_MBEDX509} ${SWITCH_MBEDCRYPTO} ${SWITCH_MINIZIP}
     ${SWITCH_FREETYPE} ${SWITCH_PNG} ${SWITCH_TURBOJPEG} ${SWITCH_BZ2} ${SWITCH_Z} ${SWITCH_ZSTD} ${SWITCH_HARFBUZZ}
-    ${SWITCH_EGL} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU} stdc++ nx m)
+    ${SWITCH_EGL} ${SWITCH_VULKAN} ${SWITCH_GLAPI} ${SWITCH_DRM_NOUVEAU} stdc++ nx m)
+if(NINTENDO_SWITCH2)
+    target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=curl_easy_init -Wl,--wrap=curl_easy_reset)
+endif()
 
 find_program(NACPTOOL nacptool HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
 find_program(ELF2NRO elf2nro HINTS "$ENV{DEVKITPRO}/tools/bin" "/opt/devkitpro/tools/bin")
@@ -1173,9 +1336,16 @@ if(NACPTOOL AND ELF2NRO)
 
     add_custom_target(wine-nx-ntdll-file-smoke-nro ALL DEPENDS "${NTDLL_FILE_SMOKE_NRO_FILE}")
 
+    set(RUNTIME_NACP_VERSION "0.1.7.5")
+    if(NINTENDO_SWITCH2)
+        set(version_header "${CMAKE_CURRENT_SOURCE_DIR}/source/app/app_version.h")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_header}")
+        file(STRINGS "${version_header}" version_define REGEX "^#define CORKDECK_VERSION ")
+        string(REGEX REPLACE "^#define CORKDECK_VERSION \"([^\"]+)\"$" "\\1" RUNTIME_NACP_VERSION "${version_define}")
+    endif()
     add_custom_command(
         OUTPUT "${RUNTIME_NACP_FILE}"
-        COMMAND "${NACPTOOL}" --create "CorkDeck" "Maj0ra'sMask" "0.1.7.5" "${RUNTIME_NACP_FILE}"
+        COMMAND "${NACPTOOL}" --create "CorkDeck" "Maj0ra'sMask" "${RUNTIME_NACP_VERSION}" "${RUNTIME_NACP_FILE}"
         VERBATIM
     )
 
@@ -1183,12 +1353,24 @@ if(NACPTOOL AND ELF2NRO)
     if(WINE_NX_BOOT_BUNDLE)
         set(RUNTIME_ROMFS_ARG "--romfsdir=${WINE_NX_BOOT_BUNDLE}/romfs")
     endif()
+    # hot_init checks two native addresses. A stale index disables profiling.
+    # Include the matching file even when Ninja is asked for the NRO directly.
+    if(NINTENDO_SWITCH2 AND WINE_NX_FEX)
+        set(RUNTIME_HOT_SYMBOLS "${CMAKE_CURRENT_BINARY_DIR}/hot50.bin")
+        add_custom_command(
+            OUTPUT "${RUNTIME_HOT_SYMBOLS}"
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/hot50_symbols.py"
+                    "$<TARGET_FILE:wine-nx-runtime>" "${RUNTIME_HOT_SYMBOLS}" --nm "${CMAKE_NM}"
+            DEPENDS wine-nx-runtime "${CMAKE_CURRENT_SOURCE_DIR}/tools/hot50_symbols.py"
+            VERBATIM
+        )
+    endif()
     add_custom_command(
         OUTPUT "${RUNTIME_NRO_FILE}"
         COMMAND "${ELF2NRO}" "$<TARGET_FILE:wine-nx-runtime>" "${RUNTIME_NRO_FILE}" "--nacp=${RUNTIME_NACP_FILE}"
                 "--icon=${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg" ${RUNTIME_ROMFS_ARG}
         DEPENDS wine-nx-runtime "${RUNTIME_NACP_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/assets/autorun.jpg"
-                ${WINE_NX_BOOT_ROMFS_FILES}
+                ${WINE_NX_BOOT_ROMFS_FILES} ${RUNTIME_HOT_SYMBOLS}
         VERBATIM
     )
 

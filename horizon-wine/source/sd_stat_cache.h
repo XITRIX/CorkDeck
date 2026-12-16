@@ -24,8 +24,14 @@
 
 #include "sd_read_cache.h"  /* sd_cache_same_path */
 
+#ifdef __SWITCH2__
+/* Keep metadata across separate passes over large asset directories. */
+#define SD_STAT_SLOTS 65536
+#define SD_STAT_WAYS 8
+#else
 #define SD_STAT_SLOTS 512
 #define SD_STAT_WAYS  4      /* slots a path may take, from its hash on */
+#endif
 
 struct sd_stat_entry
 {

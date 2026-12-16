@@ -15,6 +15,7 @@ void wine_nx_thread_configure_cores( int enabled );
  * 2 background shared cores, 3 kernel scheduling on all permitted cores,
  * 4 shared Wine/Mesa cores with background preferred core 3. */
 void wine_nx_thread_configure_policy( int policy );
+int wine_nx_thread_share_app_cores( void );
 extern unsigned int wine_nx_application_core_mask;
 static inline int nx_thread_background_worker( const char *name )
 {
@@ -62,11 +63,13 @@ unsigned int wine_nx_threads_wake( void );
 unsigned int wine_nx_threads_other( void );
 /* The same, without the runtime's presenter: the threads of the program itself. */
 unsigned int wine_nx_threads_program( void );
+int wine_nx_threads_parked( unsigned int *total );
 /* A thread stopping at a quit point, or going back to work. */
 void wine_nx_thread_parked( int parked );
 /* Where every thread is standing: for a program that has stopped making progress
  * without stopping. One line each, with the frames that could be walked. */
 void wine_nx_threads_report_stalled( void );
+void wine_nx_pending_wait_report(void);
 /* Writes which threads have not stopped, by id and kind. */
 void wine_nx_threads_report_unparked( void );
 /* Called by a thread whose cores the program chose; the balancer leaves it. */

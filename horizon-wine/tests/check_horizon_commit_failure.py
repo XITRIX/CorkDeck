@@ -15,6 +15,17 @@ fixture=r'''
 #include <string.h>
 #include <stdint.h>
 #define __SWITCH__ 1
+#define __SWITCH2__ 1
+#define WINE_NX_FEX 1
+#define WINE_NX_KAIHEN_VM 1
+#define VPROT_I386_GUEST 0x1000
+#define VPROT_ARM64EC 128
+#define VPROT_SYSTEM 256
+#define PAGE_EXECUTE_READ 5
+#define PAGE_EXECUTE 4
+#define horizon_uses_kaihen_guest_vm() 1
+#define is_arm64ec() 1
+int wine_nx_fex_active=1;
 typedef unsigned char BYTE;
 typedef int BOOL;
 typedef unsigned int NTSTATUS;
@@ -47,11 +58,11 @@ static void set_page_vprot_bits(void *p,size_t size,BYTE set,BYTE clear) {
         BYTE *b=current+(((char*)p-memory)>>12)+i; *b=(*b|set)&~clear;
     }
 }
-static BYTE get_horizon_page_vprot(BYTE p) { return p; }
+static BYTE get_horizon_page_vprot(BYTE p) { return (p&6)==6 ? p|VPROT_WRITEWATCH : p; }
 static int is_vprot_exec_write(BYTE p) { return (p&6)==6; }
 static int mprotect_range(void *base,size_t size,BYTE set,BYTE clear) {
     if(!calls++ && fail_errno) { errno=fail_errno;return -1; }
-    if(fail_errno) assert(!memcmp(current,original,size>>12));
+    if(fail_errno && calls==2) assert(!memcmp(current,original,size>>12));
     errno=0;return 0;
 }
 static int get_vprot_flags(ULONG p,unsigned *out,int image) { *out=p;return 0; }
@@ -59,15 +70,32 @@ static int is_view_valloc(struct file_view *v) { return 1; }
 '''+function('static BOOL set_vprot(')+'\n'+function('static NTSTATUS set_protection(')+r'''
 int main(void) {
     struct file_view v={0};
+    const BYTE rwx=VPROT_READ|VPROT_WRITE|VPROT_EXEC|VPROT_COMMITTED;
+    assert(set_vprot(&v,memory,4096,rwx) && current[0]==(rwx|VPROT_WRITEWATCH));
+    v.protect=VPROT_I386_GUEST;
+    assert(set_vprot(&v,memory,4096,rwx) && current[0]==rwx);
+    enable_write_exceptions=1;
+    assert(set_vprot(&v,memory,4096,rwx) && current[0]==(rwx|VPROT_WRITEWATCH));
+    enable_write_exceptions=0;
+    v.protect=0;
     for(int big=0;big<2;big++) {
         size_t pages=big?700:4;
         for(size_t i=0;i<pages;i++) current[i]=original[i]=(i%2)?0:VPROT_READ|VPROT_COMMITTED;
         fail_errno=ENOMEM;calls=0;
         assert(set_protection(&v,memory,pages*4096,VPROT_READ|VPROT_WRITE)==STATUS_NO_MEMORY);
         assert(errno==ENOMEM && calls==2 && !memcmp(current,original,pages));
+        fail_errno=ENOSPC;calls=0;
+        assert(set_protection(&v,memory,pages*4096,VPROT_READ|VPROT_WRITE)==STATUS_NO_MEMORY);
+        assert(errno==ENOSPC && calls==2 && !memcmp(current,original,pages));
         fail_errno=EACCES;calls=0;
         assert(set_protection(&v,memory,pages*4096,VPROT_READ)==STATUS_ACCESS_DENIED);
         assert(errno==EACCES && !memcmp(current,original,pages));
+        fail_errno=ENOTSUP;calls=0;
+        v.protect=VPROT_ARM64EC;
+        assert(set_protection(&v,memory,pages*4096,PAGE_EXECUTE_READ)==STATUS_ACCESS_DENIED);
+        v.protect=0;calls=0;
+        assert(!set_protection(&v,memory,pages*4096,PAGE_EXECUTE_READ));
+        assert(calls==3 && current[0]==(VPROT_COMMITTED|PAGE_EXECUTE_READ));
         fail_errno=0;calls=0;
         assert(!set_protection(&v,memory,pages*4096,VPROT_READ|VPROT_WRITE));
         for(size_t i=0;i<pages;i++) assert(current[i]==(VPROT_READ|VPROT_WRITE|VPROT_COMMITTED));

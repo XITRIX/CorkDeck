@@ -1842,6 +1842,18 @@ static void add_gpu( const char *name, const struct pci_id *pci_id, const GUID *
     if (!memory && vulkan_gpu) memory = vulkan_gpu->memory;
     if (!memory && opengl_gpu) memory = opengl_gpu->memory;
     if (!memory) memory = 1024 * 1024 * 1024;
+#ifdef __SWITCH2__
+    /* Keep the registry's dedicated segment within the shared-memory budget. */
+    if (memory > (2048ull << 20)) memory = 2048ull << 20;
+    {
+        extern void wine_nx_runtime_trace(const char *) __attribute__((weak));
+        char msg[196];
+        snprintf(msg,sizeof(msg),"[NXGPU] Vulkan=%d PCI=%04x:%04x luid=%x:%x dedicated_mb=%llu name=%.80s",
+            !!vulkan_gpu,pci_id->vendor,pci_id->device,(unsigned)gpu->luid.HighPart,
+            (unsigned)gpu->luid.LowPart,(unsigned long long)(memory>>20),name);
+        if (wine_nx_runtime_trace) wine_nx_runtime_trace(msg);
+    }
+#endif
 
     if (!write_gpu_to_registry( gpu, pci_id, memory ))
     {

@@ -150,6 +150,12 @@ LPWSTR WINAPI KERNELBASE_lstrcpynW( LPWSTR dst, LPCWSTR src, INT n )
 INT WINAPI KERNELBASE_lstrlenA( LPCSTR str )
 {
     INT ret;
+    /* Match the page-fault path on hosts without recoverable null reads. */
+    if (!str)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return 0;
+    }
     __TRY
     {
         ret = strlen(str);
@@ -166,6 +172,12 @@ INT WINAPI KERNELBASE_lstrlenA( LPCSTR str )
 INT WINAPI KERNELBASE_lstrlenW( LPCWSTR str )
 {
     INT ret;
+    /* Match the page-fault path on hosts without recoverable null reads. */
+    if (!str)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return 0;
+    }
     __TRY
     {
         ret = wcslen(str);

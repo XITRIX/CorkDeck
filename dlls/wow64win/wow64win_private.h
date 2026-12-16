@@ -49,12 +49,28 @@ typedef struct
 
 static inline ULONG get_ulong( UINT **args ) { return *(*args)++; }
 static inline HANDLE get_handle( UINT **args ) { return LongToHandle( *(*args)++ ); }
+#ifdef __aarch64__
+#include "../../horizon-wine/fex/guest_image.h"
+void *nx_guest_ptr( ULONG p );
+static inline ULONG nx_guest_addr( const void *p )
+{
+    return (ULONG)nx_image_guest( __wine_nx_guest_image_v1, (ULONG_PTR)p );
+}
+#else
+#define nx_guest_ptr ULongToPtr
+#define nx_guest_addr PtrToUlong
+#endif
+
+#ifdef __aarch64__
+void *get_ptr( UINT **args );
+#else
 static inline void *get_ptr( UINT **args ) { return ULongToPtr( *(*args)++ ); }
+#endif
 
 static inline void **addr_32to64( void **addr, ULONG *addr32 )
 {
     if (!addr32) return NULL;
-    *addr = ULongToPtr( *addr32 );
+    *addr = nx_guest_ptr( *addr32 );
     return addr;
 }
 
@@ -67,7 +83,7 @@ static inline SIZE_T *size_32to64( SIZE_T *size, ULONG *size32 )
 
 static inline void put_addr( ULONG *addr32, void *addr )
 {
-    if (addr32) *addr32 = PtrToUlong( addr );
+    if (addr32) *addr32 = nx_guest_addr( addr );
 }
 
 static inline void put_size( ULONG *size32, SIZE_T size )
@@ -80,7 +96,7 @@ static inline UNICODE_STRING *unicode_str_32to64( UNICODE_STRING *str, const UNI
     if (!str32) return NULL;
     str->Length = str32->Length;
     str->MaximumLength = str32->MaximumLength;
-    str->Buffer = ULongToPtr( str32->Buffer );
+    str->Buffer = nx_guest_ptr( str32->Buffer );
     return str;
 }
 
@@ -102,10 +118,10 @@ static inline SECURITY_DESCRIPTOR *secdesc_32to64( SECURITY_DESCRIPTOR *out, con
     }
     else
     {
-        out->Owner = ULongToPtr( sd->Owner );
-        out->Group = ULongToPtr( sd->Group );
-        if (sd->Control & SE_SACL_PRESENT) out->Sacl = ULongToPtr( sd->Sacl );
-        if (sd->Control & SE_DACL_PRESENT) out->Dacl = ULongToPtr( sd->Dacl );
+        out->Owner = nx_guest_ptr( sd->Owner );
+        out->Group = nx_guest_ptr( sd->Group );
+        if (sd->Control & SE_SACL_PRESENT) out->Sacl = nx_guest_ptr( sd->Sacl );
+        if (sd->Control & SE_DACL_PRESENT) out->Dacl = nx_guest_ptr( sd->Dacl );
     }
     return out;
 }
@@ -119,9 +135,9 @@ static inline OBJECT_ATTRIBUTES *objattr_32to64( struct object_attr64 *out, cons
     out->attr.Length = sizeof(out->attr);
     out->attr.RootDirectory = LongToHandle( in->RootDirectory );
     out->attr.Attributes = in->Attributes;
-    out->attr.ObjectName = unicode_str_32to64( &out->str, ULongToPtr( in->ObjectName ));
-    out->attr.SecurityQualityOfService = ULongToPtr( in->SecurityQualityOfService );
-    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, ULongToPtr( in->SecurityDescriptor ));
+    out->attr.ObjectName = unicode_str_32to64( &out->str, nx_guest_ptr( in->ObjectName ));
+    out->attr.SecurityQualityOfService = nx_guest_ptr( in->SecurityQualityOfService );
+    out->attr.SecurityDescriptor = secdesc_32to64( &out->sd, nx_guest_ptr( in->SecurityDescriptor ));
     return &out->attr;
 }
 

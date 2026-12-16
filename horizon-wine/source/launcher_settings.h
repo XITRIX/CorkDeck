@@ -19,6 +19,12 @@
 
 #define LAUNCHER_KV_MAX 8192
 
+#ifdef __SWITCH2__
+#define LAUNCHER_DEFAULT_FAST_SYNC 1
+#else
+#define LAUNCHER_DEFAULT_FAST_SYNC 0
+#endif
+
 struct launcher_kv
 {
     char text[LAUNCHER_KV_MAX];
@@ -238,7 +244,13 @@ static inline int launcher_dxvk_config( const struct launcher_settings *settings
      * managed Direct3D 9 texture does the same sooner. A game's own dxvk.conf,
      * which goes after these lines, can say otherwise. */
     length = snprintf( out, size, "dxgi.syncInterval = %d\nd3d9.presentInterval = %d\n"
+#ifdef __SWITCH2__
+                       "d3d9.maxAvailableMemory = 512\ndxgi.maxDeviceMemory = 2048\n"
+                       /* DXVK knows each set layout and can emit one native update directly. */
+                       "dxvk.enableDescriptorUpdateTemplates = True\n"
+#else
                        "d3d9.maxAvailableMemory = 512\ndxgi.maxDeviceMemory = 768\n"
+#endif
                        "d3d9.evictManagedOnUnlock = True\n"
                        /* Two shader compiler threads and graphics pipeline library
                         * keep shader compilation asynchronous instead of freezing on draw calls. */
@@ -372,14 +384,13 @@ static inline int launcher_settings_on_usb( const char *exe_path )
            exe_path[4] == ':';
 }
 
-static inline int launcher_program_settings_path( const char *runtime_dir, const char *exe_path,
-                                                  char *out, size_t size )
+static inline int launcher_profile_path( const char *runtime_dir, const char *exe_path,
+                                                  int local, char *out, size_t size )
 {
     unsigned long long hash = 1469598103934665603ULL;
     const unsigned char *p;
     int length;
 
-    if (!launcher_settings_on_usb( exe_path )) return launcher_settings_path( exe_path, out, size );
     if (!runtime_dir || !runtime_dir[0]) return 0;
     for (p = (const unsigned char *)exe_path; *p; p++)
     {
@@ -388,9 +399,28 @@ static inline int launcher_program_settings_path( const char *runtime_dir, const
         hash ^= c;
         hash *= 1099511628211ULL;
     }
-    length = snprintf( out, size, "%s%sprogram-settings/%016llx.wine-nx.txt", runtime_dir,
+    length = snprintf( out, size, local ? "%s%slocal-%016llx.ini" : "%s%sprogram-settings/%016llx.wine-nx.txt", runtime_dir,
                        runtime_dir[strlen( runtime_dir ) - 1] == '/' ? "" : "/", hash );
     return length >= 0 && (size_t)length < size;
+}
+
+
+/* Local registrations keep their launch profile on the runtime volume.
+ * The profile persists across the launcher-to-Wine process restart. */
+static inline int launcher_is_local_game( const char *root, const char *exe )
+{
+    char path[768];
+    FILE *f;
+    if (!launcher_profile_path( root, exe, 1, path, sizeof(path) ) || !(f = fopen( path, "rb" ))) return 0;
+    fclose( f );
+    return 1;
+}
+
+static inline int launcher_program_settings_path( const char *root, const char *exe, char *out, size_t size )
+{
+    int local = launcher_is_local_game( root, exe );
+    if (!local && !launcher_settings_on_usb( exe )) return launcher_settings_path( exe, out, size );
+    return launcher_profile_path( root, exe, local, out, size );
 }
 
 static inline int launcher_setting_state( const struct launcher_kv *kv, const char *key )
@@ -411,7 +441,12 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->hidden = launcher_setting_state( kv, "hidden" ) == 1;
     settings->verbose = launcher_setting_state( kv, "verbose" );
     settings->profile = launcher_setting_state( kv, "profile" );
-    settings->fast_sync = launcher_kv_get( kv, "sync", value, sizeof(value) ) && !strcasecmp( value, "horizon" );
+    settings->fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
+    if (launcher_kv_get( kv, "sync", value, sizeof(value) ))
+    {
+        if (!strcasecmp( value, "horizon" )) settings->fast_sync = 1;
+        else if (!strcasecmp( value, "standard" )) settings->fast_sync = 0;
+    }
     settings->fex = !launcher_kv_get( kv, "cpu", value, sizeof(value) ) || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
     settings->framebuffer = -1;
@@ -502,7 +537,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
            launcher_kv_set( kv, "profile", states[settings->profile + 1] ) &&
-           (LAUNCHER_SAME( fast_sync ) || launcher_kv_set( kv, "sync", settings->fast_sync ? "horizon" : NULL )) &&
+           (LAUNCHER_SAME( fast_sync ) || launcher_kv_set( kv, "sync", settings->fast_sync == LAUNCHER_DEFAULT_FAST_SYNC ? NULL :
+                           (settings->fast_sync ? "horizon" : "standard") )) &&
            (LAUNCHER_SAME( fex ) || launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" )) &&
            (LAUNCHER_SAME( four_cores ) || launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" )) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :
@@ -540,6 +576,7 @@ static inline int launcher_steam_engine_choice( const char *runtime_dir, const c
     static struct launcher_kv kv;
     char path[1024], value[16];
 
+    if (launcher_is_local_game( runtime_dir, exe_path )) return 0;
     if (!launcher_program_settings_path( runtime_dir, exe_path, path, sizeof(path) ) ||
         !launcher_kv_load( &kv, path ) ||
         (!launcher_kv_get( &kv, "steam-engine", value, sizeof(value) ) &&

@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "amd64_box64_engine.h"
+#include "game_trace.h"
+#include "wait_trace.h"
 #include "../../dlls/winebox64ec/unixlib.h"
 #include "wine/unixlib.h"
 #include "horizon_private.h"
@@ -24,6 +26,9 @@ struct amd64_thread
 };
 
 static struct amd64_process process;
+#ifdef __SWITCH2__
+ULONGLONG wine_nx_box64_last_timeout_rip;
+#endif
 static pthread_key_t thread_key;
 static pthread_once_t thread_once = PTHREAD_ONCE_INIT;
 static int thread_key_error;
@@ -175,6 +180,20 @@ static NTSTATUS run_guest( void *args )
                 offsetof(XMM_SAVE_AREA32, XmmRegisters) );
         context->FltSave.MxCsr = context->MxCsr;
     }
+#ifdef __SWITCH2__
+    uint64_t entry_pc = context->Rip;
+    extern int nx_ec_startup_check(int,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,unsigned) __attribute__((weak));
+    if (nx_ec_startup_check) nx_ec_startup_check(1,entry_pc,entry_pc,context->Rsp,context->Rcx,context->R8,context->Rax,0);
+    nx_last_tid = (unsigned)(ULONG_PTR)thread->teb->ClientId.UniqueThread;
+    nx_last_guest = entry_pc;
+    if (nx_game_owner) {
+        __atomic_store_n(&nx_game.tid, (unsigned)(ULONG_PTR)thread->teb->ClientId.UniqueThread, __ATOMIC_RELAXED);
+        game_pc(entry_pc);
+        game_set(GT_GUEST, entry_pc);
+    }
+    extern void wine_nx_post_pipeline( const char *, unsigned long long, unsigned long long, unsigned int, unsigned long long ) __attribute__((weak));
+    if (wine_nx_post_pipeline) wine_nx_post_pipeline( "guest-enter", entry_pc, context->Rsp, 0, context->Rcx );
+#endif
     status = wine_nx_box64_run_amd64( context, (ULONG_PTR)thread->teb, &thread->state,
                                      &host, thread, 0, 1000000, &p->executed, &thread->exception );
 #ifdef __SWITCH__
@@ -185,11 +204,41 @@ static NTSTATUS run_guest( void *args )
         thread->have_state = FALSE;
     }
 #endif
+#ifdef __SWITCH2__
+    nx_last_tid = (unsigned)(ULONG_PTR)thread->teb->ClientId.UniqueThread;
+    nx_last_guest = entry_pc;
+    if (nx_game_owner) game_set(GT_HOST, context->Rip);
+    if (nx_ec_startup_check && nx_ec_startup_check(0,entry_pc,context->Rip,context->Rsp,context->Rcx,context->R8,context->Rax,status))
+    {
+        /* Deliver first chance to Wine instead of branching to an invalid PC. */
+        status=STATUS_ACCESS_VIOLATION;
+        memset(&thread->exception,0,sizeof(thread->exception));
+        thread->exception.ExceptionCode=status;
+        thread->exception.ExceptionAddress=(void *)(ULONG_PTR)context->Rip;
+        thread->exception.NumberParameters=2;
+        thread->exception.ExceptionInformation[0]=8;
+        thread->exception.ExceptionInformation[1]=context->Rip;
+    }
+    if (wine_nx_post_pipeline) wine_nx_post_pipeline( "guest-return", entry_pc, context->Rip, status, context->Rcx );
+    /* A guest calling native APIs frequently may never exhaust a full slice. */
+    extern void nx_crash_progress( unsigned int, uint64_t, uint64_t, uint64_t, uint64_t, int ) __attribute__((weak));
+    if (nx_crash_progress)
+        nx_crash_progress( (unsigned int)(ULONG_PTR)thread->teb->ClientId.UniqueThread,
+                           entry_pc, context->Rip, context->Rsp, p->executed, status == STATUS_TIMEOUT );
+#endif
     thread->context = *context;
     thread->have_context = TRUE;
     p->entry_kind = WINEBOX64EC_ENTRY_CONTINUE;
     if (status == STATUS_TIMEOUT)
     {
+#ifdef __SWITCH2__
+        /* A CPU-bound guest can resume here indefinitely without a syscall.
+         * The interpreter has released its locks and exported the context. */
+        extern volatile int wine_nx_quit_requested;
+        extern void wine_nx_quit_point(void);
+        __atomic_store_n( &wine_nx_box64_last_timeout_rip, context->Rip, __ATOMIC_RELAXED );
+        if (__atomic_load_n( &wine_nx_quit_requested, __ATOMIC_ACQUIRE )) wine_nx_quit_point();
+#endif
         thread->resume_timeout = thread->have_state;
         return status;
     }
@@ -272,6 +321,25 @@ static NTSTATUS reset_state( void *args )
     return STATUS_SUCCESS;
 }
 
+static int release_thread_state( struct amd64_thread *thread )
+{
+    /* Clearing the key transfers ownership from the pthread destructor. */
+    if (pthread_setspecific( thread_key, NULL )) return -1;
+    free( thread );
+    return 1;
+}
+
+#ifdef __SWITCH2__
+int wine_nx_box64_release_worker(void)
+{
+    struct amd64_thread *thread;
+
+    if (!__atomic_load_n( &thread_key_ready, __ATOMIC_ACQUIRE ) || thread_key_error) return 0;
+    thread = pthread_getspecific( thread_key );
+    return thread ? release_thread_state( thread ) : 0;
+}
+#endif
+
 static NTSTATUS term_thread( void *args )
 {
     struct winebox64ec_term_params *p = args;
@@ -281,9 +349,7 @@ static NTSTATUS term_thread( void *args )
         return STATUS_INVALID_PARAMETER;
     if (!(thread = current_thread( p->object ))) return STATUS_INVALID_PARAMETER;
     if ((HANDLE)(ULONG_PTR)p->handle != NtCurrentThread()) return STATUS_SUCCESS;
-    pthread_setspecific( thread_key, NULL );
-    free( thread );
-    return STATUS_SUCCESS;
+    return release_thread_state( thread ) < 0 ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
 }
 
 static NTSTATUS term_process( void *args )

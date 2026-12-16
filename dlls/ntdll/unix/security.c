@@ -328,7 +328,11 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         0,
         0,    /* TokenUser */
         0,    /* TokenGroups */
+#ifdef __SWITCH2__
+        FIELD_OFFSET( TOKEN_PRIVILEGES, Privileges ), /* even an empty list has a count */
+#else
         0,    /* TokenPrivileges */
+#endif
         0,    /* TokenOwner */
         0,    /* TokenPrimaryGroup */
         0,    /* TokenDefaultDacl */
@@ -470,6 +474,9 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         break;
 
     case TokenPrivileges:
+#ifdef __SWITCH2__
+        if (!info) return STATUS_ACCESS_VIOLATION;
+#endif
         SERVER_START_REQ( get_token_privileges )
         {
             TOKEN_PRIVILEGES *tpriv = info;

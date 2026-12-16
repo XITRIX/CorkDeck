@@ -1,12 +1,30 @@
+#include <malloc.h>
+#include "native_heap.h"
+
+#ifdef __SWITCH2__
+
+#include <switch.h>
+
+size_t wine_nx_native_heap_free_exact(void)
+{
+    return heapGetFreeSize();
+}
+
+/* libounce owns allocations. Its mallinfo does not expose a newlib chunk list. */
+void wine_nx_native_heap_stats( struct wine_nx_native_heap_stats *stats )
+{
+    *stats = (struct wine_nx_native_heap_stats){ .small_free = heapGetFreeSize() };
+}
+
+#else
+
 #include <errno.h>
 #include <limits.h>
-#include <malloc.h>
 #include <stdbool.h>
 #include <string.h>
 #include <sys/reent.h>
 #include "backing_heap.h"
 #include "heap_snapshot.h"
-#include "native_heap.h"
 #ifdef WINE_NX_SHADER_ALLOC_CACHE
 #include "shader_alloc_cache.h"
 #endif
@@ -359,3 +377,5 @@ void *__wrap__realloc_r( struct _reent *reent, void *pointer, size_t size )
     return wine_nx_native_realloc( reent, pointer, size );
 }
 #endif
+
+#endif /* __SWITCH2__ */

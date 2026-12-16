@@ -8,53 +8,34 @@
 #ifndef __WINE_HORIZON_WOW64_H
 #define __WINE_HORIZON_WOW64_H
 
-#include <string.h>
-
-/* Callers hold a stopped/current CPU context. Do not copy unrequested groups:
- * WoW64 commonly changes only CONTROL during callbacks and NtContinue. */
-static inline NTSTATUS horizon_transfer_i386_context( WOW64_CPURESERVED *cpu,
-                                                       I386_CONTEXT *saved,
-                                                       I386_CONTEXT *context, BOOL set )
+/* The Switch PE32 bridge has no ARM32 or extended-state buffer. Keep
+ * handle and register transfer semantics in Wine's ARM64 implementation. */
+static inline NTSTATUS horizon_validate_wow64_context( USHORT machine, const void *ctx )
 {
-    I386_CONTEXT *dst = set ? saved : context;
-    const I386_CONTEXT *src = set ? context : saved;
-    DWORD flags;
+    const I386_CONTEXT *context = ctx;
 
-    if (!cpu || !saved || !context || cpu->Machine != IMAGE_FILE_MACHINE_I386)
-        return STATUS_INVALID_PARAMETER;
-    flags = context->ContextFlags & ~CONTEXT_i386;
-    /* No XSAVE buffer/feature negotiation is implemented by this bridge. */
-    if (flags & (CONTEXT_I386_XSTATE & ~CONTEXT_i386)) return STATUS_NOT_SUPPORTED;
+    if (machine != IMAGE_FILE_MACHINE_I386) return STATUS_INFO_LENGTH_MISMATCH;
+    if (!context) return STATUS_INVALID_PARAMETER;
+    if (context->ContextFlags & (CONTEXT_I386_XSTATE & ~CONTEXT_i386)) return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
 
-    if (flags & CONTEXT_I386_INTEGER)
-    {
-        dst->Eax = src->Eax; dst->Ebx = src->Ebx;
-        dst->Ecx = src->Ecx; dst->Edx = src->Edx;
-        dst->Esi = src->Esi; dst->Edi = src->Edi;
-    }
-    /* Selectors are 16 bits. x86 RtlCaptureContext stores them with 16-bit moves
-     * into an uninitialized CONTEXT, so the upper half of each field is stale. */
+/* x86 RtlCaptureContext writes 16-bit selectors to an uninitialized
+ * CONTEXT. Do not propagate the stale upper halves to the translator. */
+static inline void horizon_normalize_selectors( I386_CONTEXT *context, DWORD flags )
+{
     if (flags & CONTEXT_I386_CONTROL)
     {
-        dst->Esp = src->Esp; dst->Ebp = src->Ebp; dst->Eip = src->Eip;
-        dst->EFlags = src->EFlags; dst->SegCs = (WORD)src->SegCs; dst->SegSs = (WORD)src->SegSs;
-        if (set) cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
+        context->SegCs &= 0xffff;
+        context->SegSs &= 0xffff;
     }
     if (flags & CONTEXT_I386_SEGMENTS)
     {
-        dst->SegDs = (WORD)src->SegDs; dst->SegEs = (WORD)src->SegEs;
-        dst->SegFs = (WORD)src->SegFs; dst->SegGs = (WORD)src->SegGs;
+        context->SegDs &= 0xffff;
+        context->SegEs &= 0xffff;
+        context->SegFs &= 0xffff;
+        context->SegGs &= 0xffff;
     }
-    if (flags & CONTEXT_I386_DEBUG_REGISTERS)
-    {
-        dst->Dr0 = src->Dr0; dst->Dr1 = src->Dr1;
-        dst->Dr2 = src->Dr2; dst->Dr3 = src->Dr3;
-        dst->Dr6 = src->Dr6; dst->Dr7 = src->Dr7;
-    }
-    if (flags & CONTEXT_I386_FLOATING_POINT) dst->FloatSave = src->FloatSave;
-    if (flags & CONTEXT_I386_EXTENDED_REGISTERS)
-        memcpy( dst->ExtendedRegisters, src->ExtendedRegisters, sizeof(dst->ExtendedRegisters) );
-    return STATUS_SUCCESS;
 }
 
 #endif

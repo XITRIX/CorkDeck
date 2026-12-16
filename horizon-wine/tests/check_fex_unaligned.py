@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+import sys
 import arm64_host
 
 horizon_wine = Path(__file__).resolve().parents[1]
@@ -23,6 +24,11 @@ fixture = r'''
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#ifdef WINE_NX_TEST_DATA_ALIASES
+// The Linux THP helper in AllocatorHooks.h is unused by this fixture.
+#define MADV_HUGEPAGE MADV_NORMAL
+#define MADV_NOHUGEPAGE MADV_NORMAL
+#endif
 #include <thread>
 #include <vector>
 #include <CodeEmitter/Buffer.h>
@@ -75,6 +81,15 @@ for header in ('"Interface/Core/CPUBackend.h"', '"Interface/Context/Context.h"',
                '<FEXCore/Debug/InternalThreadState.h>'):
     handler = handler.replace('#include ' + header, '')
 
+# 2612 on Horizon emulates these operations. The older CPU patches the
+# faulting instruction instead. Force one real competing store immediately
+# before the 32-bit emulation's first CAS, preserving all neighboring bytes.
+emulate = 'if (!IsJIT || (Instr & LDAXR_MASK)' in handler
+if emulate:
+    fixture += 'static bool compete;\n#define TEST_EMULATE_TSO 1\n'
+    pos = handler.index('bool CASResult = Atomic.compare_exchange_strong', handler.index('static uint32_t DoCAS32('))
+    handler = handler[:pos] + 'if (compete) { compete = false; Atomic.fetch_xor(0x100); }\n' + handler[pos:]
+
 tests = r'''
 int main() {
   using namespace FEXCore;
@@ -93,6 +108,40 @@ int main() {
   Core::InternalThreadState thread {&context, &frame};
   uint64_t regs[32] {};
   constexpr uint32_t nop = 0xd503201f;
+#ifdef TEST_EMULATE_TSO
+  for (auto mode : {UnalignedHandlerType::HalfBarrier, UnalignedHandlerType::NonAtomic}) {
+    for (unsigned size = 1; size <= 3; ++size) {
+      for (auto op : {LDAR_INST, LDAPR_INST, STLR_INST, LDAPUR_INST, STLUR_INST}) {
+        const bool store = op == STLR_INST || op == STLUR_INST;
+        const bool offset = op == LDAPUR_INST || op == STLUR_INST;
+        for (int delta : {-3, 0, 3}) {
+          if (delta && !offset) continue;
+          for (unsigned misalignment : {1u, 7u, 15u}) {
+            alignas(16) uint8_t bytes[32], expected[32];
+            std::memset(bytes, 0x55, sizeof(bytes));
+            const uint64_t data = 0xfedcba9876543210ULL >> (64 - (8 << size));
+            if (!store) std::memcpy(bytes + misalignment, &data, 1u << size);
+            std::memcpy(expected, bytes, sizeof(bytes));
+            if (store) std::memcpy(expected + misalignment, &data, 1u << size);
+            regs[0] = reinterpret_cast<uintptr_t>(bytes + misalignment) - delta;
+            regs[1] = store ? data : 0;
+            uint32_t instr = op | (size << 30) | 1 | ((delta & 511u) << 12);
+            code[0] = code[2] = nop;
+            code[1] = instr;
+            assert(!wine_nx_fex_jit_flush(rx + 64, 12));
+            compete = store && misalignment == 1 && size == 2;
+            auto result = HandleUnalignedAccess(&thread, mode, reinterpret_cast<uintptr_t>(rx + 68), regs);
+            assert(result && *result == 4 && regs[1] == data && !compete);
+            assert(!std::memcmp(expected, bytes, sizeof(bytes)));
+            assert(!flushes && !tail->SpinLockFutex && code[1] == instr && code[0] == nop && code[2] == nop);
+          }
+        }
+      }
+    }
+  }
+  assert(!wine_nx_fex_jit_close(rx));
+  puts("FEX unaligned load/store emulation, signed offsets, split accesses, contention and unchanged code passed");
+#else
   for (auto mode : {UnalignedHandlerType::HalfBarrier, UnalignedHandlerType::NonAtomic}) {
     for (unsigned size = 1; size <= 3; ++size) {
       for (auto op : {LDAR_INST, LDAPR_INST, STLR_INST, LDAPUR_INST, STLUR_INST}) {
@@ -157,6 +206,7 @@ int main() {
 #else
   puts("FEX unaligned access: RX lock, load/store patching, barriers and contention passed (emulated: the patched code is not run)");
 #endif
+#endif
 }
 '''
 
@@ -164,11 +214,12 @@ with tempfile.TemporaryDirectory(prefix='fex-unaligned-') as temp:
     build = Path(temp)
     cpp = build / 'unaligned.cpp'
     cpp.write_text(fixture + handler + tests)
+    alias_flags = ['-DWINE_NX_TEST_DATA_ALIASES', '-I', str(horizon_wine / 'tests/darwin')] if sys.platform == 'darwin' else []
     sanitizers = arm64_host.flags(['-fsanitize=address,undefined', '-fno-sanitize=function'])
     subprocess.run(arm64_host.compiler(os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang')) + ['-g', '-pthread',
-                    *sanitizers, '-c', str(horizon_wine / 'source/fex_jit.c'), '-o', str(build / 'jit.o')], check=True)
+                    *sanitizers, *alias_flags, '-c', str(horizon_wine / 'source/fex_jit.c'), '-o', str(build / 'jit.o')], check=True)
     subprocess.run(arm64_host.compiler(os.environ.get('WINE_NX_HOST_CXX', '/usr/bin/clang++'), cxx=True) + ['-std=c++20', '-O2', '-g',
-                    '-pthread', *sanitizers, *([] if arm64_host.NATIVE else ['-DFEX_TEST_EMULATED']),
+                    '-pthread', *sanitizers, *alias_flags, *([] if arm64_host.NATIVE and not alias_flags else ['-DFEX_TEST_EMULATED']),
                     '-DFEX_HORIZON', '-DARCHITECTURE_arm64',
                     '-DFEX_DISABLE_TELEMETRY', '-DFMT_HEADER_ONLY',
                     '-I', str(source / 'CodeEmitter'), '-I', str(source / 'FEXCore/include'),

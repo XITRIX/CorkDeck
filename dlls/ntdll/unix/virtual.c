@@ -197,6 +197,9 @@ struct file_view
 #define VPROT_INTERNAL   VPROT_WRITEWATCH
 #endif
 /* per-mapping protection flags */
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX) && defined(WINE_NX_KAIHEN_VM)
+#define VPROT_I386_GUEST       0x1000  /* translated x86 image or private allocation */
+#endif
 #define VPROT_ARM64EC          0x0100  /* view may contain ARM64EC code */
 #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
 #define VPROT_PLACEHOLDER      0x0400
@@ -931,9 +934,10 @@ extern NTSTATUS wine_nx_win32u_unix_init(void);
 extern const unixlib_entry_t wine_nx_opengl32_unix_funcs[];
 extern const unixlib_entry_t wine_nx_audio_unix_funcs[];
 extern const unixlib_entry_t wine_nx_wma_unix_funcs[];
+extern const unixlib_entry_t wine_nx_media_unix_funcs[];
 extern const unsigned int wine_nx_wma_unix_count;
 extern const unixlib_entry_t wine_nx_xinput_unix_funcs[];
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
 extern const unixlib_entry_t wine_nx_winevulkan_unix_funcs[];
 #endif
 #ifdef WINE_NX_BOX64_INTERPRETER
@@ -970,16 +974,18 @@ static const struct
     { "opengl32.dll", wine_nx_opengl32_unix_funcs },
     { "winenxaudio.drv", wine_nx_audio_unix_funcs },
     { "wmadmod.dll", wine_nx_wma_unix_funcs },
+    { "winegstreamer.dll", wine_nx_media_unix_funcs },
     { "xinput1_3.dll", wine_nx_xinput_unix_funcs },
     { "xinput1_4.dll", wine_nx_xinput_unix_funcs },
     { "dinput.dll", wine_nx_xinput_unix_funcs },
     { "dinput8.dll", wine_nx_xinput_unix_funcs },
-#ifdef WINE_NX_MESA_SWITCH
+    { "windows.gaming.input.dll", wine_nx_xinput_unix_funcs },
+#ifdef WINE_NX_VULKAN
     { "winevulkan.dll", wine_nx_winevulkan_unix_funcs },
 #endif
 };
 
-/* Tables for 32-bit DLLs under WoW64 (see ws2_32_unix_stub.c). Those modules
+/* Tables for 32-bit DLLs under WoW64 (see ws2_32_unix.c and crypt32_unix.c). Those modules
  * are in the 32-bit loader list only, so they are matched by the DLL name in
  * their export directory. */
 extern const unixlib_entry_t wine_nx_ws2_32_wow64_unix_funcs[];
@@ -994,7 +1000,7 @@ extern const unixlib_entry_t wine_nx_crypt32_wow64_unix_funcs[];
 extern const unsigned int wine_nx_crypt32_wow64_unix_count;
 extern const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[];
 extern const unsigned int wine_nx_xinput_wow64_unix_count;
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
 extern const unixlib_entry_t wine_nx_winevulkan_wow64_unix_funcs[];
 extern const unsigned int wine_nx_winevulkan_wow64_unix_count;
 #endif
@@ -1019,7 +1025,8 @@ static const struct
     { "xinput1_4.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
     { "dinput.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
     { "dinput8.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
-#ifdef WINE_NX_MESA_SWITCH
+    { "windows.gaming.input.dll", wine_nx_xinput_wow64_unix_funcs, &wine_nx_xinput_wow64_unix_count },
+#ifdef WINE_NX_VULKAN
     /* runtimes linked with mesa-switch: Vulkan through its NVK */
     { "winevulkan.dll", wine_nx_winevulkan_wow64_unix_funcs, &wine_nx_winevulkan_wow64_unix_count },
 #endif
@@ -1048,6 +1055,26 @@ NTSTATUS wine_nx_call_static_wow64_unix( unixlib_handle_t handle, ULONG code, vo
     {
         if (handle != (UINT_PTR)wine_nx_static_wow64_unix_libs[i].funcs) continue;
         if (code >= *wine_nx_static_wow64_unix_libs[i].count) return STATUS_INVALID_PARAMETER;
+#ifdef __SWITCH2__
+        extern void nx_crash_unix_call(const char *, unsigned int, uintptr_t) __attribute__((weak));
+        unixlib_entry_t entry = wine_nx_static_wow64_unix_libs[i].funcs[code];
+        if (!entry) return STATUS_NOT_IMPLEMENTED;
+        if (nx_crash_unix_call)
+            nx_crash_unix_call(wine_nx_static_wow64_unix_libs[i].name, code, (uintptr_t)entry);
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+        /* PE32 goes through this gate instead of the native unix dispatcher. */
+        if (wine_nx_static_wow64_unix_libs[i].funcs == wine_nx_winevulkan_wow64_unix_funcs)
+        {
+            extern unsigned int nx_crash_vk_enter(unsigned int, uintptr_t) __attribute__((weak));
+            extern void nx_crash_vk_leave(unsigned int, unsigned int, uintptr_t) __attribute__((weak));
+            unixlib_entry_t fn = wine_nx_winevulkan_wow64_unix_funcs[code];
+            unsigned int trace = nx_crash_vk_enter && nx_crash_vk_leave ? nx_crash_vk_enter(code, (uintptr_t)fn) : 0;
+            NTSTATUS status = fn( args );
+            if (trace) nx_crash_vk_leave(trace, status, (uintptr_t)fn);
+            return status;
+        }
+#endif
         if (wine_nx_static_wow64_unix_libs[i].funcs == wine_nx_opengl32_wow64_unix_funcs &&
             code < ARRAY_SIZE(wine_nx_gl_profile_entries))
         {
@@ -1526,6 +1553,37 @@ static BYTE get_page_vprot( const void *addr )
 #endif
 }
 
+#ifdef __SWITCH2__
+/* Only ordinary committed guest data is eligible for scalar fragments.
+ * The interpreter keeps fault, guard, executable and write-watch handling. */
+/* Bound both levels of the generated 4 KiB page lookup. The table
+ * itself is allocated once during virtual_init and lives for the process. */
+BYTE **wine_nx_jit_pages( uintptr_t *limit )
+{
+#if defined(_WIN64)
+    _Static_assert( VPROT_COMMITTED == 0x20 && VPROT_READ == 1 && VPROT_WRITE == 2, "JIT vprot" );
+    if (page_shift != 12 || pages_vprot_shift != 20 || !pages_vprot_size) return NULL;
+    if ((*limit >> 32) >= pages_vprot_size) *limit = (uintptr_t)pages_vprot_size << 32;
+    return pages_vprot;
+#else
+    return NULL;
+#endif
+}
+
+int wine_nx_jit_code_page( uintptr_t addr )
+{
+    BYTE prot = get_page_vprot( (const void *)addr );
+    return prot == (VPROT_READ | VPROT_EXEC | VPROT_COMMITTED);
+}
+
+int wine_nx_jit_data_page( uintptr_t addr, int write )
+{
+    BYTE prot = get_page_vprot( (const void *)addr );
+    return prot == (VPROT_READ | VPROT_WRITE | VPROT_COMMITTED) ||
+           (!write && prot == (VPROT_READ | VPROT_COMMITTED));
+}
+#endif
+
 
 /***********************************************************************
  *           get_host_page_vprot
@@ -1680,6 +1738,18 @@ static BOOL set_page_vprot_exec_write_protect( const void *addr, size_t size )
  *
  * Allocate the page protection bytes for a given range.
  */
+static void *alloc_virtual_metadata( size_t size )
+{
+#ifdef __SWITCH2__
+    /* Wine's bookkeeping is private host data and needs neither a guest
+     * address nor a code mapping. Keep it in libounce's native heap. */
+    void *ptr = calloc( 1, size );
+    return ptr ? ptr : MAP_FAILED;
+#else
+    return anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+#endif
+}
+
 static BOOL alloc_pages_vprot( const void *addr, size_t size )
 {
 #ifdef _WIN64
@@ -1692,7 +1762,7 @@ static BOOL alloc_pages_vprot( const void *addr, size_t size )
     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
     {
         if (pages_vprot[i]) continue;
-        if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+        if ((ptr = alloc_virtual_metadata( pages_vprot_mask + 1 )) == MAP_FAILED)
         {
             ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
             return FALSE;
@@ -1991,6 +2061,23 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
 }
 
 
+#ifdef __SWITCH2__
+/* The reserved-area allocator uses free_ranges, but the bounded search
+ * walks the view tree. High host regions have no view in that tree. */
+static const struct range_entry *horizon_excluded_range( const void *addr, size_t size )
+{
+    unsigned int i;
+    UINT_PTR start = (UINT_PTR)addr;
+    for (i = 0; i < horizon_free_range_exclusion_count; ++i)
+    {
+        const struct range_entry *r = horizon_free_range_exclusions + i;
+        if (start < (UINT_PTR)r->end &&
+            (start >= (UINT_PTR)r->base || (UINT_PTR)r->base - start < size)) return r;
+    }
+    return NULL;
+}
+#endif
+
 /***********************************************************************
  *           try_map_free_area
  *
@@ -1998,11 +2085,43 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
  * retrying inside it, and return where it actually succeeded, or NULL.
  */
 static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
-                                void *start, size_t size, int unix_prot )
+                                void *start, size_t size, int unix_prot, BOOL *exhausted )
 {
     while (start && base <= start && (char*)start + size <= (char*)end)
     {
+#ifdef __SWITCH2__
+        const struct range_entry *r = horizon_excluded_range( start, size );
+        if (r)
+        {
+            /* Jump over the entire region, retaining alignment and bounds.
+             * Check again in case the next candidate overlaps another region. */
+            UINT_PTR next, mask;
+            if (!step) return NULL;
+            if (step > 0)
+            {
+                mask = (UINT_PTR)step - 1;
+                next = ((UINT_PTR)r->end + mask) & ~mask;
+                if (next <= (UINT_PTR)start || next > (UINT_PTR)end) return NULL;
+            }
+            else
+            {
+                if ((UINT_PTR)r->base < size) return NULL;
+                mask = (UINT_PTR)(-(step + 1));
+                next = ((UINT_PTR)r->base - size) & ~mask;
+                if (next >= (UINT_PTR)start || next < (UINT_PTR)base) return NULL;
+            }
+            start = (void *)next;
+            continue;
+        }
+#endif
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
+#ifdef WINE_NX_KAIHEN_VM
+        if (errno == ENOSPC)
+        {
+            *exhausted = TRUE; /* image budget applies across every free range */
+            return NULL;
+        }
+#endif
         TRACE( "Found free area is already mapped, start %p.\n", start );
         if (errno != EEXIST)
         {
@@ -2032,6 +2151,7 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
     struct wine_rb_entry *first = find_view_inside_range( &base, &end, top_down );
     ptrdiff_t step = top_down ? -(align_mask + 1) : (align_mask + 1);
     void *start;
+    BOOL exhausted = FALSE;
 
     if (top_down)
     {
@@ -2042,7 +2162,8 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
         {
             struct file_view *view = WINE_RB_ENTRY_VALUE( first, struct file_view, entry );
             if ((start = try_map_free_area( max( (char *)base, (char *)view->base + view->size ),
-                                            (char *)start + size, step, start, size, unix_prot ))) break;
+                                            (char *)start + size, step, start, size, unix_prot, &exhausted ))) break;
+            if (exhausted) return NULL;
             start = ROUND_ADDR( (char *)view->base - size, align_mask );
             /* stop if remaining space is not large enough */
             if (!start || start >= end || start < base) return NULL;
@@ -2058,7 +2179,8 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
         {
             struct file_view *view = WINE_RB_ENTRY_VALUE( first, struct file_view, entry );
             if ((start = try_map_free_area( start, min( end, view->base ), step,
-                                            start, size, unix_prot ))) break;
+                                            start, size, unix_prot, &exhausted ))) break;
+            if (exhausted) return NULL;
             start = ROUND_ADDR( (char *)view->base + view->size + align_mask, align_mask );
             /* stop if remaining space is not large enough */
             if (!start || start >= end || (char *)end - (char *)start < size) return NULL;
@@ -2067,7 +2189,7 @@ static void *map_free_area( void *base, void *end, size_t size, int top_down, in
     }
 
     if (!first)
-        start = try_map_free_area( base, end, step, start, size, unix_prot );
+        start = try_map_free_area( base, end, step, start, size, unix_prot, &exhausted );
 
     if (!start)
         ERR( "couldn't map free area in range %p-%p, size %p\n", base, end, (void *)size );
@@ -2248,7 +2370,7 @@ static struct file_view *alloc_view(void)
     }
     if (view_block_start == view_block_end)
     {
-        void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
+        void *ptr = alloc_virtual_metadata( view_block_size );
         if (ptr == MAP_FAILED) return NULL;
         view_block_start = ptr;
         view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
@@ -2289,6 +2411,12 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+#ifdef __SWITCH2__
+    extern void nx_crt_unmap(uintptr_t) __attribute__((weak));
+    if (nx_crt_unmap) nx_crt_unmap((uintptr_t)view->base);
+    extern void nx_cache_dll_unmap(uintptr_t) __attribute__((weak));
+    if (nx_cache_dll_unmap && (view->protect & SEC_IMAGE)) nx_cache_dll_unmap((uintptr_t)view->base);
+#endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
@@ -2348,7 +2476,10 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->size    = size;
     view->protect = vprot;
 #ifdef __SWITCH__
-    vprot = get_horizon_page_vprot( vprot );
+#ifdef VPROT_I386_GUEST
+    if (!(view->protect & VPROT_I386_GUEST) || enable_write_exceptions)
+#endif
+        vprot = get_horizon_page_vprot( vprot );
 #endif
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
@@ -2429,6 +2560,17 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image 
  */
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
+#ifdef VPROT_I386_GUEST
+    /* WoW64 fetches x86 instructions as data. A native RX mapping would
+     * require remapping the entire kaiHEN backing when the loader writes
+     * just one IAT page. Retain Wine's execute and write-watch metadata. */
+    if ((unix_prot & PROT_EXEC) || force_exec_prot)
+    {
+        const struct file_view *view = find_view( base, size );
+        if (view && (view->protect & VPROT_I386_GUEST))
+            return mprotect( base, size, unix_prot & ~PROT_EXEC );
+    }
+#endif
     if (force_exec_prot && (unix_prot & PROT_READ) && !(unix_prot & PROT_EXEC))
     {
         TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
@@ -2496,7 +2638,14 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
     else
     {
 #ifdef __SWITCH__
-        vprot = get_horizon_page_vprot( vprot );
+#ifdef VPROT_I386_GUEST
+        /* The host mapping of an i386 guest view never has native execute
+         * permission. Avoid the synthetic Horizon W^X trap on writable data
+         * in executable sections. FEX arms VPROT_FEX_SMC on code fetch.
+         * Explicit write watches and Wine write exceptions still apply. */
+        if (!(view->protect & VPROT_I386_GUEST))
+#endif
+            vprot = get_horizon_page_vprot( vprot );
 #endif
         if (enable_write_exceptions && is_vprot_exec_write( vprot )) vprot |= VPROT_WRITEWATCH;
         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
@@ -2546,9 +2695,24 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
     {
 #ifdef __SWITCH__
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX) && defined(WINE_NX_KAIHEN_VM)
+        /* A subrange of a kaiHEN data image cannot be remapped as native
+         * code. FEX reads guest instructions as data. Keep the requested
+         * execute permission in Wine only, never on a native EC mapping. */
+        extern int wine_nx_fex_active __attribute__((weak));
+        if (errno == ENOTSUP && &wine_nx_fex_active && wine_nx_fex_active &&
+            (protect == PAGE_EXECUTE_READ || protect == PAGE_EXECUTE) &&
+            is_view_valloc( view ) && !(view->protect & (VPROT_SYSTEM | VPROT_ARM64EC | VPROT_WRITEWATCH)) &&
+            horizon_uses_kaihen_guest_vm() && is_arm64ec() &&
+            set_vprot( view, base, size, VPROT_READ | VPROT_COMMITTED ))
+        {
+            set_page_vprot( base, size, vprot | VPROT_COMMITTED );
+            return STATUS_SUCCESS;
+        }
+#endif
         /* Horizon also allocates backing memory while committing a reservation.
          * Exhaustion is not a permission denial. */
-        if (errno == ENOMEM) return STATUS_NO_MEMORY;
+        if (errno == ENOMEM || errno == ENOSPC) return STATUS_NO_MEMORY;
 #endif
         return STATUS_ACCESS_DENIED;
     }
@@ -2761,6 +2925,13 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
     char *start = base, *end = (char *)base + ROUND_SIZE( 0, size, host_page_mask );
 
     if ((UINT_PTR)base & host_page_mask) return STATUS_CONFLICTING_ADDRESSES;
+#ifdef WINE_NX_KAIHEN_VM
+    /* Fixed requests bypass the lower bound used by the free-area search. */
+    if (base < address_space_start && horizon_uses_kaihen_guest_vm()) return STATUS_CONFLICTING_ADDRESSES;
+#endif
+#ifdef __SWITCH2__
+    if (horizon_excluded_range( base, end - start )) return STATUS_CONFLICTING_ADDRESSES;
+#endif
     if (find_view_range( base, size )) return STATUS_CONFLICTING_ADDRESSES;
 
     LIST_FOR_EACH_ENTRY( area, &reserved_areas, struct reserved_area, entry )
@@ -2849,6 +3020,20 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         unix_prot = get_unix_prot( vprot & ~VPROT_WRITEWATCH );
 
     unix_prot &= ~PROT_EXEC;
+#ifdef __SWITCH__
+    /* A kaiHEN image can only be released as a unit. Start with a reservation
+     * so each PE span can own a mapping with its own lifetime and permissions. */
+    if ((vprot & SEC_IMAGE) && horizon_uses_kaihen_guest_vm()) unix_prot = PROT_NONE;
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+    /* map_file_into_view installs writable shared sections with MAP_FIXED.
+     * Reserve only address space here. Aligning an anonymous RW backing
+     * would leave padding attached to the image and make its replacement
+     * a partial unmap, which kaiHEN cannot perform. */
+    if ((vprot & (SEC_COMMIT | SEC_RESERVE | SEC_FILE)) && (vprot & VPROT_WRITE) &&
+        !(vprot & (VPROT_SYSTEM | VPROT_PLACEHOLDER | VPROT_WRITEWATCH)) &&
+        horizon_uses_kaihen_guest_vm()) unix_prot = PROT_NONE;
+#endif
+#endif
 
     if (base)
     {
@@ -2884,6 +3069,30 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             goto done;
         }
 
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+        /* Only the unconstrained private RW path needs alignment padding.
+         * Leave placeholders, images, write watches and fixed views alone. */
+        if (align_mask == 0xffff && !limit_low && !limit_high &&
+            (alloc_type == (MEM_RESERVE | MEM_COMMIT) || alloc_type == MEM_COMMIT) &&
+            vprot == (VPROT_READ | VPROT_WRITE | VPROT_COMMITTED) &&
+            horizon_uses_kaihen_guest_vm())
+        {
+            static unsigned int exact;
+            ptr = horizon_alloc_aligned_data( host_size, (uintptr_t)end );
+            if (ptr != MAP_FAILED)
+            {
+                if (!(exact++ % 128))
+                    horizon_trace( "[HMAP] aligned data views=%u size=%#lx", exact, (unsigned long)host_size );
+                goto done;
+            }
+            if (errno == ENOSPC) return STATUS_NO_MEMORY;
+            /* No suitable native gap. Search bounded free ranges instead
+             * of overmapping and trimming a live image. */
+            if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+                return STATUS_NO_MEMORY;
+            goto done;
+        }
+#endif
         for (;;)
         {
             if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
@@ -3048,7 +3257,29 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
     }
     else host_end = ROUND_ADDR( base + size, host_page_mask );
 
+#ifdef __SWITCH2__
+#ifdef WINE_NX_KAIHEN_VM
+    BOOL private_range = is_view_valloc( view ) && horizon_uses_kaihen_guest_vm() &&
+                         !(view->protect & (VPROT_SYSTEM | VPROT_ARM64EC | VPROT_WRITEWATCH));
+    if (private_range && host_end - host_start <= HORIZON_DECOMMIT_LIMIT)
+    {
+        /* Repeated decommits may overlap an already inaccessible edge. */
+        while (host_start < host_end && !(get_page_vprot( host_start ) & VPROT_COMMITTED))
+            host_start += host_page_size;
+        while (host_start < host_end && !(get_page_vprot( host_end - host_page_size ) & VPROT_COMMITTED))
+            host_end -= host_page_size;
+    }
+#endif
+    /* Only mark pages decommitted after the host operation succeeds. */
+    if (host_start < host_end &&
+#ifdef WINE_NX_KAIHEN_VM
+        !(private_range && horizon_decommit_subpage( host_start, host_end - host_start )) &&
+#endif
+        anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 ) == MAP_FAILED)
+        return STATUS_UNABLE_TO_FREE_VM;
+#else
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
+#endif
     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
     return STATUS_SUCCESS;
@@ -3061,13 +3292,13 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size 
  * Remove some pages of a given view.
  * virtual_mutex must be held by caller.
  */
-static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size_t size )
+static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size_t size, struct file_view *spare )
 {
     assert( size < view->size );
 
     if (view->base != base && base + size != (char *)view->base + view->size)
     {
-        struct file_view *new_view = alloc_view();
+        struct file_view *new_view = spare ? spare : alloc_view();
 
         if (!new_view)
         {
@@ -3126,7 +3357,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
             return STATUS_CONFLICTING_ADDRESSES;
         }
 
-        status = remove_pages_from_view( view, base, size );
+        status = remove_pages_from_view( view, base, size, NULL );
         if (status) return status;
 
         status = create_view( &view, base, size, VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER );
@@ -3178,7 +3409,7 @@ static NTSTATUS free_pages( struct file_view *view, char *base, size_t size )
         }
     }
 
-    status = remove_pages_from_view( view, base, size );
+    status = remove_pages_from_view( view, base, size, NULL );
     if (!status)
     {
         set_page_vprot( base, size, 0 );
@@ -3640,6 +3871,112 @@ static void wine_nx_log_relocated_image( const UNICODE_STRING *nt_name, ULONG64 
 }
 #endif
 
+#ifdef __SWITCH__
+/* Sector rounding can extend the last PE read beyond EOF. Require every
+ * declared byte, but leave absent alignment padding in the zeroed mapping. */
+static int kaihen_section_read_size( ULONGLONG length, SIZE_T start, SIZE_T raw,
+                                     SIZE_T declared, SIZE_T *bytes )
+{
+    if (!*bytes) return 1;
+    if (start >= length || raw < start || raw >= length || declared > length - raw) return 0;
+    if (*bytes > length - start) *bytes = length - start;
+    return 1;
+}
+
+static NTSTATUS copy_kaihen_image_span( void *addr, SIZE_T span, int fd, off_t offset, SIZE_T bytes )
+{
+    char *dest = addr;
+
+    if ((ULONG_PTR)addr & host_page_mask || span & host_page_mask || bytes > span)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (!bytes) return STATUS_SUCCESS;
+
+    /* SD reads of 64 KiB or more normally use the caller's pages as an
+     * IPC buffer. A PE section can span multiple kaiHEN image aliases.
+     * Keep all filesystem I/O on native pages, including short retries. */
+    const SIZE_T capacity = min( bytes, (SIZE_T)0x40000 );
+    void *buffer = malloc( capacity );
+    if (!buffer) return STATUS_NO_MEMORY;
+    while (bytes)
+    {
+        ssize_t got = pread( fd, buffer, min( bytes, capacity ), offset );
+
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0)
+        {
+            free( buffer );
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+        memcpy( dest, buffer, got );
+        dest += got;
+        offset += got;
+        bytes -= got;
+    }
+    free( buffer );
+    return STATUS_SUCCESS;
+}
+#ifdef WINE_NX_KAIHEN_VM
+/* PE data sections are released with their module. Combine contiguous
+ * sections, retaining the per-section read bounds and final protections.
+ * Keep code and independently discardable sections on their own images. */
+static SIZE_T kaihen_data_run( const IMAGE_SECTION_HEADER *sec, unsigned count,
+                               SIZE_T total, SIZE_T mask )
+{
+    SIZE_T base = sec->VirtualAddress, run = 0;
+    for (unsigned j = 0; j < count; ++j)
+    {
+        SIZE_T len = sec[j].Misc.VirtualSize ? sec[j].Misc.VirtualSize : sec[j].SizeOfRawData;
+        if (sec[j].Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_SHARED |
+                                      IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_CNT_CODE)) break;
+        if (!len || base > total || sec[j].VirtualAddress != base + run ||
+            (sec[j].VirtualAddress & mask) || len > 0x400000) break;
+        len = ROUND_SIZE( 0, len, mask );
+        if (!len || len > 0x400000 - run || len > total - base - run) break;
+        run += len;
+    }
+    return run;
+}
+#endif
+
+static NTSTATUS populate_kaihen_image_span( void *addr, SIZE_T span, int fd, off_t offset, SIZE_T bytes )
+{
+    if ((ULONG_PTR)addr & host_page_mask || span & host_page_mask || bytes > span)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    if (anon_mmap_fixed( addr, span, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED) return STATUS_NO_MEMORY;
+    return copy_kaihen_image_span( addr, span, fd, offset, bytes );
+}
+
+/* Use Wine's packed shared section file. kaiHEN cannot replace part of an
+ * image, so map the private import pages separately on the first pass. */
+static NTSTATUS map_kaihen_shared_section( struct file_view *view, int fd, off_t pos,
+                                          SIZE_T start, SIZE_T size, const IMAGE_DATA_DIRECTORY *imports )
+{
+    const unsigned int shared = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
+    const unsigned int copy = VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY;
+    SIZE_T first, last;
+    NTSTATUS status;
+
+    if (fd == -1 || (start & host_page_mask) || (size & host_page_mask) ||
+        start > view->size || size > view->size - start) return STATUS_INVALID_IMAGE_FORMAT;
+    if (imports && imports->Size && imports->VirtualAddress >= start &&
+        imports->VirtualAddress - start < size)
+    {
+        SIZE_T offset = imports->VirtualAddress - start;
+        first = offset & ~host_page_mask;
+        last = ROUND_SIZE( 0, offset + min( (SIZE_T)imports->Size, size - offset ), host_page_mask );
+        if (first && (status = map_file_into_view( view, fd, start, first, pos, shared, FALSE )))
+            return status;
+        if ((status = map_file_into_view( view, fd, start + first, last - first, pos + first, copy, FALSE )))
+            return status;
+        if (last == size) return STATUS_SUCCESS;
+        start += last;
+        pos += last;
+        size -= last;
+    }
+    return map_file_into_view( view, fd, start, size, pos, shared, FALSE );
+}
+#endif
+
 static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
                                      struct pe_image_info *image_info, USHORT machine,
                                      int shared_fd, BOOL removable )
@@ -3657,12 +3994,19 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     SIZE_T header_size, header_map_size, total_size = view->size;
     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
     INT_PTR delta;
+#ifdef __SWITCH__
+    BOOL kaihen_vm = horizon_uses_kaihen_guest_vm();
+    SIZE_T kaihen_image_end = 0;
+#ifdef WINE_NX_KAIHEN_VM
+    SIZE_T data_end = 0;
+#endif
+#endif
 
     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
 
     /* map the header */
 
-    fstat( fd, &st );
+    if (fstat( fd, &st ) || st.st_size <= 0) return STATUS_INVALID_IMAGE_FORMAT;
     header_size = min( image_info->header_size, st.st_size );
     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
 #ifdef __SWITCH__
@@ -3670,8 +4014,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                    ptr, (unsigned long)total_size, (unsigned long)header_size,
                    (unsigned long)header_map_size );
 #endif
-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
-        return status;
+#ifdef __SWITCH__
+    if (kaihen_vm)
+    {
+        kaihen_image_end = ROUND_SIZE( 0, header_size, align_mask );
+        if (!header_size || kaihen_image_end > total_size || image_info->alignment < host_page_size ||
+            (image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat)) return STATUS_INVALID_IMAGE_FORMAT;
+        status = populate_kaihen_image_span( ptr, kaihen_image_end, fd, 0, header_size );
+    }
+    else
+#endif
+        status = map_pe_header( view->base, header_size, header_map_size, fd, &removable );
+    if (status) return status;
 #ifdef __SWITCH__
     horizon_trace( "[MI] header mapped" );
 #endif
@@ -3693,6 +4047,13 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         sec = sections;
     }
     imports = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_IMPORT );
+
+#ifdef VPROT_I386_GUEST
+    if (kaihen_vm && nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+        nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+        !(view->protect & (VPROT_ARM64EC | VPROT_SYSTEM)))
+        view->protect |= VPROT_I386_GUEST;
+#endif
 
     /* check for non page-aligned binary */
 
@@ -3755,6 +4116,76 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                            debugstr_us(nt_name), sec[i].Name, sec[i].VirtualAddress, map_size, total_size );
             goto done;
         }
+
+#ifdef __SWITCH__
+        if (kaihen_vm)
+        {
+            NTSTATUS span_status;
+
+            if (!map_size) continue;
+            if (!sec[i].PointerToRawData) file_size = 0;
+            if (!kaihen_section_read_size( st.st_size, file_start, sec[i].PointerToRawData,
+                                           sec[i].SizeOfRawData, &file_size )) goto done;
+            if (sec[i].VirtualAddress < kaihen_image_end) goto done;
+            if (sec[i].VirtualAddress > kaihen_image_end)
+            {
+                span_status = populate_kaihen_image_span( ptr + kaihen_image_end, sec[i].VirtualAddress - kaihen_image_end,
+                                                         -1, 0, 0 );
+                if (span_status)
+                {
+                    status = span_status;
+                    goto done;
+                }
+            }
+            if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) && (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+            {
+                span_status = map_kaihen_shared_section( view, shared_fd, pos, sec[i].VirtualAddress, map_size, imports );
+                if (span_status)
+                {
+                    horizon_trace( "[HMAP] PE shared section %.8s failed rva=%#x size=%#lx offset=%#lx status=%08x",
+                                   sec[i].Name, sec[i].VirtualAddress, (unsigned long)map_size, (unsigned long)pos, span_status );
+                    status = span_status;
+                    goto done;
+                }
+                pos += map_size;
+                kaihen_image_end = sec[i].VirtualAddress + map_size;
+                continue;
+            }
+#ifdef WINE_NX_KAIHEN_VM
+            if (sec[i].VirtualAddress >= data_end)
+            {
+                SIZE_T run = kaihen_data_run( sec + i, nt->FileHeader.NumberOfSections - i, total_size, align_mask );
+                /* Even a single eligible section owns the entire span.
+                 * Avoid splitting its first 64 KiB into a separate image. */
+                if (run >= map_size && (run > map_size || run > 0x10000) && horizon_back_image_data( ptr + sec[i].VirtualAddress, run ))
+                {
+                    static unsigned int runs;
+                    data_end = sec[i].VirtualAddress + run;
+                    if (!(runs++ % 16) && wine_nx_runtime_trace)
+                    {
+                        char msg[96];
+                        snprintf( msg, sizeof(msg), "[HMAP] PE data runs=%u span=%lu", runs, (unsigned long)run );
+                        wine_nx_runtime_trace( msg );
+                    }
+                }
+            }
+            if (sec[i].VirtualAddress < data_end)
+            {
+                if (map_size > data_end - sec[i].VirtualAddress) goto done;
+                span_status = copy_kaihen_image_span( ptr + sec[i].VirtualAddress, map_size, fd, file_start, file_size );
+            }
+            else
+#endif
+                span_status = populate_kaihen_image_span( ptr + sec[i].VirtualAddress, map_size, fd, file_start, file_size );
+            if (span_status)
+            {
+                status = span_status;
+                goto done;
+            }
+            kaihen_image_end = sec[i].VirtualAddress + map_size;
+            continue;
+        }
+#endif
 
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
@@ -3820,6 +4251,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         }
     }
 
+#ifdef __SWITCH__
+    if (kaihen_vm && kaihen_image_end < total_size)
+    {
+        NTSTATUS span_status = populate_kaihen_image_span( ptr + kaihen_image_end, total_size - kaihen_image_end, -1, 0, 0 );
+        if (span_status)
+        {
+            status = span_status;
+            goto done;
+        }
+    }
+#endif
+
 #ifdef __aarch64__
     if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG )))
     {
@@ -3875,7 +4318,16 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
      * Remapping the PE header here can invalidate the NT header pointer
      * before the section protection loop below has finished reading it.
      */
-    set_page_vprot( ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+    if (kaihen_vm)
+    {
+        if (!set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ ))
+        {
+            horizon_trace( "[HMAP] PE header protection failed base=%p errno=%d", ptr, errno );
+            status = STATUS_ACCESS_DENIED;
+            goto done;
+        }
+    }
+    else set_page_vprot( ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
 #else
     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
 #endif
@@ -3894,9 +4346,24 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
 
-        if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
-            ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
-                 sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
+#ifdef __SWITCH__
+        if (!size && kaihen_vm) continue;
+#endif
+        if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ))
+        {
+#ifdef __SWITCH__
+            if (kaihen_vm)
+            {
+                horizon_trace( "[HMAP] PE section protection failed base=%p section=%.8s rva=%#x size=%#lx vprot=%#x force=%d errno=%d",
+                               ptr, sec[i].Name, sec[i].VirtualAddress, (unsigned long)size, vprot, force_exec_prot, errno );
+                status = STATUS_ACCESS_DENIED;
+                goto done;
+            }
+#endif
+            if (vprot & VPROT_EXEC)
+                ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
+                     sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
+        }
     }
 
 #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
@@ -3931,6 +4398,9 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
 {
     struct pe_mapping_info *info;
     SIZE_T total, size = 2048;
+#ifdef __SWITCH2__
+    SIZE_T received;
+#endif
     unsigned int status;
 
     *info_ret = NULL;
@@ -3944,6 +4414,9 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
             req->access = access;
             wine_server_set_reply( req, &info->image, size );
             status = wine_server_call( req );
+#ifdef __SWITCH2__
+            received = wine_server_reply_size( req );
+#endif
             *sec_flags   = reply->flags;
             *full_size   = reply->size;
             total        = reply->total;
@@ -3960,6 +4433,18 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
 
     if (total)
     {
+#ifdef __SWITCH2__
+        /* Validate the packed reply before subtracting lengths or passing
+         * a short name buffer into builtin/override resolution. */
+        if (total > received || total < sizeof(info->image) ||
+            info->version_len > total - sizeof(info->image) ||
+            info->nt_name.Length > total - sizeof(info->image) - info->version_len ||
+            info->nt_name.Length % sizeof(WCHAR))
+        {
+            free_pe_mapping_info( info );
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+#endif
         info->version_res     = info->data;
         info->nt_name.Buffer  = (WCHAR *)(info->data + info->version_len);
         info->exp_name.Buffer = info->data + info->version_len + info->nt_name.Length;
@@ -4075,6 +4560,30 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     unsigned int status;
     sigset_t sigset;
 
+#ifdef __SWITCH2__
+    /* Keep a bounded, durable record outside virtual_mutex. A DLL that
+     * fails inside the loader never reaches wine_nx_note_image(). */
+    static unsigned int map_sequence;
+    unsigned int seq = __atomic_add_fetch( &map_sequence, 1, __ATOMIC_RELAXED );
+    BOOL record = seq <= 96 && wine_nx_runtime_trace && horizon_uses_kaihen_guest_vm();
+    if (record)
+    {
+        const UNICODE_STRING *path = &pe_mapping->nt_name;
+        unsigned int end = path->Buffer ? path->Length / sizeof(WCHAR) : 0, first = end, n = 0;
+        char leaf[96], line[256];
+        while (first && path->Buffer[first-1] != '\\' && path->Buffer[first-1] != '/') first--;
+        while (first < end && n < sizeof(leaf)-1)
+        {
+            WCHAR c = path->Buffer[first++];
+            leaf[n++] = c >= 32 && c < 127 ? (char)c : '?';
+        }
+        leaf[n] = 0;
+        snprintf( line, sizeof(line), "[PEMAP] begin=%u file=%s size=%#lx stack=%p",
+                  seq, leaf, (unsigned long)size, (void *)&status );
+        wine_nx_runtime_trace( line );
+    }
+#endif
+
     if (offset >= size)
         return STATUS_INVALID_PARAMETER;
 
@@ -4144,6 +4653,25 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
             extern void wine_nx_note_image( const WCHAR *name, unsigned int chars, void *base, SIZE_T size )
                 __attribute__((weak));
 
+#ifdef __SWITCH2__
+            /* Register the largest plain RX run while the mapped image is
+             * stable. Native and hybrid ARM64EC DLLs are never candidates. */
+            extern void nx_cache_dll_map(uintptr_t,size_t,uintptr_t,size_t) __attribute__((weak));
+            if (nx_cache_dll_map && !offset && pe_mapping->image.machine==IMAGE_FILE_MACHINE_AMD64 &&
+                !pe_mapping->image.is_hybrid && (pe_mapping->image.image_charact & IMAGE_FILE_DLL) &&
+                size<=(128u<<20) && page_shift==12)
+            {
+                uintptr_t base=(uintptr_t)view->base, start=0;
+                size_t run=0, longest=0;
+                for (size_t pos=0; pos+4096<=size; pos+=4096)
+                {
+                    if (!wine_nx_jit_code_page(base+pos)) { run=0; continue; }
+                    run+=4096;
+                    if (run>longest) { longest=run; start=base+pos+4096-run; }
+                }
+                if (longest) nx_cache_dll_map(base,size,start,longest);
+            }
+#endif
             if (&wine_nx_note_image)
                 wine_nx_note_image( pe_mapping->nt_name.Buffer, pe_mapping->nt_name.Length / sizeof(WCHAR),
                                     view->base, size );
@@ -4177,6 +4705,15 @@ done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (needs_close) close( unix_fd );
     if (shared_needs_close) close( shared_fd );
+#ifdef __SWITCH2__
+    if (record || (!NT_SUCCESS(status) && wine_nx_runtime_trace))
+    {
+        char line[128];
+        snprintf( line, sizeof(line), "[PEMAP] end=%u status=%08x base=%p", seq,
+                  status, NT_SUCCESS(status) ? *addr_ptr : NULL );
+        wine_nx_runtime_trace( line );
+    }
+#endif
     return status;
 }
 
@@ -4225,7 +4762,32 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
         return STATUS_INVALID_PAGE_PROTECTION;
     }
 
+#ifdef __SWITCH2__
+    extern __thread unsigned int wine_nx_loader_calls;
+    BOOL tracing = wine_nx_loader_calls && wine_nx_runtime_trace;
+    if (tracing) wine_nx_runtime_trace("[PEMAP] querying section");
+#endif
     res = get_mapping_info( handle, access, &sec_flags, &full_size, &pe_mapping );
+#ifdef __SWITCH2__
+    if (tracing)
+    {
+        char line[224], leaf[96] = "";
+        if (!res && pe_mapping)
+        {
+            const WCHAR *name = pe_mapping->nt_name.Buffer;
+            unsigned int end = pe_mapping->nt_name.Length / sizeof(WCHAR), start = end, i = 0;
+            while (start && name[start-1] != '/' && name[start-1] != '\\') --start;
+            while (start < end && i < sizeof(leaf)-1)
+            {
+                WCHAR ch = name[start++];
+                leaf[i++] = ch >= 32 && ch < 127 ? (char)ch : '?';
+            }
+        }
+        snprintf(line,sizeof(line),"[PEMAP] section=%p status=%08x file=%s builtin=%d",
+                 handle,res,leaf,!res && pe_mapping && pe_mapping->image.wine_builtin);
+        wine_nx_runtime_trace(line);
+    }
+#endif
     if (res) return res;
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
@@ -4245,6 +4807,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
         /* check if we can replace that mapping with the builtin */
         res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
                             limit_low, limit_high, offset.QuadPart );
+#ifdef __SWITCH2__
+        if (tracing) wine_nx_runtime_trace(res == STATUS_IMAGE_ALREADY_LOADED ?
+                         "[PEMAP] mapping open section" : "[PEMAP] builtin lookup returned");
+#endif
         if (res == STATUS_IMAGE_ALREADY_LOADED)
             res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
                                      alloc_type, pe_mapping, machine, FALSE, offset.QuadPart );
@@ -4321,6 +4887,9 @@ done:
 /* allocate some space for the virtual heap, if possible from a reserved area */
 static void *alloc_virtual_heap( SIZE_T size )
 {
+#ifdef __SWITCH2__
+    return alloc_virtual_metadata( size );
+#else
     struct reserved_area *area;
     void *ret;
 
@@ -4351,7 +4920,8 @@ static void *alloc_virtual_heap( SIZE_T size )
         mmap_remove_reserved_area( ret, size );
         return ret;
     }
-    return anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
+    return alloc_virtual_metadata( size );
+#endif
 }
 
 #ifdef __SWITCH__
@@ -4596,6 +5166,13 @@ void virtual_init(void)
     size = 2 * view_block_size + (1U << (32 - page_shift));
 #endif
     view_block_start = alloc_virtual_heap( size );
+#ifdef __SWITCH2__
+    if (view_block_start == MAP_FAILED)
+    {
+        wine_nx_runtime_trace( "[FAIL] could not allocate Wine's virtual-memory tables" );
+        abort();
+    }
+#endif
     assert( view_block_start != MAP_FAILED );
     view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
     free_ranges = (void *)((char *)view_block_start + view_block_size);
@@ -4612,10 +5189,10 @@ void virtual_init(void)
          * are not Wine's. Keep low regions as system views so memory queries
          * report them reserved. Exclude high regions only from the free-range
          * search, since protection bytes for those large regions are wasteful. */
-        void *starts[2];
-        size_t sizes[2];
+        void *starts[3]; /* heap, alias region, low native runtime */
+        size_t sizes[ARRAY_SIZE(starts)];
         struct file_view *view;
-        int i, count = horizon_get_kernel_regions( starts, sizes, 2 );
+        int i, count = horizon_get_kernel_regions( starts, sizes, ARRAY_SIZE(starts) );
 
         for (i = 0; i < count; i++)
         {
@@ -4989,6 +5566,9 @@ static void init_teb( struct thread_data *data, void *ptr )
 #ifdef __SWITCH__
     get_teb_data( data )->thread = data;
 #endif
+#ifdef __SWITCH2__
+    data->native_stack_low = data->native_stack_high = 0;
+#endif
     list_add_head( &teb_list, &data->entry );
 }
 
@@ -5000,6 +5580,10 @@ static struct thread_data *init_thread_data( void *ptr )
     data->wait_fd[0] = -1;
     data->wait_fd[1] = -1;
     data->alert_fd   = -1;
+#ifdef __SWITCH2__
+    data->abort_next = NULL;
+    data->exit_queued = FALSE;
+#endif
 #ifdef VALGRIND_STACK_REGISTER
     VALGRIND_STACK_REGISTER( (char *)data + signal_stack_mask + 1, (char *)data + kernel_stack_size );
 #endif
@@ -5013,11 +5597,22 @@ static void set_large_address_space(void)
     {
         /* reserve the DOS area, and make it accessible (except the low 64K)
          * to hide bugs in broken apps like Excel 2003 */
-        char *end, *start = address_space_start;  /* low 64K */
-        address_space_start = (void *)0x110000;
+        char *end, *start = address_space_start;
+        /* Reserving DOS memory must never lower the host mapping floor
+         * established by virtual_init(), e.g. Horizon's ASLR base. */
+        if ((ULONG_PTR)address_space_start < 0x110000) address_space_start = (void *)0x110000;
         end = min( address_space_start, main_module );
         if (end > start && mmap_is_in_reserved_area( start, end - start ) == 1)
             anon_mmap_fixed( start, end - start, PROT_READ | PROT_WRITE, 0 );
+#ifdef WINE_NX_KAIHEN_VM
+        if (wine_nx_runtime_trace && horizon_uses_kaihen_guest_vm())
+        {
+            char msg[112];
+            snprintf( msg, sizeof(msg), "[VA] x86 startup host floor=%p effective floor=%p",
+                      (void *)start, address_space_start );
+            wine_nx_runtime_trace( msg );
+        }
+#endif
     }
 
     if (is_win64)
@@ -5235,6 +5830,49 @@ struct thread_data *virtual_alloc_thread_data(void)
 }
 
 
+#ifdef __SWITCH2__
+/* A native stack belongs to libnx, so do not create a Wine view which
+ * could later unmap it. Keep immutable bounds separate from mutable TIB
+ * fields and expose them only while the thread is on the live TEB list. */
+void virtual_register_native_stack( TEB *teb, ULONG_PTR low, ULONG_PTR high )
+{
+    struct thread_data *data = get_thread_data();
+    sigset_t sigset;
+
+    if (!data || !teb || data->teb != teb || !low || high <= low ||
+        (low & page_mask) || high > ~(ULONG_PTR)0 - page_mask) return;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    data->native_stack_low = low;
+    data->native_stack_high = (high + page_mask) & ~page_mask;
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+/* Exclude an exiting thread from TLS walks immediately. Its expansion slots
+ * may already be gone. Keep the entry self-linked for virtual_free_thread_data. */
+void virtual_detach_exiting_thread( struct thread_data *data )
+{
+    sigset_t sigset;
+    if (!data->teb) return;
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    list_remove( &data->entry );
+    list_init( &data->entry );
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+}
+
+/* Flush checkpoints outside virtual_mutex. Keep the retired ID locally since
+ * neither the TEB nor data can be read after their respective releases. */
+extern void wine_nx_worker_checkpoint( unsigned int tid, const char *step ) __attribute__((weak));
+static void retirement_step( unsigned int tid, const char *step, const void *address )
+{
+    char message[128];
+    if (!wine_nx_worker_checkpoint || !tid) return;
+    snprintf( message, sizeof(message), "retiring tid=%u: %s %p", tid, step, address );
+    wine_nx_worker_checkpoint( get_thread_data() ? get_thread_data()->tid : 0, message );
+}
+#else
+#define retirement_step(tid,step,address) ((void)0)
+#endif
+
 /***********************************************************************
  *           virtual_free_thread_data
  */
@@ -5245,27 +5883,36 @@ void virtual_free_thread_data( struct thread_data *data )
     SIZE_T size;
     sigset_t sigset;
     WOW_TEB *wow_teb;
+#ifdef __SWITCH2__
+    unsigned int retired_tid = data->tid;
+#endif
 
+    retirement_step( retired_tid, "read TEB", data );
     if (!(teb = data->teb)) goto done;
 
     if (teb->DeallocationStack)
     {
         size = 0;
+        retirement_step( retired_tid, "release stack", teb->DeallocationStack );
         NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
     }
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
         size = 0;
+        retirement_step( retired_tid, "release ARM64EC CPU area", teb->ChpeV2CpuAreaInfo );
         NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
     }
 #endif
+    retirement_step( retired_tid, "check WOW stack", teb );
     if ((wow_teb = get_wow_teb( teb )) && (ptr = ULongToPtr( wow_teb->DeallocationStack )))
     {
         size = 0;
+        retirement_step( retired_tid, "release WOW stack", ptr );
         NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
     }
 
+    retirement_step( retired_tid, "recycle TEB", teb );
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     signal_free_thread( teb );
     list_remove( &data->entry );
@@ -5280,10 +5927,14 @@ void virtual_free_thread_data( struct thread_data *data )
 
  done:
     size = 0;
+    retirement_step( retired_tid, "release thread data", data );
     ptr = data;
     NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
 }
 
+#ifndef __SWITCH2__
+#undef retirement_step
+#endif
 
 /* LDT support */
 
@@ -5471,6 +6122,10 @@ NTSTATUS virtual_clear_tls_index( ULONG index )
 }
 
 
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+#include "kaihen_small_views.h"
+#endif
+
 /***********************************************************************
  *           virtual_alloc_thread_stack
  */
@@ -5515,7 +6170,15 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
 #ifdef __SWITCH__
-    status = map_view( &view, NULL, size, alloc_type, VPROT_READ | VPROT_WRITE |
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+    /* Only the fully committed, unguarded ARM64EC worker stack has
+     * this shape. Keep guard growth and the larger main stack separate. */
+    if (!guard_page && limit_low == limit_4g && !limit_high && size == KH_EMU_STACK &&
+        kh_alloc_view( &view, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+        status = STATUS_SUCCESS;
+    else
+#endif
+        status = map_view( &view, NULL, size, alloc_type, VPROT_READ | VPROT_WRITE |
                        (guard_page ? 0 : VPROT_COMMITTED), limit_low, limit_high, 0 );
 #else
     status = map_view( &view, NULL, size, alloc_type, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
@@ -5536,6 +6199,21 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
 #ifdef __SWITCH__
         char *commit = (char *)view->base + view->size - initial_commit;
 
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+        /* On allocation failure the reservation is intact and the usual
+         * smaller commits below can still use fragmented backing pages. */
+        if (is_arm64ec() && horizon_back_guarded_stack( view->base, view->size, initial_commit ))
+        {
+            static unsigned int grouped;
+            if (!(grouped++ % 32) && wine_nx_runtime_trace)
+            {
+                char msg[96];
+                snprintf( msg, sizeof(msg), "[HMAP] guarded stacks=%u commit=%#lx", grouped,
+                          (unsigned long)initial_commit );
+                wine_nx_runtime_trace( msg );
+            }
+        }
+#endif
         if (!set_vprot( view, commit, initial_commit, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ) ||
             !set_vprot( view, commit - host_page_size, host_page_size,
                         VPROT_READ | VPROT_WRITE | VPROT_COMMITTED | VPROT_GUARD ))
@@ -5582,6 +6260,20 @@ static void usd_store_time( volatile KSYSTEM_TIME *time, ULONGLONG value )
     __atomic_store_n( &time->High1Time, (LONG)(value >> 32), __ATOMIC_RELEASE );
 }
 
+#ifdef __SWITCH2__
+/* Same clock and rollover check as Wine's kernel32 GetTickCount64.
+ * Fall back to the guest on a racing update instead of spinning. */
+uint64_t wine_nx_leaf_ticks(void)
+{
+    if (!user_shared_data) return UINT64_MAX;
+    volatile KSYSTEM_TIME *tick = &user_shared_data->TickCount;
+    ULONG hi = __atomic_load_n( &tick->High1Time, __ATOMIC_ACQUIRE );
+    ULONG lo = __atomic_load_n( &tick->LowPart, __ATOMIC_ACQUIRE );
+    if (hi != (ULONG)__atomic_load_n( &tick->High2Time, __ATOMIC_ACQUIRE )) return UINT64_MAX;
+    return ((uint64_t)hi << 32) | lo;
+}
+#endif
+
 static void usd_update_time(void)
 {
     KUSER_SHARED_DATA *data = (KUSER_SHARED_DATA *)user_shared_data;
@@ -5626,6 +6318,14 @@ void wine_nx_start_user_shared_data_clock(void)
     pthread_t thread;
 
     virtual_get_system_info( &info, FALSE );
+#ifdef __SWITCH2__
+    /* Match the Windows 10 version exposed by runtime_init_peb_process. */
+    data->NtMajorVersion = 10;
+    data->NtMinorVersion = 0;
+    data->NtBuildNumber = 19045;
+    data->NtProductType = NtProductWinNt;
+    data->ProductTypeIsValid = TRUE;
+#endif
     data->TickCountMultiplier   = 1 << 24;
     data->LargePageMinimum      = 2 * 1024 * 1024;
     data->NumberOfPhysicalPages = info.MmNumberOfPhysicalPages;
@@ -5741,6 +6441,15 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
     stack->start = teb->DeallocationStack;
     stack->limit = teb->Tib.StackLimit;
     stack->end   = teb->Tib.StackBase;
+#ifdef __SWITCH__
+    /* horizon_bind_native_stack switches the TIB to the fixed libnx stack.
+     * DeallocationStack still owns the original Wine reservation, which
+     * can be on either side of the active stack. Never grow a guard page
+     * in the gap between the two or lose the active stack on a high VA. */
+    if ((ULONG_PTR)stack->end > (ULONG_PTR)stack->limit &&
+        horizon_is_native_stack_range( stack->limit, (ULONG_PTR)stack->end - (ULONG_PTR)stack->limit ))
+        stack->start = stack->limit;
+#endif
     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = FALSE;
     if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
@@ -6078,19 +6787,30 @@ ssize_t virtual_locked_read( int fd, void *addr, size_t size )
 /***********************************************************************
  *           virtual_locked_pread
  */
-ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
+static ssize_t read_at( int fd, void *addr, size_t size, off_t offset, BOOL advance )
+{
+#ifdef __SWITCH2__
+    extern ssize_t wine_nx_read_at( int, void *, size_t, off_t, int ) __attribute__((weak));
+    if (wine_nx_read_at) return wine_nx_read_at( fd, addr, size, offset, advance );
+#endif
+    ssize_t ret = pread( fd, addr, size, offset );
+    if (advance && ret >= 0) lseek( fd, offset + ret, SEEK_SET );
+    return ret;
+}
+
+static ssize_t locked_read_at( int fd, void *addr, size_t size, off_t offset, BOOL advance )
 {
     sigset_t sigset;
     BOOL has_write_watch = FALSE;
     int err = EFAULT;
 
-    ssize_t ret = pread( fd, addr, size, offset );
+    ssize_t ret = read_at( fd, addr, size, offset, advance );
     if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!check_write_access( addr, size, &has_write_watch ))
     {
-        ret = pread( fd, addr, size, offset );
+        ret = read_at( fd, addr, size, offset, advance );
         err = errno;
         if (has_write_watch) update_write_watches( addr, size, max( 0, ret ));
     }
@@ -6098,6 +6818,18 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
     errno = err;
     return ret;
 }
+
+ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
+{
+    return locked_read_at( fd, addr, size, offset, FALSE );
+}
+
+#ifdef __SWITCH2__
+ssize_t wine_nx_locked_read_at( int fd, void *addr, size_t size, off_t offset, BOOL advance )
+{
+    return locked_read_at( fd, addr, size, offset, advance );
+}
+#endif
 
 
 /***********************************************************************
@@ -6229,6 +6961,15 @@ SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T
     SIZE_T bytes_read = 0;
 
     if (!size) return 0;
+#ifdef __SWITCH2__
+    /* As in check_write_access, only trust the calling thread's own
+     * stack. A different thread could exit while its data was copied. */
+    if (horizon_is_native_stack_range( addr, size ))
+    {
+        memmove( buffer, addr, size );
+        return size;
+    }
+#endif
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if ((view = find_view( addr, size )))
@@ -6287,6 +7028,18 @@ void virtual_set_force_exec( BOOL enable )
     struct file_view *view;
     sigset_t sigset;
 
+#if defined(__SWITCH2__) && defined(WINE_NX_KAIHEN_VM)
+    /* WoW64 translates x86 instructions. The guest ProcessExecuteFlags
+     * policy must not turn readable ARM64 DLL data into native code.
+     * kaiHEN cannot republish part of a shared data image as executable.
+     * Explicit PE code protections still go through mprotect_range. */
+    if (enable && main_image_info.Machine == IMAGE_FILE_MACHINE_I386 && horizon_uses_kaihen_guest_vm())
+    {
+        if (wine_nx_runtime_trace)
+            wine_nx_runtime_trace( "[WOW64] legacy x86 execute policy kept guest-only" );
+        return;
+    }
+#endif
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if (!force_exec_prot != !enable)  /* change all existing views */
     {
@@ -6362,7 +7115,7 @@ static void wine_nx_log_views(void)
     struct { void *base; size_t size, committed; unsigned int protect; } top[12] = {{0}};
     struct wine_nx_native_heap_stats heap;
     size_t image = 0, file = 0, system = 0, anon = 0, anon_committed = 0;
-    unsigned int count = 0, i, j;
+    unsigned int count = 0, i, j, bins[5] = {0};
     struct file_view *view;
     sigset_t sigset;
     char msg[256];
@@ -6389,6 +7142,8 @@ static void wine_nx_log_views(void)
         {
             for (off = 0; off < view->size; off += page_size)
                 if (get_page_vprot( (char *)view->base + off ) & VPROT_COMMITTED) committed += page_size;
+            ++bins[view->size <= 4096 ? 0 : view->size <= 16384 ? 1 :
+                   view->size <= 65536 ? 2 : view->size <= 1048576 ? 3 : 4];
             anon += view->size;
             anon_committed += committed;
         }
@@ -6402,6 +7157,9 @@ static void wine_nx_log_views(void)
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
+    snprintf( msg, sizeof(msg), "[VA] private views by size 4K=%u 8-16K=%u 20-64K=%u 68K-1M=%u larger=%u",
+              bins[0], bins[1], bins[2], bins[3], bins[4] );
+    wine_nx_runtime_trace( msg );
     snprintf( msg, sizeof(msg), "[VA] %u views below 4 GB: anonymous %lu MB (%lu MB committed), images %lu MB, "
               "file mappings %lu MB, system %lu MB", count, (unsigned long)(anon >> 20),
               (unsigned long)(anon_committed >> 20), (unsigned long)(image >> 20), (unsigned long)(file >> 20),
@@ -6417,6 +7175,50 @@ static void wine_nx_log_views(void)
 }
 #endif
 
+#ifdef __SWITCH2__
+static ULONG_PTR kaihen_ntdll_base;
+static SIZE_T kaihen_ntdll_size;
+
+void wine_nx_set_ec_ntdll_range( void *base, SIZE_T size )
+{
+    kaihen_ntdll_base = (ULONG_PTR)base;
+    kaihen_ntdll_size = size;
+}
+
+/* Wine's ARM64EC loader emits x64 missing-import stubs into a fresh 64 KiB
+ * allocation whose pointer lives in ntdll. Box64 reads those bytes as data.
+ * Keep the initial native RW mapping instead of first publishing RX and
+ * requiring a native write fault on the very first stub. */
+static BOOL kaihen_guest_stub_page( void **ret, SIZE_T size, ULONG type, ULONG protect, ULONG attributes )
+{
+    /* The output slot is in the actual PE mapping. A redirected EC
+     * entry point is not a reliable way to identify this mapping. */
+    /* The ARM64EC path can add MEM_RESERVE for a null base. Accept
+     * only those two forms, never an explicit write-watch request. */
+    return (type == MEM_COMMIT || type == (MEM_RESERVE | MEM_COMMIT)) &&
+           protect == PAGE_EXECUTE_READWRITE && size == 0x10000 &&
+           !attributes && !*ret && horizon_uses_kaihen_guest_vm() &&
+           kaihen_ntdll_size >= sizeof(*ret) &&
+           (ULONG_PTR)ret - kaihen_ntdll_base <= kaihen_ntdll_size - sizeof(*ret);
+}
+#endif
+
+
+#ifdef VPROT_I386_GUEST
+/* WoW64 supplies a 32-bit upper limit for automatic placement, or an
+ * explicit base for fixed reservations. Tag the reservation, since an
+ * ordinary RW allocation can later acquire guest execute permission on
+ * just one page. Native FEX code buffers use a separate allocator. */
+static BOOL is_i386_private_allocation( void *base, SIZE_T size, ULONG_PTR limit_high, ULONG attributes )
+{
+    extern int wine_nx_fex_active __attribute__((weak));
+    if (attributes || main_image_info.Machine != IMAGE_FILE_MACHINE_I386 ||
+        !&wine_nx_fex_active || !wine_nx_fex_active || !horizon_uses_kaihen_guest_vm()) return FALSE;
+    if (!base) return limit_high && limit_high < 0x100000000ull;
+    return (ULONG_PTR)base < 0x100000000ull && size <= 0x100000000ull - (ULONG_PTR)base;
+}
+#endif
+
 static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG type, ULONG protect,
                                          ULONG_PTR limit_low, ULONG_PTR limit_high,
                                          ULONG_PTR align, ULONG attributes )
@@ -6424,6 +7226,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     void *base;
     unsigned int vprot;
     BOOL is_dos_memory = FALSE;
+#ifdef __SWITCH2__
+    BOOL guest_stubs = FALSE;
+#endif
     struct file_view *view;
     sigset_t sigset;
     SIZE_T size = *size_ptr;
@@ -6492,16 +7297,50 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (type & MEM_COMMIT) vprot |= VPROT_COMMITTED;
             if (type & MEM_WRITE_WATCH) vprot |= VPROT_WRITEWATCH;
             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+#ifdef VPROT_I386_GUEST
+            if (!is_dos_memory && !(type & (MEM_RESERVE_PLACEHOLDER | MEM_PHYSICAL)) &&
+                is_i386_private_allocation( base, size, limit_high, attributes ))
+                vprot |= VPROT_I386_GUEST;
+#endif
             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
 
             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+#ifdef VPROT_I386_GUEST
+            /* WoW64 supplies a ceiling even for ordinary VirtualAlloc. Keep
+             * the guest's Windows views separate while sharing a host image. */
+            else if (!base && (vprot & VPROT_I386_GUEST) && !limit_low && !align &&
+                     (type == MEM_RESERVE || type == MEM_COMMIT || type == (MEM_RESERVE | MEM_COMMIT)) &&
+                     protect == PAGE_READWRITE && kh_alloc_bounded_view( &view, size, vprot,
+                         min( limit_high + 1, (ULONG_PTR)min( user_space_limit, host_addr_space_limit ) ) ))
+                status = STATUS_SUCCESS;
+#endif
+            else if (!base && size && size <= KH_MAX_VIEW && !attributes && !limit_low && !limit_high && !align &&
+                     (type == (MEM_RESERVE | MEM_COMMIT) || type == MEM_COMMIT) &&
+                     protect == PAGE_READWRITE && user_space_limit >= (void *)0x100000000ULL &&
+                     host_addr_space_limit >= (void *)0x100000000ULL && kh_alloc_view( &view, size, vprot ))
+                status = STATUS_SUCCESS;
+#endif
             else status = map_view( &view, base, size, type, vprot, limit_low, limit_high,
                                     align ? align - 1 : granularity_mask );
 
             if (status == STATUS_SUCCESS)
             {
                 base = view->base;
+#ifdef __SWITCH2__
+                if (kaihen_guest_stub_page( ret, size, type, protect, attributes ))
+                {
+                    guest_stubs = TRUE;
+                    if (mprotect( base, size, PROT_READ | PROT_WRITE ))
+                    {
+                        delete_view( view );
+                        status = STATUS_ACCESS_DENIED;
+                    }
+                    else set_page_vprot_bits( base, size, 0, VPROT_WRITEWATCH );
+                }
+                else
+#endif
                 if (vprot & VPROT_EXEC || force_exec_prot) mprotect_range( base, size, 0, 0 );
             }
         }
@@ -6516,16 +7355,28 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+        else
         {
-            SERVER_START_REQ( add_mapping_committed_range )
+#if defined(VPROT_I386_GUEST) && !defined(WINE_NX_SWAP_POC)
+            /* The shared small-view pool handles requests up to 1 MiB.
+             * Keep both edges of larger private reservations independent. */
+            if (type == MEM_COMMIT && protect == PAGE_READWRITE && size == KH_STRIDE &&
+                view->protect == (VPROT_I386_GUEST | VPROT_READ | VPROT_WRITE) &&
+                view->size > KH_EMU_STACK && (char *)base >= (char *)view->base + KH_STRIDE &&
+                (get_page_vprot( (char *)base - page_size ) & VPROT_COMMITTED))
+                horizon_prepare_guest_commit( base, view->size - ((char *)base - (char *)view->base) );
+#endif
+            if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
             {
-                req->base   = wine_server_client_ptr( view->base );
-                req->offset = (char *)base - (char *)view->base;
-                req->size   = size;
-                wine_server_call( req );
+                SERVER_START_REQ( add_mapping_committed_range )
+                {
+                    req->base   = wine_server_client_ptr( view->base );
+                    req->offset = (char *)base - (char *)view->base;
+                    req->size   = size;
+                    wine_server_call( req );
+                }
+                SERVER_END_REQ;
             }
-            SERVER_END_REQ;
         }
     }
 
@@ -6549,6 +7400,14 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     if (!status) VIRTUAL_DEBUG_DUMP_VIEW( view );
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+#ifdef __SWITCH2__
+    if (guest_stubs || protect == PAGE_EXECUTE_READWRITE)
+    {
+        extern void wine_nx_trace_ec_alloc( void *, void *, SIZE_T, ULONG, NTSTATUS, BOOL ) __attribute__((weak));
+        if (wine_nx_trace_ec_alloc)
+            wine_nx_trace_ec_alloc( ret, base, size, type, status, guest_stubs );
+    }
+#endif
 
     if (status == STATUS_SUCCESS)
     {
@@ -6653,6 +7512,15 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
         horizon_trace( "[VA] base=%p size=0x%lx type=0x%x prot=0x%x -> status=0x%x out=%p/0x%lx",
                        requested_base, (unsigned long)requested_size, type, protect, status,
                        *ret, (unsigned long)*size_ptr );
+#ifdef __SWITCH2__
+        /* The VM lock has been released. Report both attempts even when
+         * a fixed-address failure and its retry share a syscall sample. */
+        extern void nx_crash_managed_alloc( uintptr_t, uintptr_t, uintptr_t, unsigned int, unsigned int,
+                                            unsigned int ) __attribute__((weak));
+        if (nx_crash_managed_alloc)
+            nx_crash_managed_alloc( (uintptr_t)requested_base, status ? 0 : (uintptr_t)*ret,
+                                    requested_size, type, protect, status );
+#endif
         if (status && wine_nx_runtime_trace)
         {
             /* Keep distinct failure classes visible even if commit retries
@@ -6825,6 +7693,9 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
 NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *size_ptr, ULONG type )
 {
     struct file_view *view;
+#ifdef __SWITCH2__
+    const char *invalid = "flags";
+#endif
     char *base;
     sigset_t sigset;
     unsigned int status = STATUS_SUCCESS;
@@ -6865,6 +7736,9 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     /* avoid freeing the DOS area when a broken app passes a NULL pointer */
     if (!base)
     {
+#ifdef __SWITCH2__
+        invalid = "zero-base";
+#endif
 #ifndef _WIN64
         /* address 1 is magic to mean release reserved space */
         if (addr == (void *)1 && !size && type == MEM_RELEASE) virtual_release_address_space();
@@ -6873,7 +7747,13 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         status = STATUS_INVALID_PARAMETER;
     }
     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
-    else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
+    else if (!is_view_valloc( view ))
+    {
+#ifdef __SWITCH2__
+        invalid = "mapped-view";
+#endif
+        status = STATUS_INVALID_PARAMETER;
+    }
     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
              status = STATUS_UNABLE_TO_FREE_VM;
@@ -6884,6 +7764,9 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         break;
     case MEM_RELEASE:
         if (!size) size = view->size;
+#if defined(WINE_NX_KAIHEN_VM) && !defined(WINE_NX_SWAP_POC)
+        if (view->size <= KH_EMU_STACK && kh_release_view( view, base, size, &status )) break;
+#endif
         status = free_pages( view, base, size );
         break;
     case MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER:
@@ -6906,6 +7789,19 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         *size_ptr = size;
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+#ifdef __SWITCH2__
+    if (status == (unsigned int)STATUS_INVALID_PARAMETER && wine_nx_runtime_trace)
+    {
+        static unsigned int reports;
+        if (__atomic_fetch_add( &reports, 1, __ATOMIC_RELAXED ) < 4)
+        {
+            char msg[100];
+            snprintf( msg, sizeof(msg), "[VA] free rejected reason=%s type=%#x zero_size=%u",
+                      invalid, type, !size );
+            wine_nx_runtime_trace( msg );
+        }
+    }
+#endif
     return status;
 }
 
@@ -6922,14 +7818,18 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     unsigned int status = STATUS_SUCCESS;
     char *base;
     BYTE vprot;
-    SIZE_T size = *size_ptr;
-    LPVOID addr = *addr_ptr;
+    SIZE_T size;
+    LPVOID addr;
     DWORD old;
 
-    TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
-
-    if (!old_prot)
+    /* Reject absent in/out parameters before reading the range or changing
+     * page permissions. A null base value is different from a missing pointer. */
+    if (!old_prot || !addr_ptr || !size_ptr)
         return STATUS_ACCESS_VIOLATION;
+
+    size = *size_ptr;
+    addr = *addr_ptr;
+    TRACE("%p %p %08lx %08x\n", process, addr, size, new_prot );
 
     if (process != NtCurrentProcess())
     {
@@ -6981,8 +7881,43 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
     else if (!status && (new_prot & (PAGE_NOCACHE | PAGE_WRITECOMBINE))) horizon_swap_exclude( base, size );
 #endif
 
+#ifdef VPROT_I386_GUEST
+    const int protect_errno = errno;
+    const BOOL translated = view && (view->protect & VPROT_I386_GUEST);
+    const unsigned int allocation = view ? view->protect : 0;
+#endif
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
+#ifdef __SWITCH2__
+    if (status == (unsigned int)STATUS_INVALID_PARAMETER)
+    {
+        extern void nx_native_worker( unsigned int, const char *, uintptr_t ) __attribute__((weak));
+        static unsigned int misses;
+        if (nx_native_worker && __atomic_fetch_add( &misses, 1, __ATOMIC_RELAXED ) < 12)
+        {
+            unsigned int tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+            nx_native_worker( tid, "protect invalid base", (ULONG_PTR)base );
+            nx_native_worker( tid, "protect size", size );
+            nx_native_worker( tid, "protect flags", new_prot );
+        }
+    }
+#endif
+#ifdef VPROT_I386_GUEST
+    if (wine_nx_runtime_trace && (status == (unsigned int)STATUS_ACCESS_DENIED ||
+        (translated && !status && ((new_prot == PAGE_EXECUTE_READWRITE) ||
+          ((vprot & VPROT_EXEC) && (new_prot & PAGE_READWRITE))))))
+    {
+        static unsigned int changes, failures, executable;
+        unsigned int *counter = status ? &failures : new_prot == PAGE_EXECUTE_READWRITE ? &executable : &changes;
+        if (__atomic_fetch_add(counter, 1, __ATOMIC_RELAXED) < 16)
+        {
+            char line[180];
+            snprintf(line, sizeof(line), "[PEMAP] protect base=%p size=%#lx i386=%d view=%#x new=%#x status=%08x errno=%d",
+                     base, (unsigned long)size, translated, allocation, new_prot, status, status ? protect_errno : 0);
+            wine_nx_runtime_trace(line);
+        }
+    }
+#endif
     if (status == STATUS_SUCCESS)
     {
         *addr_ptr = base;
@@ -7025,6 +7960,19 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
             return view;
         }
     }
+#ifdef WINE_NX_KAIHEN_VM
+    /* Only classify gaps after resolving actual views. Never report a free
+     * region crossing the host's lower mapping bound. */
+    if (*region_start < (char *)address_space_start && horizon_uses_kaihen_guest_vm())
+    {
+        if (base < (char *)address_space_start)
+        {
+            *region_end = min( *region_end, (char *)address_space_start );
+            *fake_reserved = TRUE;
+        }
+        else *region_start = address_space_start;
+    }
+#endif
 #ifdef __i386__
     {
         struct reserved_area *area;
@@ -7069,6 +8017,31 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
 }
 
 
+#ifdef __SWITCH2__
+/* Called under virtual_mutex for a gap in Wine's view tree. Stop free
+ * runs at the next live stack so an enumeration cannot skip over it. */
+static BOOL native_stack_region( char *base, char **start, char **end )
+{
+    struct thread_data *data;
+    ULONG_PTR address = (ULONG_PTR)base;
+
+    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
+    {
+        ULONG_PTR low = data->native_stack_low, high = data->native_stack_high;
+        if (!low || low < (ULONG_PTR)*start || high > (ULONG_PTR)*end) continue;
+        if (address < low) *end = (char *)low;
+        else if (address >= high) *start = (char *)high;
+        else
+        {
+            *start = (char *)low;
+            *end = (char *)high;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+#endif
+
 static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
 {
     char *base, *alloc_base, *alloc_end;
@@ -7078,7 +8051,20 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
 
     base = ROUND_ADDR( addr, page_mask );
 
-    if (is_beyond_limit( base, 1, working_set_limit )) return STATUS_INVALID_PARAMETER;
+    if (is_beyond_limit( base, 1, working_set_limit ))
+    {
+#ifdef __SWITCH2__
+        /* VirtualQuery enumeration normally stops at the exclusive limit.
+         * Distinguish this case from other invalid queries without logging
+         * guest pointers or changing the status observed by the caller. */
+        static unsigned int seen;
+        unsigned int bit = base == working_set_limit ? 1 : 2;
+        if (wine_nx_runtime_trace && !(__atomic_fetch_or( &seen, bit, __ATOMIC_RELAXED ) & bit))
+            wine_nx_runtime_trace( bit == 1 ? "[VA] basic query reached end of address space" :
+                                              "[VA] basic query beyond address space" );
+#endif
+        return STATUS_INVALID_PARAMETER;
+    }
 
     /* Find the view containing the address */
 
@@ -7088,6 +8074,18 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
     /* Fill the info structure */
 
     info->BaseAddress = base;
+#ifdef __SWITCH2__
+    if (!view && !fake_reserved && native_stack_region( base, &alloc_base, &alloc_end ))
+    {
+        info->RegionSize = alloc_end - base;
+        info->AllocationBase = alloc_base;
+        info->AllocationProtect = info->Protect = PAGE_READWRITE;
+        info->State = MEM_COMMIT;
+        info->Type = MEM_PRIVATE;
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return STATUS_SUCCESS;
+    }
+#endif
     info->RegionSize  = alloc_end - base;
 
     if (!view)
@@ -7220,6 +8218,17 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
             }
         }
     }
+#ifdef __SWITCH2__
+    else if (!fake_reserved && native_stack_region( base, &region_start, &region_end ))
+    {
+        info->AllocationBase = region_start;
+        info->AllocationProtect = PAGE_READWRITE;
+        info->RegionType = 1; /* Private */
+        info->RegionSize = region_end - region_start;
+        if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
+            info->CommitSize = info->RegionSize;
+    }
+#endif
     else
     {
         if (!fake_reserved)

@@ -45,6 +45,7 @@ typedef struct { uint16_t Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING
 #define WINE_NX_BOX64_INTERPRETER
 #define WINE_NX_AMD64
 #define WINE_NX_MESA_SWITCH
+#define WINE_NX_VULKAN
 static int initialized, init_status;
 static NTSTATUS wine_nx_win32u_unix_init(void) { initialized++; return init_status; }
 '''
@@ -82,6 +83,8 @@ int main(void)
         check(wine_nx_static_unix_libs[i].name, 0, wine_nx_static_unix_libs[i].funcs);
     for (unsigned i = 0; i < ARRAY_SIZE(wine_nx_static_wow64_unix_libs); i++)
         check(wine_nx_static_wow64_unix_libs[i].name, 1, wine_nx_static_wow64_unix_libs[i].funcs);
+    check("WS2_32.DLL", 0, wine_nx_ws2_32_unix_funcs);
+    check("Ws2_32.dll", 1, wine_nx_ws2_32_wow64_unix_funcs);
     check("WineNXAudio.DRV", 0, wine_nx_audio_unix_funcs);
     check("WINENXAUDIO.DRV", 1, wine_nx_audio_wow64_unix_funcs);
     assert(initialized == 2);

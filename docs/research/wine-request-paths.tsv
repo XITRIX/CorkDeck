@@ -1,0 +1,310 @@
+request	Wine-server-source	Horizon-dispatch-source	direct-sync-eligible
+new_process	process.c	no explicit case	0
+get_new_process_info	process.c	no explicit case	0
+new_thread	thread.c	horizon_server_handle_new_thread	0
+get_startup_info	process.c	no explicit case	0
+init_process_done	process.c	horizon_server_handle_init_process_done	0
+init_first_thread	thread.c	horizon_server_handle_init_first_thread	0
+init_thread	thread.c	horizon_server_handle_init_thread	0
+terminate_process	process.c	no explicit case	0
+terminate_thread	thread.c	horizon_server_handle_terminate_thread	0
+get_process_info	process.c	no explicit case	0
+get_process_debug_info	process.c	no explicit case	0
+get_process_image_name	process.c	no explicit case	0
+get_process_vm_counters	process.c	no explicit case	0
+set_process_info	process.c	no explicit case	0
+get_thread_info	thread.c	horizon_server_handle_get_thread_info	0
+get_thread_times	thread.c	horizon_server_handle_get_thread_times	0
+set_thread_info	thread.c	horizon_server_handle_set_thread_info	0
+suspend_thread	thread.c	horizon_server_handle_suspend_thread	0
+resume_thread	thread.c	horizon_server_handle_resume_thread	0
+queue_apc	thread.c	horizon_server_handle_queue_apc	0
+get_apc_result	thread.c	no explicit case	0
+close_handle	handle.c	horizon_server_handle_close_handle	0
+set_handle_info	handle.c	horizon_server_handle_set_handle_info	0
+dup_handle	handle.c	horizon_server_handle_dup_handle	0
+allocate_reserve_object	object.c	horizon_server_handle_allocate_reserve_object	0
+compare_objects	handle.c	horizon_server_handle_compare_objects	0
+set_object_permanence	handle.c	horizon_server_write_status	0
+open_process	process.c	horizon_server_handle_open_process	0
+open_thread	thread.c	horizon_server_handle_open_thread	0
+select	thread.c	horizon_server_handle_select	1
+create_event	event.c	horizon_server_handle_create_event	0
+event_op	event.c	horizon_server_handle_event_op	1
+query_event	event.c	horizon_server_handle_query_event	1
+open_event	event.c	horizon_server_handle_open_named_object	0
+create_keyed_event	event.c	horizon_server_handle_create_keyed_event	0
+open_keyed_event	event.c	horizon_server_handle_open_named_object	0
+create_mutex	mutex.c	horizon_server_handle_create_mutex	0
+release_mutex	mutex.c	horizon_server_handle_release_mutex	1
+open_mutex	mutex.c	horizon_server_handle_open_named_object	0
+query_mutex	mutex.c	horizon_server_handle_query_mutex	1
+create_semaphore	semaphore.c	horizon_server_handle_create_semaphore	0
+release_semaphore	semaphore.c	horizon_server_handle_release_semaphore	1
+query_semaphore	semaphore.c	horizon_server_handle_query_semaphore	1
+open_semaphore	semaphore.c	horizon_server_handle_open_named_object	0
+create_file	file.c	horizon_server_handle_create_file	0
+open_file_object	fd.c	horizon_server_handle_open_file_object	0
+alloc_file_handle	file.c	no explicit case	0
+get_handle_unix_name	fd.c	horizon_server_handle_get_handle_unix_name	0
+get_handle_fd	fd.c	horizon_server_handle_get_handle_fd	0
+get_directory_cache_entry	change.c	no explicit case	0
+flush	fd.c	no explicit case	0
+get_file_info	fd.c	no explicit case	0
+get_volume_info	fd.c	no explicit case	0
+lock_file	file.c	horizon_server_handle_lock_file	0
+unlock_file	file.c	horizon_server_handle_unlock_file	0
+recv_socket	sock.c	horizon_server_handle_socket_io	0
+send_socket	sock.c	horizon_server_handle_socket_io	0
+socket_get_events	sock.c	horizon_server_handle_socket_get_events	0
+socket_send_icmp_id	sock.c	no explicit case	0
+socket_get_icmp_id	sock.c	no explicit case	0
+get_next_console_request	console.c	no explicit case	0
+read_directory_changes	change.c	no explicit case	0
+read_change	change.c	no explicit case	0
+create_mapping	mapping.c	horizon_server_handle_create_mapping	0
+open_mapping	mapping.c	horizon_server_handle_open_mapping	0
+get_mapping_info	mapping.c	horizon_server_handle_get_mapping_info	0
+get_image_map_address	mapping.c	horizon_server_handle_get_image_map_address	0
+map_view	mapping.c	horizon_server_handle_map_view	0
+map_image_view	mapping.c	horizon_server_handle_map_image_view	0
+map_builtin_view	mapping.c	no explicit case	0
+get_image_view_info	mapping.c	no explicit case	0
+unmap_view	mapping.c	horizon_server_handle_unmap_view	0
+get_mapping_committed_range	mapping.c	horizon_server_handle_get_mapping_committed_range	0
+add_mapping_committed_range	mapping.c	horizon_server_handle_add_mapping_committed_range	0
+is_same_mapping	mapping.c	horizon_server_handle_is_same_mapping	0
+get_mapping_filename	mapping.c	horizon_server_handle_get_mapping_filename	0
+list_processes	process.c	no explicit case	0
+create_debug_obj	debugger.c	no explicit case	0
+wait_debug_event	debugger.c	no explicit case	0
+queue_exception_event	debugger.c	no explicit case	0
+get_exception_status	debugger.c	no explicit case	0
+continue_debug_event	debugger.c	no explicit case	0
+debug_process	debugger.c	no explicit case	0
+set_debug_obj_info	debugger.c	no explicit case	0
+read_process_memory	process.c	no explicit case	0
+write_process_memory	process.c	no explicit case	0
+create_key	registry.c	horizon_server_handle_registry	0
+open_key	registry.c	horizon_server_handle_registry	0
+delete_key	registry.c	horizon_server_handle_registry	0
+flush_key	registry.c	no explicit case	0
+enum_key	registry.c	horizon_server_handle_registry	0
+set_key_value	registry.c	horizon_server_handle_registry	0
+get_key_value	registry.c	horizon_server_handle_registry	0
+enum_key_value	registry.c	horizon_server_handle_registry	0
+delete_key_value	registry.c	horizon_server_handle_registry	0
+load_registry	registry.c	no explicit case	0
+unload_registry	registry.c	no explicit case	0
+save_registry	registry.c	no explicit case	0
+set_registry_notification	registry.c	horizon_server_handle_registry	0
+rename_key	registry.c	horizon_server_handle_registry	0
+create_timer	timer.c	horizon_server_handle_create_timer	0
+open_timer	timer.c	horizon_server_handle_open_named_object	0
+set_timer	timer.c	horizon_server_handle_set_timer	0
+cancel_timer	timer.c	horizon_server_handle_cancel_timer	0
+get_timer_info	timer.c	horizon_server_handle_get_timer_info	0
+get_thread_context	thread.c	horizon_server_handle_get_thread_context	0
+set_thread_context	thread.c	horizon_server_handle_set_thread_context	0
+add_atom	atom.c	horizon_server_handle_atoms	0
+delete_atom	atom.c	horizon_server_handle_atoms	0
+find_atom	atom.c	horizon_server_handle_atoms	0
+get_atom_information	atom.c	horizon_server_handle_atoms	0
+add_user_atom	atom.c	horizon_server_handle_atoms	0
+get_user_atom_name	atom.c	horizon_server_handle_atoms	0
+get_msg_queue_handle	queue.c	horizon_server_handle_get_msg_queue_handle	0
+get_msg_queue	queue.c	horizon_server_handle_get_msg_queue	0
+set_queue_fd	queue.c	no explicit case	0
+set_queue_mask	queue.c	horizon_server_handle_set_queue_mask	0
+get_queue_status	queue.c	horizon_server_handle_get_queue_status	0
+get_process_idle_event	process.c	no explicit case	0
+send_message	queue.c	horizon_server_handle_send_message	0
+post_quit_message	queue.c	horizon_server_handle_post_quit_message	0
+send_hardware_message	queue.c	horizon_server_handle_send_hardware_message	0
+get_message	queue.c	horizon_server_handle_get_message	0
+reply_message	queue.c	horizon_server_handle_reply_message	0
+accept_hardware_message	queue.c	horizon_server_handle_accept_hardware_message	0
+get_message_reply	queue.c	horizon_server_handle_get_message_reply	0
+set_win_timer	queue.c	horizon_server_handle_set_win_timer	0
+kill_win_timer	queue.c	horizon_server_handle_kill_win_timer	0
+is_window_hung	queue.c	no explicit case	0
+get_serial_info	serial.c	no explicit case	0
+set_serial_info	serial.c	no explicit case	0
+cancel_sync	async.c	no explicit case	0
+register_async	fd.c	no explicit case	0
+cancel_async	async.c	horizon_server_handle_cancel_async	0
+get_async_result	async.c	horizon_server_handle_get_async_result	0
+set_async_direct_result	async.c	horizon_server_handle_set_async_direct_result	0
+read	fd.c	no explicit case	0
+write	fd.c	no explicit case	0
+ioctl	fd.c	horizon_server_handle_ioctl	0
+set_irp_result	device.c	no explicit case	0
+create_named_pipe	named_pipe.c	horizon_server_handle_create_named_pipe	0
+set_named_pipe_info	named_pipe.c	horizon_server_handle_set_named_pipe_info	0
+create_window	window.c	horizon_server_handle_create_window	0
+destroy_window	window.c	horizon_server_handle_destroy_window	0
+get_desktop_window	window.c	horizon_server_handle_get_desktop_window	0
+set_window_owner	window.c	horizon_server_handle_set_window_owner	0
+get_window_info	window.c	horizon_server_handle_get_window_info	0
+init_window_info	window.c	horizon_server_handle_init_window_info	0
+set_window_info	window.c	horizon_server_handle_set_window_info	0
+set_window_fnid	window.c	horizon_server_handle_set_window_fnid	0
+set_parent	window.c	horizon_server_handle_set_parent	0
+get_window_parents	window.c	horizon_server_handle_get_window_parents	0
+get_window_list	window.c	horizon_server_handle_get_window_list	0
+get_class_windows	window.c	no explicit case	0
+get_window_children_from_point	window.c	horizon_server_handle_get_window_children_from_point	0
+get_window_tree	window.c	horizon_server_handle_get_window_tree	0
+set_window_pos	window.c	horizon_server_handle_set_window_pos	0
+get_window_rectangles	window.c	horizon_server_handle_get_window_rectangles	0
+get_window_text	window.c	horizon_server_handle_get_window_text	0
+set_window_text	window.c	horizon_server_handle_set_window_text	0
+get_windows_offset	window.c	horizon_server_handle_get_windows_offset	0
+get_visible_region	window.c	horizon_server_handle_get_visible_region	0
+get_window_region	window.c	horizon_server_handle_get_window_region	0
+set_window_region	window.c	horizon_server_handle_set_window_region	0
+get_update_region	window.c	horizon_server_handle_get_update_region	0
+update_window_zorder	window.c	horizon_server_handle_update_window_zorder	0
+redraw_window	window.c	horizon_server_handle_redraw_window	0
+set_window_property	window.c	horizon_server_handle_set_window_property	0
+remove_window_property	window.c	horizon_server_handle_get_window_property	0
+get_window_property	window.c	horizon_server_handle_get_window_property	0
+get_window_properties	window.c	horizon_server_handle_get_window_properties	0
+create_winstation	winstation.c	horizon_server_handle_create_winstation	0
+open_winstation	winstation.c	horizon_server_handle_open_winstation	0
+close_winstation	winstation.c	horizon_server_write_status	0
+set_winstation_monitors	winstation.c	horizon_server_handle_set_winstation_monitors	0
+get_process_winstation	winstation.c	horizon_server_handle_get_process_winstation	0
+set_process_winstation	winstation.c	horizon_server_handle_set_process_winstation	0
+enum_winstation	winstation.c	horizon_server_handle_enum_winstation	0
+create_desktop	winstation.c	horizon_server_handle_create_desktop	0
+open_desktop	winstation.c	horizon_server_handle_open_desktop	0
+open_input_desktop	winstation.c	horizon_server_handle_open_input_desktop	0
+set_input_desktop	winstation.c	horizon_server_handle_set_input_desktop	0
+close_desktop	winstation.c	horizon_server_write_status	0
+get_thread_desktop	winstation.c	horizon_server_handle_get_thread_desktop	0
+set_thread_desktop	winstation.c	horizon_server_handle_set_thread_desktop	0
+set_user_object_info	winstation.c	horizon_server_handle_set_user_object_info	0
+register_hotkey	queue.c	no explicit case	0
+unregister_hotkey	queue.c	no explicit case	0
+attach_thread_input	queue.c	no explicit case	0
+get_thread_input	queue.c	horizon_server_handle_get_thread_input	0
+set_user_input_time	queue.c	no explicit case	0
+get_key_state	queue.c	horizon_server_handle_get_key_state	0
+set_key_state	queue.c	no explicit case	0
+set_foreground_window	queue.c	horizon_server_handle_set_foreground_window	0
+set_focus_window	queue.c	horizon_server_handle_set_input_window	0
+set_active_window	queue.c	horizon_server_handle_set_input_window	0
+set_capture_window	queue.c	horizon_server_handle_set_capture_window	0
+set_caret_window	queue.c	horizon_server_handle_set_caret_window	0
+set_caret_info	queue.c	horizon_server_handle_set_caret_info	0
+set_hook	hook.c	horizon_server_handle_hooks	0
+remove_hook	hook.c	horizon_server_handle_hooks	0
+start_hook_chain	hook.c	horizon_server_handle_hooks	0
+finish_hook_chain	hook.c	horizon_server_handle_hooks	0
+get_hook_info	hook.c	horizon_server_handle_hooks	0
+create_class	class.c	horizon_server_handle_create_class	0
+destroy_class	class.c	horizon_server_handle_destroy_class	0
+set_class_info	class.c	horizon_server_handle_set_class_info	0
+get_class_info	class.c	no explicit case	0
+open_clipboard	clipboard.c	horizon_server_handle_clipboard	0
+close_clipboard	clipboard.c	horizon_server_handle_clipboard	0
+empty_clipboard	clipboard.c	horizon_server_handle_clipboard	0
+set_clipboard_data	clipboard.c	horizon_server_handle_clipboard	0
+get_clipboard_data	clipboard.c	horizon_server_handle_clipboard	0
+get_clipboard_formats	clipboard.c	horizon_server_handle_clipboard	0
+enum_clipboard_formats	clipboard.c	horizon_server_handle_clipboard	0
+release_clipboard	clipboard.c	horizon_server_handle_clipboard	0
+get_clipboard_info	clipboard.c	horizon_server_handle_clipboard	0
+set_clipboard_viewer	clipboard.c	horizon_server_handle_clipboard	0
+add_clipboard_listener	clipboard.c	horizon_server_handle_clipboard	0
+remove_clipboard_listener	clipboard.c	horizon_server_handle_clipboard	0
+create_token	token.c	no explicit case	0
+open_token	token.c	horizon_server_handle_open_token	0
+set_desktop_shell_windows	window.c	no explicit case	0
+adjust_token_privileges	token.c	horizon_server_handle_adjust_token_privileges	0
+get_token_privileges	token.c	horizon_server_handle_token_privileges	0
+check_token_privileges	token.c	no explicit case	0
+duplicate_token	token.c	no explicit case	0
+filter_token	token.c	no explicit case	0
+access_check	token.c	no explicit case	0
+get_token_sid	token.c	horizon_server_handle_registry_user	0
+get_token_groups	token.c	no explicit case	0
+get_token_default_dacl	token.c	no explicit case	0
+set_token_default_dacl	token.c	no explicit case	0
+set_security_object	handle.c	no explicit case	0
+get_security_object	handle.c	no explicit case	0
+get_system_handles	handle.c	horizon_server_handle_system_handles	0
+get_tcp_connections	sock.c	no explicit case	0
+get_udp_endpoints	sock.c	no explicit case	0
+create_mailslot	mailslot.c	no explicit case	0
+set_mailslot_info	mailslot.c	no explicit case	0
+create_directory	directory.c	no explicit case	0
+open_directory	directory.c	horizon_server_handle_open_directory	0
+get_directory_entries	directory.c	horizon_server_handle_get_directory_entries	0
+create_symlink	symlink.c	no explicit case	0
+open_symlink	symlink.c	horizon_server_handle_open_symlink	0
+query_symlink	symlink.c	horizon_server_handle_query_symlink	0
+get_object_info	handle.c	horizon_server_handle_get_object_info	0
+get_object_name	handle.c	no explicit case	0
+get_object_type	directory.c	horizon_server_handle_object_types	0
+get_object_types	directory.c	horizon_server_handle_object_types	0
+allocate_locally_unique_id	-	horizon_server_handle_allocate_locally_unique_id	0
+create_device_manager	device.c	no explicit case	0
+create_device	device.c	no explicit case	0
+delete_device	device.c	no explicit case	0
+get_next_device_request	device.c	no explicit case	0
+get_kernel_object_ptr	device.c	no explicit case	0
+set_kernel_object_ptr	device.c	no explicit case	0
+grab_kernel_object	device.c	no explicit case	0
+release_kernel_object	device.c	no explicit case	0
+get_kernel_object_handle	device.c	no explicit case	0
+make_process_system	process.c	no explicit case	0
+grant_process_admin_token	process.c	no explicit case	0
+get_token_info	token.c	no explicit case	0
+create_linked_token	token.c	no explicit case	0
+create_completion	completion.c	horizon_server_handle_create_completion	0
+open_completion	completion.c	horizon_server_handle_open_named_object	0
+add_completion	completion.c	horizon_server_handle_add_completion	0
+remove_completion	completion.c	horizon_server_handle_remove_completion	0
+get_thread_completion	completion.c	horizon_server_handle_get_thread_completion	0
+query_completion	completion.c	horizon_server_handle_query_completion	0
+set_completion_info	fd.c	horizon_server_handle_set_completion_info	0
+add_fd_completion	fd.c	horizon_server_handle_add_fd_completion	0
+set_fd_completion_mode	fd.c	horizon_server_handle_set_fd_completion_mode	0
+set_fd_disp_info	fd.c	horizon_server_handle_set_fd_disp_info	0
+set_fd_name_info	fd.c	horizon_server_handle_set_fd_name_info	0
+set_fd_eof_info	fd.c	horizon_server_handle_set_fd_eof_info	0
+get_window_layered_info	window.c	horizon_server_handle_get_window_layered_info	0
+set_window_layered_info	window.c	horizon_server_handle_set_window_layered_info	0
+alloc_user_handle	user.c	horizon_server_handle_alloc_user_handle	0
+free_user_handle	user.c	horizon_server_handle_free_user_handle	0
+set_cursor	queue.c	horizon_server_handle_set_cursor	0
+get_cursor_history	queue.c	no explicit case	0
+get_rawinput_buffer	queue.c	no explicit case	0
+update_rawinput_devices	queue.c	horizon_server_handle_update_rawinput_devices	0
+create_job	process.c	no explicit case	0
+open_job	process.c	no explicit case	0
+assign_job	process.c	no explicit case	0
+process_in_job	process.c	no explicit case	0
+set_job_limits	process.c	no explicit case	0
+set_job_completion_port	process.c	no explicit case	0
+get_job_info	process.c	no explicit case	0
+terminate_job	process.c	no explicit case	0
+suspend_process	process.c	no explicit case	0
+resume_process	process.c	no explicit case	0
+get_next_process	process.c	no explicit case	0
+get_next_thread	thread.c	horizon_server_handle_get_next_thread	0
+set_keyboard_repeat	queue.c	no explicit case	0
+get_inproc_sync_fd	inproc_sync.c	no explicit case	0
+get_inproc_alert_fd	thread.c	no explicit case	0
+d3dkmt_object_create	d3dkmt.c	no explicit case	0
+d3dkmt_object_update	d3dkmt.c	no explicit case	0
+d3dkmt_object_query	d3dkmt.c	no explicit case	0
+d3dkmt_object_open	d3dkmt.c	no explicit case	0
+d3dkmt_share_objects	d3dkmt.c	no explicit case	0
+d3dkmt_object_open_name	d3dkmt.c	no explicit case	0
+d3dkmt_mutex_acquire	d3dkmt.c	no explicit case	0
+d3dkmt_mutex_release	d3dkmt.c	no explicit case	0
+alpc_create_port	alpc.c	no explicit case	0
+query_directory_file	-	horizon_server_handle_query_directory_file	0

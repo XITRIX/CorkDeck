@@ -108,6 +108,11 @@ static int asset_path(const char *v) {
   }
   return 1;
 }
+
+static int blank(const char *s) {
+  while (*s && (unsigned char)*s <= 32) ++s;
+  return !*s;
+}
 static int leaf(struct kv *k, unsigned int depth, const char *value) {
   const char *key = k->path[depth];
   struct steam_app *a = k->app;
@@ -135,7 +140,7 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
         strlen(value) < sizeof(k->launches[i].exe))
       strcpy(k->launches[i].exe, value);
     if (depth == 5 && !strcmp(k->path[4], "config") && !strcmp(key, "oslist"))
-      k->launches[i].windows = token(value, "windows");
+      k->launches[i].windows = blank(value) || token(value, "windows");
     return 1;
   }
   /* common/library_assets_full/library_capsule/image/english: "<hash>/library_600x900.jpg".
@@ -157,7 +162,7 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
       a->name[n] = 0;
     }
     if (!strcmp(key, "oslist"))
-      a->windows = token(value, "windows");
+      a->windows = blank(value) || token(value, "windows");
   }
   if (depth < 3 || strcmp(k->path[1], "depots") || !number(k->path[2], &id) ||
       !id || id > UINT32_MAX)
@@ -173,7 +178,7 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
   d = &k->all[i];
   if (depth == 3) {
     if (!strcmp(key, "depotfromapp")) {
-      if (!number(value, &v) || v > UINT32_MAX)
+      if (!number(value, &v) || !v || v > UINT32_MAX)
         return 0;
       d->source_app = (uint32_t)v;
     }
@@ -194,22 +199,21 @@ static int leaf(struct kv *k, unsigned int depth, const char *value) {
   }
   if (depth == 4 && !strcmp(k->path[3], "config")) {
     if (!strcmp(key, "oslist"))
-      d->windows = token(value, "windows");
-    if (!strcmp(key, "osarch")) {
+      d->windows = blank(value) || token(value, "windows");
+    if (!strcmp(key, "osarch") && !blank(value)) {
       d->arch32 = !strcmp(value, "32");
       d->arch64 = !strcmp(value, "64");
-      if (!d->arch32 && !d->arch64)
-        return 0;
+      /* An unsupported architecture excludes only this depot. */
+      d->unsupported_arch = !d->arch32 && !d->arch64;
     }
     if (!strcmp(key, "language")) {
-      const char *p = value;
-      while (*p && (unsigned char)*p <= 32) ++p;
-      d->language_specific = *p != 0;
+      d->language_specific = !blank(value);
       d->language = !d->language_specific || token(value, k->language);
       d->languages = steam_language_mask(value);
       d->english = d->language_specific && token(value, "english");
     }
   }
+  if (depth >= 4 && !strcmp(k->path[3], "manifests")) d->has_manifests = 1;
   if (depth == 5 && !strcmp(k->path[3], "manifests") &&
       !strcmp(k->path[4], "public")) {
     if (!strcmp(key, "gid")) {
@@ -249,7 +253,8 @@ static int object(struct kv *k, unsigned int depth) {
   }
 }
 static int parse(const void *data, size_t size, uint32_t id,
-                 const char *language, struct steam_app *out, struct steam_depot *all) {
+                 const char *language, struct steam_app *out, struct steam_depot *all,
+                 const uint32_t *wanted, size_t count) {
   struct steam_app a = {.id = id, .windows = -1};
   struct kv k = {
       .p = data, .end = (const unsigned char *)data + size, .app = &a, .all = all, .language = language};
@@ -268,8 +273,23 @@ static int parse(const void *data, size_t size, uint32_t id,
   white(&k);
   if (k.p != k.end)
     return 0;
+  if (wanted) {
+    /* The referring game already chose its exact depots. Look up only those
+     * IDs, independent of the source application's default installation. */
+    for (i = 0; i < count; ++i) {
+      size_t j;
+      for (j = 0; j < k.all_count; ++j)
+        if (all[j].id == wanted[i]) break;
+      if (j == k.all_count) return 0;
+      a.depots[n++] = all[j];
+    }
+    a.count = n;
+    *out = a;
+    return 1;
+  }
   for (i = 0; i < k.all_count; ++i)
-    if (all[i].windows && all[i].language && !all[i].dlc_app &&
+    if ((all[i].manifest || (!all[i].has_manifests && all[i].source_app != id)) &&
+        all[i].windows && all[i].language && !all[i].dlc_app &&
         !all[i].optional && all[i].arch64)
       has64 = 1;
   for (i = 0; i < 2 * k.all_count; ++i) {
@@ -277,7 +297,9 @@ static int parse(const void *data, size_t size, uint32_t id,
     /* Two passes over the depots: the optional ones, then the rest. */
     if ((i < k.all_count) != (d->optional != 0))
       continue;
-    if(d->windows && !d->dlc_app && !d->optional && !(has64 && d->arch32) && (d->manifest || d->source_app != id)){
+    if (d->unsupported_arch || (!d->manifest && (d->has_manifests || d->source_app == id)))
+      continue;
+    if(d->windows && !d->dlc_app && !d->optional && !(has64 && d->arch32)){
       if (d->language_specific) {
         ++language_depots;if(d->language)++selected_language;
         if(d->english)a.english_available=1;
@@ -286,12 +308,10 @@ static int parse(const void *data, size_t size, uint32_t id,
     }
     if (!d->windows || !d->language || d->dlc_app || (has64 && d->arch32))
       continue;
-    if (!d->manifest && d->source_app == id)
-      continue;
-    if (a.total_size > UINT64_MAX - d->size)
-      return 0;
-    if (!d->optional)
+    if (!d->optional) {
+      if (a.total_size > UINT64_MAX - d->size) return 0;
       a.total_size += d->size;
+    }
     if (n == STEAM_DEPOT_LIMIT)
       return 0;
     a.depots[n++] = *d;
@@ -311,17 +331,26 @@ static int parse(const void *data, size_t size, uint32_t id,
   *out = a;
   return 1;
 }
-int steam_app_parse_language(const void *data, size_t size, uint32_t id,
-                    const char *language, struct steam_app *out) {
+static int parse_app(const void *data, size_t size, uint32_t id, const char *language,
+                     struct steam_app *out, const uint32_t *wanted, size_t count) {
   struct steam_depot *all = malloc(sizeof(*all) * STEAM_DEPOT_SEEN);
   int ok;
   if (!all) {
     memset(out, 0, sizeof(*out));
     return 0;
   }
-  ok = parse(data, size, id, language, out, all);
+  ok = parse(data, size, id, language, out, all, wanted, count);
   free(all);
   return ok;
+}
+int steam_app_parse_language(const void *data, size_t size, uint32_t id,
+                             const char *language, struct steam_app *out) {
+  return parse_app(data, size, id, language, out, NULL, 0);
+}
+int steam_app_parse_source(const void *data, size_t size, uint32_t id,
+                           const uint32_t *wanted, size_t count, struct steam_app *out) {
+  if (!wanted || !count || count > STEAM_DEPOT_LIMIT) return 0;
+  return parse_app(data, size, id, "english", out, wanted, count);
 }
 int steam_app_parse(const void *data, size_t size, uint32_t id, struct steam_app *out) {
   return steam_app_parse_language(data, size, id, "english", out);

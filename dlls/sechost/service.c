@@ -264,6 +264,12 @@ SC_HANDLE WINAPI DECLSPEC_HOTPATCH OpenSCManagerA( const char *machine, const ch
     return ret;
 }
 
+static BOOL local_services_disabled(void)
+{
+    WCHAR disabled[2];
+    return GetEnvironmentVariableW( L"WINE_NX_NO_LOCAL_SCM", disabled, 2 ) == 1 && disabled[0] == '1';
+}
+
 /******************************************************************************
  *     OpenSCManagerW   (sechost.@)
  */
@@ -273,6 +279,15 @@ SC_HANDLE WINAPI DECLSPEC_HOTPATCH OpenSCManagerW( const WCHAR *machine, const W
     DWORD err;
 
     TRACE( "%s %s %#lx\n", debugstr_w(machine), debugstr_w(database), access );
+
+    /* The standalone Horizon runtime does not start services.exe. Avoid
+     * raising an RPC transport exception for an absent local endpoint.
+     * Explicit remote bindings still go through the normal RPC client. */
+    if ((!machine || !*machine || (machine[0] == '.' && !machine[1])) && local_services_disabled())
+    {
+        SetLastError( RPC_S_SERVER_UNAVAILABLE );
+        return NULL;
+    }
 
     __TRY
     {
@@ -2174,7 +2189,10 @@ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_H
     EnterCriticalSection( &service_cs );
     list_add_tail( &device_notify_list, &notify->entry );
 
-    if (!device_notify_thread)
+    /* Standalone Horizon has no wine_plugplay service. Keep the registration
+     * valid for unregistration, as when the listener cannot connect, without
+     * starting a worker that immediately raises RPC_S_SERVER_UNAVAILABLE. */
+    if (!device_notify_thread && !local_services_disabled())
         device_notify_thread = CreateThread( NULL, 0, device_notify_proc, NULL, 0, NULL );
 
     LeaveCriticalSection( &service_cs );

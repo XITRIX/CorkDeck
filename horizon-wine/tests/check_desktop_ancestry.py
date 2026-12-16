@@ -54,14 +54,15 @@ typedef struct { HWND parent; } WND;
 #define HORIZON_MAX_USER_HANDLES 32
 #define HORIZON_FIRST_USER_HANDLE 0x20
 #define HORIZON_STATUS_NO_MEMORY 0xc0000017u
-struct horizon_obj_locator { unsigned long long id, offset; };
-struct horizon_user_entry {
+struct obj_locator { unsigned long long id, offset; };
+struct user_entry {
     unsigned long long offset;
     unsigned tid, pid;
     unsigned long long id;
     union { struct { unsigned short type, generation; }; long long uniq; };
 };
-struct horizon_session_shm { struct horizon_user_entry user_entries[HORIZON_MAX_USER_HANDLES]; };
+typedef struct horizon_session_shm session_shm_t;
+struct horizon_session_shm { struct user_entry user_entries[HORIZON_MAX_USER_HANDLES]; };
 static struct horizon_session_shm session;
 static void *horizon_session_data = &session;
 static unsigned horizon_user_handle_count;
@@ -69,26 +70,24 @@ static unsigned horizon_server_ensure_session_locked(void) { return 0; }
 static unsigned horizon_server_flush_session_range_locked(unsigned long long offset, unsigned size) {
     assert(offset + size <= sizeof(session)); return 0;
 }
-static unsigned horizon_server_alloc_user_handle_locked(unsigned short, struct horizon_obj_locator,
+static unsigned horizon_server_alloc_user_handle_locked(unsigned short, struct obj_locator,
                                                         unsigned, unsigned, unsigned *);
 struct horizon_user_window { int unused; };
 struct horizon_server_connection { unsigned pid, tid; int reply_fd; };
-struct horizon_get_desktop_window_reply { struct { unsigned error; } header; HWND top_window, msg_window; };
+struct get_desktop_window_reply { struct { unsigned error; } __header; HWND top_window, msg_window; };
 struct horizon_server_object { HWND desktop_top_window, desktop_msg_window; };
-struct horizon_atom_entry { unsigned atom; };
 static struct horizon_server_object desktop;
-static struct horizon_atom_entry message_atom = {32770};
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned horizon_thread_desktop = 5, desktop_pid, message_pid;
 static WND main_win = {0x10020}, child_win = {0x10038}, popup_win = {0x10020};
 static void *horizon_server_find_handle_object_locked(unsigned h, int t) { return &desktop; }
-static void *horizon_server_find_atom_name_locked(const unsigned char *n, unsigned len) { return &message_atom; }
+static unsigned horizon_user_atom(const void *n, unsigned len, int add, unsigned *out) { *out=32770; return 0; }
 static unsigned horizon_server_create_window_locked(unsigned parent, unsigned owner, unsigned atom,
     unsigned long long ci, unsigned long long instance, unsigned dpi, unsigned style, unsigned ex,
     unsigned pid, unsigned tid, struct horizon_user_window **out) {
     unsigned handle;
     assert(!horizon_server_alloc_user_handle_locked(NTUSER_OBJ_WINDOW,
-               (struct horizon_obj_locator){1, 0}, pid, tid, &handle));
+               (struct obj_locator){1, 0}, pid, tid, &handle));
     unsigned shared_pid = session.user_entries[(handle & 0xffff) / 2 - 0x10].pid;
     if (atom == HORIZON_DESKTOP_ATOM) { desktop.desktop_top_window = handle; desktop_pid = shared_pid; }
     else { desktop.desktop_msg_window = handle; message_pid = shared_pid; }
@@ -141,7 +140,7 @@ int main(void) {
     assert(session.user_entries[0].tid == 0 && session.user_entries[1].tid == 0);
     unsigned handle;
     assert(!horizon_server_alloc_user_handle_locked(NTUSER_OBJ_WINDOW,
-               (struct horizon_obj_locator){2, 16}, 1, 4, &handle));
+               (struct obj_locator){2, 16}, 1, 4, &handle));
     assert(session.user_entries[2].pid == 1 && session.user_entries[2].tid == 4);
     assert(session.user_entries[2].id == 2 && session.user_entries[2].offset == 16);
     assert(handle == 0x10024);

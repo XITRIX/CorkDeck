@@ -24,7 +24,14 @@ int main(void)
     struct timespec delay = {0,3000000};
     unsigned i,n=0;
     assert(!wine_nx_perf_begin(NX_PERF_QPC).tick);
+    assert(!wine_nx_wait_stamp());
     wine_nx_perf_start(300);
+    wine_nx_wait_record(4, wine_nx_wait_stamp(), 1);
+    wine_nx_wait_record(4, wine_nx_wait_stamp(), 0);
+    wine_nx_wait_record(2052, wine_nx_wait_stamp(), 1);
+    assert(!wine_nx_wait_totals(2052, out, sizeof(out)));
+    assert(wine_nx_wait_totals(4, out, sizeof(out)) > 0);
+    assert(strstr(out, "tid=4 single=1 ") && strstr(out, "multi=1 "));
     for(i=0;i<1024;i++) n += !!wine_nx_perf_begin(NX_PERF_QPC).tick;
     assert(n==1);
     t=wine_nx_perf_begin(NX_PERF_FENCE);
@@ -43,6 +50,13 @@ int main(void)
         cpu=strstr(row,"cpu_ns=");assert(cpu);
         assert(strtoull(cpu+7,NULL,10)<2000000); /* sleeping wall time is not CPU work */
     }
+    t=wine_nx_perf_begin(NX_PERF_PIPELINE);
+    t.compute = t.has_cache = t.compile_required = 1;
+    wine_nx_perf_end(t,NX_PERF_PIPELINE,2,0x444,1);
+    assert(wine_nx_pipeline_report(out,sizeof(out)) > 0);
+    assert(strstr(out,"gfx=1 compute=1 with_cache=1 required=1 "));
+    assert(wine_nx_pipeline_report(out,sizeof(out)) > 0);
+    assert(strstr(out,"gfx=0 compute=0 with_cache=0 required=0 "));
     t=wine_nx_perf_begin(NX_PERF_PRESENT);
     wine_nx_perf_start(1); /* A completed old window cannot contaminate a new one. */
     wine_nx_perf_end(t,NX_PERF_PRESENT,1,0x111,0);

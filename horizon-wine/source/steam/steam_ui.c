@@ -305,8 +305,7 @@ void steam_ui_settings(struct ui *ui, const char *root) {
     rows[1].value_tone = vault.error     ? UI_VALUE_DANGER
                          : vault.present ? UI_VALUE_SUCCESS
                                          : UI_VALUE_NORMAL;
-    rows[1].help = "Encrypt the refresh token with a separate local "
-                   "passphrase. No Steam password is saved.";
+    rows[1].help = "Choose Automatic on this console for Valve's Steam engine or a local passphrase for manual sign-in.";
     snprintf(rows[2].label, sizeof(rows[2].label), "Unlock saved session");
     snprintf(rows[2].value, sizeof(rows[2].value), "%s",
              auth.state == STEAM_ONLINE ? "Already signed in"
@@ -611,6 +610,128 @@ int steam_ui_resume(uint32_t app_id){return provider&&app_id&&steam_provider_ins
 int steam_ui_busy(uint32_t app_id){return provider&&steam_provider_busy(provider,app_id);}
 int steam_ui_forget_install(uint32_t app_id){return !provider||steam_provider_forget_install(provider,app_id);}
 void steam_ui_note_install(uint32_t app_id){if(provider)steam_provider_note_install(provider,app_id);}
+int steam_ui_repair_libraries(struct ui *ui,uint32_t app,unsigned mask)
+{
+    struct steam_download_view view={0};
+    struct ui_input input;
+    int cancel=0, answered=0, check=mask==STEAM_CHECK_MISSING;
+    int update=mask==STEAM_UPDATE_GAME;
+    const char *title=update?"Check for updates":"Check for missing files";
+    if(!provider || !steam_provider_repair(provider,app,mask)) {
+        if(check || update) ui_message(ui,title,"Connect to Steam and finish any active downloads first.");
+        return 0;
+    }
+    char text[320];
+    extern void wine_nx_runtime_trace(const char *);
+    ui_start_screen(ui);
+    while(steam_provider_repair_status(provider,&view,cancel)) {
+        if(view.awaiting_confirmation && !answered && !cancel) {
+            answered=1;
+            if(view.libraries_only)
+                snprintf(text,sizeof(text),"%sDownload %u missing game DLLs (%.2f MiB installed) from Steam? Existing files will be kept.",
+                    view.different_build?"Steam has a different build. Its DLLs may be incompatible. ":"",
+                    view.missing_files,(double)view.total/1048576);
+            else if(update && !view.missing_files)
+                snprintf(text,sizeof(text),"The installed files match Steam. Save this version for faster update checks?");
+            else if(update)
+                snprintf(text,sizeof(text),
+                    "%s%u files, %u patched in place. Download ~%.1f MiB. Need %.1f MiB free. "
+                    "Modified game files may be overwritten. If interrupted, resume here before playing.",
+                    view.cached_files?"Reused saved scan. ":"",view.missing_files,view.patch_files,(double)view.update_bytes/1048576,
+                    (double)view.stage_bytes/1048576+32);
+            else snprintf(text,sizeof(text),"%s%u missing files (%.2f MiB installed). Download them from Steam? Existing files will be kept.",
+                     view.imported_depot?"Checked the package containing the matching executable. ":"",
+                     view.missing_files,(double)view.total/1048576);
+            cancel=!ui_confirm(ui,title,text,update?(view.update_pending?"Resume":view.missing_files?"Update":"Save"):"Download");
+            steam_provider_confirm_missing(provider,!cancel);
+            ui_start_screen(ui);
+            continue;
+        }
+        if(!ui_begin_frame(ui)) { cancel=1; SDL_Delay(16); continue; }
+        int committing=view.state==STEAM_DOWNLOAD_COMMITTING;
+        while(ui_poll(ui,&input)) if(input.button==UI_B && !committing)cancel=1;
+        ui_background(ui);
+        ui_header_back(ui,(update || check)?title:"Game dependencies","Steam");
+        int scan=update && view.scan_total && view.state==STEAM_DOWNLOAD_MANIFESTS;
+        const char *phase=cancel?"Cancelling...":committing?"Installing verified files":
+            scan?"Comparing installed files with Steam":
+            view.state==STEAM_DOWNLOAD_VERIFYING?"Verifying updated files":
+            view.state==STEAM_DOWNLOAD_FILES ? (update?"Applying Steam update":check?"Downloading missing files":"Restoring missing game libraries") :
+            "Checking the installed Steam version";
+        ui_text(ui,ui->normal,84,210,phase,ui->value);
+        uint64_t current=scan?view.scan_bytes:view.downloaded,total=scan?view.scan_total:view.total;
+        if(total && (scan || view.state==STEAM_DOWNLOAD_FILES || view.state==STEAM_DOWNLOAD_VERIFYING)) {
+            snprintf(text,sizeof(text),"%.2f / %.2f MiB",(double)current/1048576,(double)total/1048576);
+            ui_text(ui,ui->normal,84,276,text,ui->value);
+            if(update) {
+                ui_text_fit(ui,ui->small,84,336,ui->width-168,view.file,ui->dim,0);
+                if(scan) snprintf(text,sizeof(text),"%u changed files. Reused %.1f MiB from saved scan.",view.missing_files,(double)view.cached_bytes/1048576);
+                else snprintf(text,sizeof(text),"%u of %u files installed",view.completed_files,view.missing_files);
+                ui_text(ui,ui->small,84,394,text,ui->dim);
+            }
+        }
+        const struct ui_hint hints[]={{UI_B,"Cancel"}};
+        if(!committing) ui_footer(ui,hints,1);
+        ui_present(ui);
+        SDL_Delay(16);
+    }
+    snprintf(text,sizeof(text),"[STEAM] Library repair app=%u mask=%x state=%d error=%u bytes=%llu total=%llu",
+             app,mask,view.state,view.error,(unsigned long long)view.network_bytes,(unsigned long long)view.total);
+    wine_nx_runtime_trace(text);
+    ui_start_screen(ui);
+    if(update) {
+        snprintf(text,sizeof(text),"[STEAM] Update app=%u completed=%u/%u in_place=%u pending=%u estimated_network=%llu extra_space=%llu free=%llu",
+            app,view.completed_files,view.missing_files,view.patch_files,view.update_pending,
+            (unsigned long long)view.update_bytes,(unsigned long long)view.stage_bytes,(unsigned long long)view.free_bytes);
+        wine_nx_runtime_trace(text);
+        snprintf(text,sizeof(text),"[STEAM] Scan app=%u saved=%u reused_files=%u reused_bytes=%llu",
+            app,view.report_saved,view.cached_files,(unsigned long long)view.cached_bytes);
+        wine_nx_runtime_trace(text);
+    }
+    if(update && cancel && view.update_pending && ui->running)
+        ui_message(ui,title,"Update paused. Use Check for updates to resume before playing.");
+    if(update && !cancel && ui->running) {
+        if(view.state==STEAM_DOWNLOAD_COMPLETE) {
+            if(view.missing_files)
+                snprintf(text,sizeof(text),"Update complete. Installed %u new or changed files.",view.missing_files);
+            else snprintf(text,sizeof(text),"This game is up to date.");
+        } else if(view.error==STEAM_BUILD_MISMATCH)
+            snprintf(text,sizeof(text),"Steam no longer lists this executable at the installed path. The game was left unchanged.");
+        else if(view.error==3102) {
+            double need=(double)view.stage_bytes/1048576+32, available=(double)view.free_bytes/1048576;
+            if(view.free_known && need>available)
+                snprintf(text,sizeof(text),"Free another %.1f MiB. Need %.1f MiB including the reserve. Available %.1f MiB.%s",need-available,need,available,
+                    view.report_saved?" Scan saved. Check for updates again after freeing space.":"");
+            else snprintf(text,sizeof(text),"The SD card ran out of space. Free space and check for updates to resume.");
+        }
+        else if(view.error==1015)
+            snprintf(text,sizeof(text),"The signed-in Steam account does not have access to these game files.");
+        else snprintf(text,sizeof(text),"Steam update failed (error %u). Restart CorkDeck and check for updates again to resume.",view.error);
+        ui_message(ui,title,text);
+    } else if(check && !cancel && ui->running) {
+        if(view.state==STEAM_DOWNLOAD_COMPLETE) {
+            if(view.missing_files)
+                snprintf(text,sizeof(text),"Restored %u missing files. Existing files were kept.",view.missing_files);
+            else snprintf(text,sizeof(text),"%s",view.imported_depot?
+                "No files are missing from the package containing the matching executable.":
+                "No missing files found in the checked Steam packages.");
+        } else if(view.error==STEAM_UPDATE_INCOMPLETE)
+            snprintf(text,sizeof(text),"Use Check for updates to finish the interrupted update first.");
+        else if(view.error==STEAM_BUILD_MISMATCH)
+            snprintf(text,sizeof(text),"Steam has a different build. No compatible repair was found. Existing files were kept.");
+        else if(view.error==3102)
+            snprintf(text,sizeof(text),"Insufficient free space on the SD card. The missing files total %.2f MiB.",(double)view.total/1048576);
+        else if(view.error==1015)
+            snprintf(text,sizeof(text),"The signed-in Steam account does not have access to these game files.");
+        else snprintf(text,sizeof(text),"Steam could not finish the check (error %u). Please try again.",view.error);
+        ui_message(ui,"Check for missing files",text);
+    }
+    return cancel ? -1 : view.state==STEAM_DOWNLOAD_COMPLETE;
+}
+void steam_ui_check_missing(struct ui *ui,uint32_t app)
+{
+    steam_ui_repair_libraries(ui,app,STEAM_CHECK_MISSING);
+}
 int steam_ui_online(void)
 {
     struct steam_status_view v;
@@ -652,6 +773,37 @@ void steam_ui_sign_in(struct ui *ui,const char *root)
     if(vault.present)session_action(ui,0);
     else steam_ui_open(ui,root);
 }
+/* Play never changes how the account is saved. The launcher provider
+ * closes before Wine starts, so unlock the vault for this launch only. */
+int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
+                              unsigned (*unlock)(const char *,const char *))
+{
+    struct steam_session_view vault;
+    steam_ui_prepare(root);
+    if(!provider)return 1;
+    steam_provider_session_status(provider,&vault);
+    if(vault.saving){
+        ui_message(ui,"Steam sign-in","Wait for the session to finish saving, then press Play again.");
+        return 0;
+    }
+    if(vault.present && vault.automatic)return 1;
+    const char *choices[]={vault.present?"Unlock for this launch":"Open Steam settings",
+                           "Launch without the Steam engine"};
+    int choice=ui_menu(ui,"Steam engine sign-in",choices,2,0);
+    if(choice!=0)return choice==1;
+    if(!vault.present){
+        steam_ui_settings(ui,root);
+        return 0;
+    }
+    if(!unlock)return 0;
+    char pass[128]={0};
+    int entered=prompt("LOCAL VAULT - unlock for this launch",1,pass,sizeof(pass));
+    unsigned error=entered?unlock(exe,pass):0;
+    steam_secret_clear(pass,sizeof(pass));
+    if(error)ui_message(ui,"Steam sign-in",error_text(error));
+    return entered && !error;
+}
+
 /* At start: a session saved for this console signs in by itself. */
 void steam_ui_autoresume(const char *root)
 {

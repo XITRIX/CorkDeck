@@ -6,9 +6,7 @@
  * that finds the queue empty waits on its own completion wait object, which
  * takes the next message for it once the port has one, or abandons the wait
  * once the port's last handle is closed. This header holds the queue, those
- * rules and the requests' wire layouts; horizon.c keeps objects and handles.
- * The includer defines struct horizon_server_request_header and
- * struct horizon_server_reply_header first.
+ * rules and the queue lifetime. Use wine/server_protocol.h for the requests.
  */
 
 #ifndef __WINE_HORIZON_COMPLETION_H
@@ -16,15 +14,6 @@
 
 #include <stdlib.h>
 
-#define HORIZON_REQ_CREATE_COMPLETION      264
-#define HORIZON_REQ_OPEN_COMPLETION        265
-#define HORIZON_REQ_ADD_COMPLETION         266
-#define HORIZON_REQ_REMOVE_COMPLETION      267
-#define HORIZON_REQ_GET_THREAD_COMPLETION  268
-#define HORIZON_REQ_QUERY_COMPLETION       269
-#define HORIZON_REQ_SET_COMPLETION_INFO    270
-#define HORIZON_REQ_ADD_FD_COMPLETION      271
-#define HORIZON_REQ_SET_FD_COMPLETION_MODE 272
 
 #define HORIZON_FILE_SYNCHRONOUS_IO_ALERT            0x10
 #define HORIZON_FILE_SYNCHRONOUS_IO_NONALERT         0x20
@@ -128,101 +117,5 @@ static inline unsigned int horizon_completion_file_mode( unsigned int flags, uns
                                HORIZON_FILE_SKIP_SET_EVENT_ON_HANDLE |
                                HORIZON_FILE_SKIP_SET_USER_EVENT_ON_FAST_IO));
 }
-
-/* Wire layouts of include/wine/server_protocol.h. open_completion has
- * open_event's layout, which horizon.c's named-object open reads. */
-struct horizon_create_completion_request
-{
-    struct horizon_server_request_header header;
-    unsigned int access;
-    unsigned int concurrent;
-    char __pad_20[4];
-};
-
-struct horizon_create_completion_reply
-{
-    struct horizon_server_reply_header header;
-    unsigned int handle;
-    char __pad_12[4];
-};
-
-struct horizon_add_completion_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-    unsigned long long ckey;
-    unsigned long long cvalue;
-    unsigned long long information;
-    unsigned int reserve_handle;
-    unsigned int status;
-};
-
-struct horizon_remove_completion_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-    int alertable;
-    char __pad_20[4];
-};
-
-struct horizon_remove_completion_reply
-{
-    struct horizon_server_reply_header header;
-    unsigned long long ckey;
-    unsigned long long cvalue;
-    unsigned long long information;
-    unsigned int status;
-    unsigned int wait_handle;
-};
-
-struct horizon_get_thread_completion_reply
-{
-    struct horizon_server_reply_header header;
-    unsigned long long ckey;
-    unsigned long long cvalue;
-    unsigned long long information;
-    unsigned int status;
-    char __pad_36[4];
-};
-
-struct horizon_query_completion_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-};
-
-struct horizon_query_completion_reply
-{
-    struct horizon_server_reply_header header;
-    unsigned int depth;
-    char __pad_12[4];
-};
-
-struct horizon_set_completion_info_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-    unsigned long long ckey;
-    unsigned int chandle;
-    char __pad_28[4];
-};
-
-struct horizon_add_fd_completion_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-    unsigned long long cvalue;
-    unsigned long long information;
-    unsigned int status;
-    int async;
-};
-
-struct horizon_set_fd_completion_mode_request
-{
-    struct horizon_server_request_header header;
-    unsigned int handle;
-    unsigned int flags;
-    char __pad_20[4];
-};
 
 #endif /* __WINE_HORIZON_COMPLETION_H */

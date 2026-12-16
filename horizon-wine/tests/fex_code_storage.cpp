@@ -29,6 +29,36 @@ static void release(void* base, size_t size) {
 
 int main() {
   using WineNX::FEX::CodeStorage;
+#ifdef FEX_NX_GUEST_IMAGE
+  nx_managed_x86 = true;
+  {
+    CodeStorage storage;
+    storage.Initialize(allocate(16 * MiB), 16 * MiB, 512 * MiB, allocate, release);
+    for (unsigned i = 1; i <= 32; ++i) {
+      auto chunk = storage.Allocate(16 * MiB - 4096);
+      assert(chunk.BufferBase && chunk.BufferAllocationOffset == chunk.BufferBase);
+      assert(storage.Capacity() == i * 16 * MiB && allocations.size() == i);
+      auto end = reinterpret_cast<uintptr_t>(chunk.BufferBase) + 16 * MiB - 4096;
+      assert(storage.Contains(end - 1) && !storage.Contains(end));
+      *chunk.BufferAllocationOffset = i;
+    }
+    assert(!storage.Allocate(1).BufferBase);
+    storage.Reset();
+    for (unsigned i = 1; i <= 32; ++i) {
+      auto chunk = storage.Allocate(16 * MiB - 4096);
+      assert(chunk.BufferBase && *chunk.BufferBase == i);
+    }
+  }
+  assert(allocations.empty());
+  {
+    CodeStorage storage;
+    storage.Initialize(allocate(16 * MiB), 16 * MiB, 80 * MiB, allocate, release);
+    assert(storage.Allocate(64 * MiB - 4096).BufferBase);
+    assert(storage.Capacity() == 80 * MiB);
+  }
+  nx_managed_x86 = false;
+  assert(allocations.empty());
+#endif
   {
     CodeStorage storage;
     auto* first = static_cast<uint8_t*>(allocate(16 * MiB));

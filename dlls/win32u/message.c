@@ -3519,6 +3519,14 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
         ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), wait );
         if (ret == STATUS_TIMEOUT && wait != abs)
         {
+#ifdef __SWITCH2__
+            /* An idle message worker may never leave this polling loop.
+             * Park between waits, before entering the input driver. */
+            extern volatile int wine_nx_quit_requested __attribute__((weak));
+            extern void wine_nx_quit_point(void) __attribute__((weak));
+            if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point)
+                wine_nx_quit_point();
+#endif
             user_driver->pProcessEvents( QS_ALLINPUT );
             continue;
         }

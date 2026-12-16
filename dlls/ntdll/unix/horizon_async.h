@@ -51,21 +51,6 @@
 #define HORIZON_ASYNC_APC     0x2  /* the program's completion routine, as a user APC */
 #define HORIZON_ASYNC_EVENT   0x4  /* the event the program gave */
 
-/* struct async_data, as the client sends it with every request that can wait;
- * the server declares it itself, beside the requests that carry it. */
-#ifndef HORIZON_ASYNC_DATA_DEFINED
-#define HORIZON_ASYNC_DATA_DEFINED 1
-struct horizon_async_data
-{
-    unsigned int handle;
-    unsigned int event;
-    unsigned long long iosb;
-    unsigned long long user;
-    unsigned long long apc;
-    unsigned long long apc_context;
-};
-#endif
-
 struct horizon_async
 {
     struct horizon_async *next;
@@ -76,12 +61,13 @@ struct horizon_async
     int direction;
     int state;
     int pending;               /* it went pending, or was marked so: its completion is always told */
-    struct horizon_async_data data;
+    struct async_data data;
     unsigned int status;       /* what the APC tells the client: ALERTED to do it, or how it ended */
     unsigned long long ready_at;
     /* The socket's completion port as it was when the operation started,
      * referenced, which is where the result goes even if the socket is closed
      * before it comes. */
+    struct horizon_server_object *event; /* retained until completion or cancellation */
     void *port;
     unsigned long long port_key;
     unsigned int port_flags;

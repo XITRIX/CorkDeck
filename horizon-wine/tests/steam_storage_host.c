@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "steam_test_tmp.h"
 #include "../source/steam/steam_storage.h"
 #include <assert.h>
 #include <errno.h>
@@ -67,7 +68,7 @@ static void discard_tests(const char *root) {
   snprintf(p,sizeof(p),"%s/steam/manifests",root);assert(!rmdir(p));
 }
 int main(void) {
-  char root[] = "/tmp/steam-storage-XXXXXX", planned[1024], found[512], p[1100],
+  char root[] = STEAM_TEST_TMP "steam-storage-XXXXXX", planned[1024], found[512], p[1100],
        other[1024];
   int left;
   assert(mkdtemp(root));

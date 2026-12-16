@@ -17,6 +17,13 @@
 void wine_nx_runtime_trace(const char *s){puts(s);}
 static int mode,install_calls;
 static char installed_language[32];
+/* This offline provider has no installed game to repair. */
+int steam_provider_repair(struct steam_provider *p,uint32_t app,unsigned mask)
+{ (void)p; (void)app; (void)mask; return 0; }
+int steam_provider_repair_status(struct steam_provider *p,struct steam_download_view *v,int cancel)
+{ (void)p; (void)cancel; memset(v,0,sizeof(*v)); return 0; }
+void steam_provider_confirm_missing(struct steam_provider *p,int confirm)
+{ (void)p; (void)confirm; }
 int steam_provider_inspect(struct steam_provider *p,uint32_t app){(void)p;(void)app;return 1;}
 void steam_provider_app_status(struct steam_provider *p,struct steam_app_view *v){(void)p;*v=(struct steam_app_view){.app_id=123,.state=2,.windows=1,.size=250u*1048576,.language_missing=mode==18,.available_languages=steam_language_mask("russian")|STEAM_LANGUAGE_BASE};}
 int steam_provider_uninstall(struct steam_provider *p,uint32_t app){(void)p;(void)app;return 1;}

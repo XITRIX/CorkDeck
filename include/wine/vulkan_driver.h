@@ -214,6 +214,12 @@ struct vulkan_device
 
     uint64_t queue_count;
     VkQueueFamilyProperties *queue_props;
+    /* Host-only state. The Windows DLL owns the client handle layouts. */
+#ifdef __SWITCH2__
+    VkPipelineCache nx_pipeline_cache;
+    VkDeviceMemory nx_image_block;
+    uint32_t nx_image_type, nx_image_requests;
+#endif
     struct vulkan_queue queues[];
 };
 

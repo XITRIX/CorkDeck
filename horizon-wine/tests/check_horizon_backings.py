@@ -31,6 +31,7 @@ fixture = r'''
 #include "horizon_mman.h"
 typedef int BOOL;
 typedef void VirtmemReservation;
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define TRUE 1
 #define FALSE 0
 #define WARN(...) ((void)0)
@@ -70,6 +71,9 @@ for name in ['static void list_add_mapping(', 'static void list_remove_mapping('
              'static int split_backing_mapping(']:
     fixture += function(name)
 fixture += r'''
+/* No SD or shader caches in the host fixture. */
+size_t wine_nx_sd_cache_reclaim(size_t n) { (void)n; return 0; }
+size_t wine_nx_shader_ram_reclaim(size_t n) { (void)n; return 0; }
 int main(void)
 {
     const size_t page = 4096;

@@ -503,7 +503,8 @@ unsigned int wine_nx_gl_explicit_flushes;
  * resolves the rest when a program first asks for one (wrap_wglGetProcAddress),
  * so a slot being NULL here does not mean the driver lacks the function. */
 #define NX_GL_PROC( funcs, func ) \
-    ((funcs)->p_##func ? (void *)(funcs)->p_##func : (void *)(funcs)->p_wglGetProcAddress( #func ))
+    ((funcs)->p_##func ? (void *)(funcs)->p_##func : \
+     (funcs)->p_wglGetProcAddress ? (void *)(funcs)->p_wglGetProcAddress( #func ) : NULL)
 
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
 
@@ -519,7 +520,8 @@ static BOOL pinned_memory_works( const struct opengl_funcs *funcs )
     void *ptr = NULL;
     char message[128];
     GLenum error;
-    GLuint name;
+    GLuint name = 0;
+    const char *stage = "generate";
     int i;
 
     if (wine_nx_gl_pinned_memory == 1) return TRUE;
@@ -537,11 +539,22 @@ static BOOL pinned_memory_works( const struct opengl_funcs *funcs )
 
     for (i = 0; i < 16 && funcs->p_glGetError(); i++) continue;
     gen_buffers( 1, &name );
-    bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, name );
-    buffer_data( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, ptr, GL_DYNAMIC_COPY );
     error = funcs->p_glGetError();
-    bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0 );
-    delete_buffers( 1, &name );
+    if (!name && !error) error = GL_OUT_OF_MEMORY;
+    if (!error)
+    {
+        stage = "bind";
+        bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, name );
+        error = funcs->p_glGetError();
+    }
+    if (!error)
+    {
+        stage = "storage";
+        buffer_data( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, ptr, GL_DYNAMIC_COPY );
+        error = funcs->p_glGetError();
+        bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0 );
+    }
+    if (name) delete_buffers( 1, &name );
 
     /* The page goes back only once the buffer that maps it is gone. */
     size = 0;
@@ -550,8 +563,8 @@ static BOOL pinned_memory_works( const struct opengl_funcs *funcs )
     if (error) ERR( "GL_AMD_pinned_memory refused a 32-bit page, error %#x\n", error );
     if (&wine_nx_runtime_trace)
     {
-        snprintf( message, sizeof(message), "[NXGL] pinned memory %s (error %#x)",
-                  error ? "refused" : "works", error );
+        snprintf( message, sizeof(message), "[NXGL] pinned memory %s (error %#x stage=%s bytes=%zu)",
+                  error ? "refused" : "works", error, stage, (size_t)size );
         wine_nx_runtime_trace( message );
     }
     return error == GL_NO_ERROR;
@@ -639,6 +652,12 @@ static void init_client_context( TEB *teb, struct opengl_client_context *client,
         }
     }
 
+#ifdef __SWITCH__
+    /* A rejected low page cannot back guest-provided memory either. Keep
+     * the driver's capabilities intact for native contexts. */
+    if (is_win64 && is_wow64() && wine_nx_gl_pinned_memory < 0)
+        client->extensions[GL_AMD_pinned_memory] = FALSE;
+#endif
     for (i = 0; i < WGL_FIRST_EXTENSION; i++) if (client->extensions[i]) client->extension_array[count++] = i;
     if (client->extensions[WGL_EXT_extensions_string]) client->extension_array[count++] = WGL_EXT_extensions_string;
     if (client->extensions[WGL_EXT_swap_control])      client->extension_array[count++] = WGL_EXT_swap_control;
@@ -1570,28 +1589,55 @@ static struct buffer *create_buffer_storage( TEB *teb, GLenum target, GLuint nam
 
     if (!vk_device && ctx->extensions[GL_AMD_pinned_memory])
     {
-        if (!buffer_vm_alloc( teb, buffer, size )) return NULL;
+#ifdef __SWITCH__
+        PFN_glBindBuffer bind_buffer = NX_GL_PROC( funcs, glBindBuffer );
+        PFN_glBufferData buffer_data = NX_GL_PROC( funcs, glBufferData );
+        if (!bind_buffer || !buffer_data || !funcs->p_glGetError)
+        {
+            free_buffer( funcs, buffer );
+            return NULL;
+        }
+#endif
+        if (!buffer_vm_alloc( teb, buffer, size ))
+        {
+            free_buffer( funcs, buffer );
+            return NULL;
+        }
         if (data) memcpy( buffer->vm_ptr, data, size );
         buffer->pinned = TRUE;
 
-        funcs->p_glBindBuffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, buffer_name );
-        funcs->p_glBufferData( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, buffer->vm_ptr, GL_DYNAMIC_COPY );
 #ifdef __SWITCH__
+        /* Keep a preexisting GL error separate from the pin operation.
+         * Never pass guest data to a stale binding after a failed bind. */
+        GLenum error = funcs->p_glGetError();
+        if (error || !buffer_name)
         {
-            /* The driver can still refuse pages it accepted for the smaller probe
-             * (pinned_memory_works): the buffer would then be one the GPU cannot
-             * see, so say so in the log instead of drawing nothing. */
-            GLenum error = funcs->p_glGetError();
-
-            if (error != GL_NO_ERROR)
-            {
-                ERR( "pinning %zu bytes at %p failed, error %#x\n", size, buffer->vm_ptr, error );
-                __atomic_add_fetch( &wine_nx_gl_persistent_failures, 1, __ATOMIC_RELAXED );
-            }
+            if (!client->last_error) client->last_error = error;
+            free_buffer( funcs, buffer );
+            return NULL;
+        }
+        bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, buffer_name );
+        if (!(error = funcs->p_glGetError()))
+        {
+            buffer_data( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, buffer->vm_ptr, GL_DYNAMIC_COPY );
+            error = funcs->p_glGetError();
+            bind_buffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0 );
+        }
+        if (error)
+        {
+            /* The driver may accept the probe and refuse this allocation.
+             * Fall back to the caller's ordinary glBufferStorage path. */
+            ERR( "pinning %zu bytes at %p failed, error %#x\n", size, buffer->vm_ptr, error );
+            __atomic_add_fetch( &wine_nx_gl_persistent_failures, 1, __ATOMIC_RELAXED );
+            free_buffer( funcs, buffer );
+            return NULL;
         }
         if (!(flags & GL_MAP_COHERENT_BIT) && wine_nx_nouveau_bo_set_explicit_flush
                 && wine_nx_nouveau_cpu_clean_range)
             buffer->explicit_flush = wine_nx_nouveau_bo_set_explicit_flush( buffer->vm_ptr, TRUE );
+#else
+        funcs->p_glBindBuffer( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, buffer_name );
+        funcs->p_glBufferData( GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, size, buffer->vm_ptr, GL_DYNAMIC_COPY );
 #endif
         TRACE( "created buffer %p with pinned memory %p\n", buffer, buffer->vm_ptr );
         return buffer;
@@ -1734,12 +1780,33 @@ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, G
     if (!buffer)
     {
         struct buffer *previous;
-        GLint size;
-
+        GLint size = 0;
+#ifdef __SWITCH__
+        /* Resolving glMapBuffer does not populate the helper slots. */
+        if (name)
+        {
+            PFN_glGetNamedBufferParameteriv query = NX_GL_PROC( funcs, glGetNamedBufferParameteriv );
+            if (query) query( name, GL_BUFFER_SIZE, &size );
+        }
+        else
+        {
+            PFN_glGetBufferParameteriv query = NX_GL_PROC( funcs, glGetBufferParameteriv );
+            if (query) query( target, GL_BUFFER_SIZE, &size );
+        }
+        if (size <= 0)
+        {
+            set_gl_error( teb, GL_INVALID_OPERATION );
+            goto unmap;
+        }
+#else
         if (name) funcs->p_glGetNamedBufferParameteriv( name, GL_BUFFER_SIZE, &size );
         else funcs->p_glGetBufferParameteriv( target, GL_BUFFER_SIZE, &size );
-
-        if (!(buffer = calloc( 1, sizeof(*buffer) ))) return NULL;
+#endif
+        if (!(buffer = calloc( 1, sizeof(*buffer) )))
+        {
+            set_gl_error( teb, GL_OUT_OF_MEMORY );
+            goto unmap;
+        }
         buffer->name = name ? name : get_target_name( teb, target );
         buffer->size = size;
         previous = set_named_buffer_storage( teb, buffer->name, buffer );
@@ -1765,19 +1832,23 @@ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, G
         goto unmap;
     }
 
+#ifdef __SWITCH__
+    /* Preserve the native pointer's alignment, including mapped ranges
+     * beginning partway into a cache line. VM pages are 4 KiB aligned. */
+    size_t skew = (uintptr_t)ptr & 4095;
+    if (length > SIZE_MAX - skew || !buffer_vm_alloc( teb, buffer, length + skew )) goto unmap;
+    buffer->map_ptr = (char *)buffer->vm_ptr + skew;
+    buffer->map_length = length;
+    buffer->copy_on_flush = (access & (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT))
+                            == (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+    /* A read/write mapping needs the initial bytes, but explicit flushes
+     * still own all writes. Never copy unflushed data over them on unmap. */
+    buffer->copy_length = !buffer->copy_on_flush && (access & GL_MAP_WRITE_BIT) ? length : 0;
+    if (buffer->copy_on_flush && !(access & GL_MAP_READ_BIT)) return buffer->map_ptr;
+#else
     if (!buffer_vm_alloc( teb, buffer, length + (offset & 0xf) )) goto unmap;
     buffer->map_ptr = (char *)buffer->vm_ptr + (offset & 0xf);
     buffer->copy_length = (access & GL_MAP_WRITE_BIT) ? length : 0;
-#ifdef __SWITCH__
-    /* Write-only explicit maps need copies only for the flushed ranges. */
-    buffer->copy_on_flush = (access & (GL_MAP_WRITE_BIT | GL_MAP_READ_BIT | GL_MAP_FLUSH_EXPLICIT_BIT))
-                            == (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
-    buffer->map_length = length;
-    if (buffer->copy_on_flush)
-    {
-        buffer->copy_length = 0;
-        return buffer->map_ptr;
-    }
 #endif
     if (!(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT)))
     {
@@ -1796,8 +1867,22 @@ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, G
     return buffer->map_ptr;
 
 unmap:
+#ifdef __SWITCH__
+    if (buffer) buffer->host_ptr = NULL;
+    if (name)
+    {
+        PFN_glUnmapNamedBuffer unmap_named = NX_GL_PROC( funcs, glUnmapNamedBuffer );
+        if (unmap_named) unmap_named( name );
+    }
+    else
+    {
+        PFN_glUnmapBuffer unmap_target = NX_GL_PROC( funcs, glUnmapBuffer );
+        if (unmap_target) unmap_target( target );
+    }
+#else
     if (name) funcs->p_glUnmapNamedBuffer( name );
     else funcs->p_glUnmapBuffer( target );
+#endif
     return 0;
 }
 

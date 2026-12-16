@@ -40,6 +40,13 @@ struct steam_engine_file *steam_engine_open(struct steam_engine *,
                                             const unsigned char sha[20],
                                             const unsigned char key[32],
                                             unsigned int chunks, int existing);
+/* The updater can write verified chunks to an existing installation while
+ * keeping all engine metadata in its separate staging directory. */
+struct steam_engine_file *steam_engine_open_at(struct steam_engine *e, const char *directory,
+                                            const char *relative, uint64_t size,
+                                            const unsigned char sha[20],
+                                            const unsigned char key[32],
+                                            unsigned int chunks, int existing);
 /* Takes the malloc'ed encrypted chunk. */
 int steam_engine_submit(struct steam_engine *, struct steam_engine_file *,
                         const struct steam_chunk *, unsigned char *encrypted,

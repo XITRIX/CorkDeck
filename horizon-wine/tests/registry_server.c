@@ -10,19 +10,6 @@
 #include <unistd.h>
 #include "wine/server_protocol.h"
 #include "../../dlls/ntdll/unix/horizon_registry.h"
-struct horizon_server_request_header { int req; unsigned int request_size, reply_size; };
-struct horizon_server_reply_header { unsigned int error, reply_size; };
-#include "../../dlls/ntdll/unix/horizon_registry_wire.h"
-#define HORIZON_REQ_CREATE_KEY REQ_create_key
-#define HORIZON_REQ_OPEN_KEY REQ_open_key
-#define HORIZON_REQ_DELETE_KEY REQ_delete_key
-#define HORIZON_REQ_ENUM_KEY REQ_enum_key
-#define HORIZON_REQ_SET_KEY_VALUE REQ_set_key_value
-#define HORIZON_REQ_GET_KEY_VALUE REQ_get_key_value
-#define HORIZON_REQ_ENUM_KEY_VALUE REQ_enum_key_value
-#define HORIZON_REQ_DELETE_KEY_VALUE REQ_delete_key_value
-#define HORIZON_REQ_SET_REGISTRY_NOTIFICATION REQ_set_registry_notification
-#define HORIZON_REQ_RENAME_KEY REQ_rename_key
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
 #define HORIZON_STATUS_BUFFER_TOO_SMALL 0xc0000023u
 #define HORIZON_STATUS_NOT_IMPLEMENTED 0xc0000002u
@@ -30,9 +17,8 @@ struct horizon_server_reply_header { unsigned int error, reply_size; };
 #define HORIZON_SERVER_OBJECT_EVENT 2
 #define HORIZON_SERVER_OBJECT_TOKEN 3
 struct horizon_server_connection { int reply_fd; };
-struct horizon_server_object { int type; unsigned int refs, signaled; struct horizon_reg_key *reg_key; };
+struct horizon_server_object { int type; unsigned int refs; struct { int signaled; } event; struct horizon_reg_key *reg_key; };
 struct horizon_server_handle_entry { unsigned int handle,access; struct horizon_server_object *object; };
-struct horizon_object_attributes { unsigned int rootdir, attributes, sd_len, name_len; };
 struct horizon_object_name { unsigned int rootdir, name_len; const unsigned char *name; };
 static struct horizon_reg horizon_registry;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -58,20 +44,20 @@ static int horizon_server_write_reply(int fd, const void *r, unsigned int size, 
     if(len) memcpy(payload,data,len); payload_size = len; return 0;
 }
 static int horizon_server_write_status(int fd, unsigned int status)
-{ struct horizon_server_reply_header r = {status,0}; return horizon_server_write_reply(fd,&r,sizeof(r),NULL,0); }
+{ struct reply_header r = {status,0}; return horizon_server_write_reply(fd,&r,sizeof(r),NULL,0); }
 static unsigned int horizon_server_parse_object_attributes(const unsigned char *data, unsigned int size, struct horizon_object_name *n)
 {
-    const struct horizon_object_attributes *a = (const void *)data;
+    const struct object_attributes *a = (const void *)data;
     if(size < sizeof(*a) || a->sd_len > size-sizeof(*a) || a->name_len > size-sizeof(*a)-a->sd_len) return HORIZON_REG_INVALID_PARAMETER;
     n->rootdir=a->rootdir; n->name=data+sizeof(*a)+a->sd_len; n->name_len=a->name_len; return 0;
 }
 static unsigned int horizon_server_object_attributes_size(const unsigned char *data, unsigned int size, unsigned int *offset)
 {
-    const struct horizon_object_attributes *a=(const void *)data;
+    const struct object_attributes *a=(const void *)data;
     *offset=(sizeof(*a)+a->sd_len+a->name_len+3)&~3u;
     return *offset > size ? HORIZON_REG_INVALID_PARAMETER : 0;
 }
-static void horizon_server_signal_changed_locked(void) { }  /* horizon.c wakes pending waits */
+static void horizon_signal_event_locked(struct horizon_server_object *o) { o->event.signaled = 1; }
 /* The hives go to a scratch directory, where rename fails over an existing
  * file as Horizon's RenameFile does. */
 static char registry_dir[256];
@@ -99,29 +85,24 @@ static FILE *checked_fopen(const char *path, const char *mode)
 }
 #define fopen checked_fopen
 #define rename horizon_rename
+#define grab_object(o) (++(o)->refs)
+#define release_object(o) do { if (!--(o)->refs) horizon_server_free_object(o); } while (0)
 #include "../../dlls/ntdll/unix/horizon_registry_server.h"
 /* The runtime's log; macOS will not link a weak reference nothing defines. */
 int wine_nx_runtime_verbose;
 void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
 #undef rename
 #undef fopen
-#define CHECK_LAYOUT(n) _Static_assert(sizeof(struct horizon_##n) == sizeof(struct n), #n)
-CHECK_LAYOUT(create_key_request); CHECK_LAYOUT(create_key_reply);
-CHECK_LAYOUT(open_key_request); CHECK_LAYOUT(open_key_reply);
-CHECK_LAYOUT(enum_key_request); CHECK_LAYOUT(enum_key_reply);
-CHECK_LAYOUT(get_key_value_reply); CHECK_LAYOUT(enum_key_value_reply);
-CHECK_LAYOUT(set_registry_notification_request);
-_Static_assert(offsetof(struct horizon_enum_key_reply, modif) == offsetof(struct enum_key_reply, modif), "timestamp offset");
 static struct horizon_server_connection connection;
-static unsigned int status(void) { return ((struct horizon_server_reply_header *)last_reply)->error; }
+static unsigned int status(void) { return ((struct reply_header *)last_reply)->error; }
 static unsigned int wide(unsigned short *out, const char *in)
 { unsigned int n=0; while(*in) out[n++]=(unsigned char)*in++; return n*2; }
 static unsigned int open_path(unsigned int root, const char *path)
 {
     unsigned short name[256];
-    struct horizon_open_key_request req = {{REQ_open_key,0,0},root,0,0};
+    struct open_key_request req = {{REQ_open_key,0,0},root,0,0};
     horizon_server_handle_registry(&connection,(void *)&req,(void *)name,wide(name,path));
-    assert(!status()); return ((struct horizon_open_key_reply *)last_reply)->hkey;
+    assert(!status()); return ((struct open_key_reply *)last_reply)->hkey;
 }
 static const unsigned short none[1];
 static struct horizon_reg_key *open_key(struct horizon_reg_key *base, const unsigned short *path, unsigned int len)
@@ -176,6 +157,30 @@ static void reload(void)
     horizon_registry.root = NULL;
     assert(!horizon_registry_init());
 }
+/* Follow combase/roapi.c through the registry server, including the
+ * second, relative open and the byte count of the terminating WCHAR. */
+static void test_winrt_activation(void)
+{
+    static const struct { const char *name, *path; } classes[] = {
+        {"Windows.Foundation.Metadata.ApiInformation", "C:\\windows\\system32\\wintypes.dll"},
+        {"Windows.Gaming.Input.Gamepad", "C:\\windows\\system32\\windows.gaming.input.dll"},
+        {"Windows.Gaming.Input.RawGameController", "C:\\windows\\system32\\windows.gaming.input.dll"},
+        {"Windows.Storage.Streams.Buffer", "C:\\windows\\system32\\wintypes.dll"}
+    };
+    unsigned int root = open_path(0, "\\Registry\\Machine\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId");
+    unsigned short path[128], name[16];
+    struct get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},0};
+    for (unsigned int i = 0; i < sizeof(classes)/sizeof(*classes); ++i)
+    {
+        unsigned int len = wide(path, classes[i].path);
+        path[len / 2] = 0;
+        get.hkey = open_path(root, classes[i].name);
+        horizon_server_handle_registry(&connection,(void *)&get,(void *)name,wide(name,"DllPath"));
+        assert(!status() && ((struct get_key_value_reply *)last_reply)->type == HORIZON_REG_SZ);
+        assert(payload_size == len + 2 && !memcmp(payload, path, len + 2));
+    }
+    puts("WinRT activation: metadata, controllers and storage DllPath queries passed");
+}
 static void test_machine_identity(void)
 {
     static const unsigned short *computer_paths[] = {
@@ -212,14 +217,22 @@ static void test_machine_identity(void)
     }
     puts("Machine identity: NetBIOS/DNS defaults and saved overrides passed");
 }
-static void read_file(const char *path, char *buffer, size_t size)
+static char *read_file(const char *path)
 {
     FILE *file = fopen(path, "rb");
-    size_t len;
+    long size;
+    char *buffer;
     assert(file);
-    len = fread(buffer, 1, size - 1, file);
-    buffer[len] = 0;
+    assert(!fseek(file, 0, SEEK_END));
+    size = ftell(file);
+    assert(size >= 0);
+    rewind(file);
+    buffer = malloc((size_t)size + 1);
+    assert(buffer);
+    assert(fread(buffer, 1, (size_t)size, file) == (size_t)size);
+    buffer[size] = 0;
     fclose(file);
+    return buffer;
 }
 /* Keys and values survive a restart in Wine's format, after saves over
  * existing hives and a stop between removing a hive and moving its successor in. */
@@ -249,7 +262,7 @@ static void test_save_and_load(void)
     unsigned char binary[100], odd_data[3] = {1, 2, 3}, one[4] = {1, 0, 0, 0};
     unsigned int dword = 0x12345678, i;
     struct horizon_reg_key *key, *user;
-    char path[512], tmp[512], user_file[512], text_file[8192];
+    char path[512], tmp[512], user_file[512], *text_file;
 
     for (i = 0; i < sizeof(binary); i++) binary[i] = i * 7;
     check_value(machine_key(), profiles, sizeof(profiles)-2, profiles_name, sizeof(profiles_name)-2,
@@ -291,14 +304,16 @@ static void test_save_and_load(void)
 
     horizon_registry_flush();  /* persist the batched mutations */
     assert(access(tmp, F_OK) && !access(path, F_OK));
-    read_file(path, text_file, sizeof(text_file));
+    text_file = read_file(path);
     assert(strstr(text_file, "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n") == text_file);
     assert(strstr(text_file, "\n[Software\\\\Classes\\\\CLSID\\\\{4315d437-5b8c-11d0-bd3b-00a0c911ce86}\\\\InprocServer32] "));
     assert(strstr(text_file, "\n\"quote\\\"back\\\\slash\"=\"line\\nnext \\\"q\\\" \\\\ \\x263aa \\xe9g \\x00e9b \\0017 \\1\"\n"));
-    read_file(user_file, text_file, sizeof(text_file));
+    free(text_file);
+    text_file = read_file(user_file);
     assert(strstr(text_file, "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n") == text_file);
     assert(strstr(text_file, "\n[Software\\\\Wine\\\\Drivers] "));
 
+    free(text_file);
     reload();
     check_value(machine_key(), physx, sizeof(physx) - 2, core_path, sizeof(core_path) - 2,
                 HORIZON_REG_SZ, custom_engine, sizeof(custom_engine));
@@ -398,34 +413,35 @@ int main(void)
 {
     unsigned int key, user, i;
     unsigned short name[256];
-    struct horizon_get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},0};
-    struct horizon_set_key_value_request set = {{REQ_set_key_value,0,0},0,4,0};
-    struct horizon_enum_key_request query = {{REQ_enum_key,0,2},0,-1,3};
-    struct horizon_set_registry_notification_request notify = {{REQ_set_registry_notification,0,0},0,0,0,4,{0}};
+    struct get_key_value_request get = {{REQ_get_key_value,0,sizeof(payload)},0};
+    struct set_key_value_request set = {{REQ_set_key_value,0,0},0,4,0};
+    struct enum_key_request query = {{REQ_enum_key,0,2},0,-1,3};
+    struct set_registry_notification_request notify = {{REQ_set_registry_notification,0,0},0,0,0,4,{0}};
     struct horizon_server_handle_entry *event;
-    struct {struct horizon_server_request_header header; unsigned int handle, which;} token = {{REQ_get_token_sid,0,0},0xfffffffa,1};
+    struct get_token_sid_request token = {.__header.req=REQ_get_token_sid,.handle=0xfffffffa,.which_sid=1};
     snprintf(registry_dir, sizeof(registry_dir), "%s/wine-nx-registry.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
     assert(mkdtemp(registry_dir));
     strcat(registry_dir, "/");
     horizon_server_handle_registry_user(&connection,(void *)&token);
     assert(status()==HORIZON_STATUS_BUFFER_TOO_SMALL);
-    token.header.reply_size=28; horizon_server_handle_registry_user(&connection,(void *)&token);
+    token.__header.reply_size=28; horizon_server_handle_registry_user(&connection,(void *)&token);
     assert(!status() && payload_size==28 && payload[0]==1 && payload[1]==5);
     key = open_path(0,"\\Registry\\Machine\\Software\\Classes\\CLSID\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\InprocServer32");
     get.hkey=key; horizon_server_handle_registry(&connection,(void *)&get,NULL,0);
     assert(!status() && payload_size==26 && !memcmp(payload,"m\0m\0d\0",6));
+    test_winrt_activation();
     user=open_path(0,"\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Wine\\Drivers");
     get.hkey=user; horizon_server_handle_registry(&connection,(void *)&get,(void *)name,wide(name,"Audio"));
     assert(!status() && payload_size==16 && !memcmp(payload,"n\0x\0",4));
     query.hkey=key; horizon_server_handle_registry(&connection,(void *)&query,NULL,0);
-    assert(!status() && payload_size==2 && ((struct horizon_enum_key_reply *)last_reply)->total>2);
-    event=horizon_server_create_handle_locked(HORIZON_SERVER_OBJECT_EVENT); event->object->signaled=1;
+    assert(!status() && payload_size==2 && ((struct enum_key_reply *)last_reply)->total>2);
+    event=horizon_server_create_handle_locked(HORIZON_SERVER_OBJECT_EVENT); event->object->event.signaled=1;
     notify.hkey=user; notify.event=event->handle;
     horizon_server_handle_registry(&connection,(void *)&notify,NULL,0);
-    assert(status()==HORIZON_REG_PENDING && event->object->refs==2 && !event->object->signaled);
+    assert(status()==HORIZON_REG_PENDING && event->object->refs==2 && !event->object->event.signaled);
     set.hkey=user; set.namelen=wide(name,"Test"); memcpy((char *)name+set.namelen,"\1\0\0\0",4);
     horizon_server_handle_registry(&connection,(void *)&set,(void *)name,set.namelen+4);
-    assert(!status() && event->object->refs==1 && event->object->signaled);
+    assert(!status() && event->object->refs==1 && event->object->event.signaled);
     set.hkey=key; set.namelen=wide(name,"Saved"); memcpy((char *)name+set.namelen,"\1\0\0\0",4);
     horizon_server_handle_registry(&connection,(void *)&set,(void *)name,set.namelen+4);
     assert(!status());

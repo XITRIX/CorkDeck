@@ -12,11 +12,64 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef __SWITCH__
+#include <pthread.h>
 #include <switch.h>
+#endif
+#ifdef __SWITCH2__
+#include <curl/curl.h>
 #endif
 
 extern const unsigned char corkdeck_cacert[] __attribute__((weak));
 extern const size_t corkdeck_cacert_size __attribute__((weak));
+
+#ifdef __SWITCH__
+static pthread_once_t entropy_once = PTHREAD_ONCE_INIT;
+static Result entropy_result;
+
+static void open_entropy(void)
+{
+    unsigned char probe;
+
+    entropy_result = csrngInitialize();
+    if (R_SUCCEEDED(entropy_result)) entropy_result = csrngGetRandomBytes( &probe, sizeof(probe) );
+}
+
+/* The portlib's mbedTLS entropy hook does not propagate CSRNG errors. */
+static int have_entropy(void)
+{
+    return !pthread_once( &entropy_once, open_entropy ) && R_SUCCEEDED(entropy_result);
+}
+#endif
+
+#ifdef __SWITCH2__
+extern CURL *__real_curl_easy_init(void);
+extern void __real_curl_easy_reset( CURL *curl );
+
+static CURLcode set_curl_ca( CURL *curl )
+{
+    if (!corkdeck_cacert || !&corkdeck_cacert_size || !corkdeck_cacert_size)
+        return CURLE_SSL_CACERT_BADFILE;
+    struct curl_blob bundle = { (void *)corkdeck_cacert, corkdeck_cacert_size, CURL_BLOB_NOCOPY };
+
+    return curl_easy_setopt( curl, CURLOPT_CAINFO_BLOB, &bundle );
+}
+
+CURL *__wrap_curl_easy_init(void)
+{
+    CURL *curl;
+
+    if (!have_entropy() || !(curl = __real_curl_easy_init())) return NULL;
+    if (!set_curl_ca( curl )) return curl;
+    curl_easy_cleanup( curl );
+    return NULL;
+}
+
+void __wrap_curl_easy_reset( CURL *curl )
+{
+    __real_curl_easy_reset( curl );
+    if (curl) set_curl_ca( curl );
+}
+#endif
 
 /* Same bytes already there: nothing to write. */
 static int same(const char *path, const unsigned char *data, size_t size)
@@ -46,19 +99,10 @@ int corkdeck_ca_install(const char *path)
 
     if (!corkdeck_cacert || !&corkdeck_cacert_size || !corkdeck_cacert_size) return 0;
 #ifdef __SWITCH__
-    /* mbedTLS draws its randomness from the console's CSRNG service and does
-     * not notice when the service is closed: it would then get no randomness
-     * at all. It is opened here and stays open; should it not open, the list
-     * is taken away, so that every HTTPS connection fails rather than run
-     * without randomness. */
+    if (!have_entropy())
     {
-        static int opened;
-        if (!opened && R_SUCCEEDED( csrngInitialize() )) opened = 1;
-        if (!opened)
-        {
-            remove( path );
-            return 0;
-        }
+        remove( path );
+        return 0;
     }
 #endif
     if (same( path, corkdeck_cacert, corkdeck_cacert_size )) return 1;

@@ -9,6 +9,12 @@ import arm64_host
 root = Path(__file__).resolve().parents[2]
 loader = (root / 'dlls/ntdll/loader.c').read_text()
 rtl = (root / 'dlls/ntdll/rtl.c').read_text()
+locale = (root / 'dlls/ntdll/locale.c').read_text()
+private = (root / 'dlls/ntdll/locale_private.h').read_text()
+sync = (root / 'dlls/ntdll/sync.c').read_text()
+bitmap = (root / 'dlls/ntdll/rtlbitmap.c').read_text()
+env = (root / 'dlls/ntdll/env.c').read_text()
+paths = (root / 'dlls/ntdll/path.c').read_text()
 unwind = (root / 'dlls/ntdll/unwind.c').read_text()
 
 
@@ -52,12 +58,16 @@ static PEB_LDR_DATA ldr;
 static RTL_RB_TREE base_address_index_tree;
 #define HASH_MAP_SIZE 32
 static LIST_ENTRY hash_table[HASH_MAP_SIZE];
-static RTL_CRITICAL_SECTION dynamic_unwind_section;
+static RTL_CRITICAL_SECTION dynamic_unwind_section = { .LockCount = -1 };
 static _Alignas(16) BYTE images[7][4096];
 static LDR_DATA_TABLE_ENTRY modules[7];
 #define LdrInitializeThunk ((void*)images[0])
-NTSTATUS WINAPI RtlEnterCriticalSection(RTL_CRITICAL_SECTION *section) { return 0; }
-NTSTATUS WINAPI RtlLeaveCriticalSection(RTL_CRITICAL_SECTION *section) { return 0; }
+static unsigned int test_tid = 12;
+#undef GetCurrentThreadId
+#define GetCurrentThreadId() test_tid
+NTSTATUS WINAPI RtlpWaitForCriticalSection(RTL_CRITICAL_SECTION *section) { abort(); }
+NTSTATUS WINAPI RtlpUnWaitCriticalSection(RTL_CRITICAL_SECTION *section) { abort(); }
+void WINAPI RtlRaiseStatus(NTSTATUS status) { abort(); }
 NTSTATUS WINAPI NtProtectVirtualMemory(HANDLE process, void **addr, SIZE_T *size, ULONG prot, ULONG *old) {
     assert(prot == PAGE_READWRITE);
     *old = PAGE_READONLY;
@@ -70,15 +80,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory(HANDLE process, const void *address, MEMORY
     ((MEMORY_BASIC_INFORMATION*)data)->AllocationBase = images[0];
     return STATUS_SUCCESS;
 }
-NTSTATUS WINAPI RtlHashUnicodeString(const UNICODE_STRING *str, BOOLEAN insensitive, ULONG algorithm, ULONG *hash) {
-    *hash = 0;
-    for (unsigned i = 0; i < str->Length / sizeof(WCHAR); ++i) {
-        WCHAR c = str->Buffer[i];
-        if (insensitive && c >= 'a' && c <= 'z') c -= 'a' - 'A';
-        *hash = *hash * 65599 + c;
-    }
-    return STATUS_SUCCESS;
-}
+static NLSTABLEINFO nls_info; /* before locale_init */
 static RUNTIME_FUNCTION *lookup_dynamic_function_table(ULONG_PTR pc, ULONG_PTR *base, ULONG *size) {
     return NULL;
 }
@@ -87,7 +89,19 @@ void *WINAPI RtlLocateExtendedFeature(CONTEXT_EX *context, ULONG feature, ULONG 
 }
 '''
 
-code = '\n'.join(block(rtl, signature) for signature in (
+code = (block(private, 'static inline WCHAR casemap_ascii(') + '\n' +
+        block(locale, 'static WCHAR casemap(') + '\n' +
+        block(locale, 'NTSTATUS WINAPI RtlHashUnicodeString(') + '\n')
+code += next(line for line in paths.splitlines() if line.startswith('#define IS_SEPARATOR')) + '\n'
+code += block(paths, 'RTL_PATH_TYPE WINAPI RtlDetermineDosPathNameType_U(') + '\n'
+for source, signatures in [
+    (sync, ['BOOL WINAPI RtlTryEnterCriticalSection(', 'NTSTATUS WINAPI RtlEnterCriticalSection(',
+            'NTSTATUS WINAPI RtlLeaveCriticalSection(']),
+    (env, ['void WINAPI RtlAcquirePebLock(', 'void WINAPI RtlReleasePebLock(']),
+    (bitmap, ['static inline ULONG maskbits(', 'VOID WINAPI RtlInitializeBitMap(', 'void WINAPI RtlSetBits(']),
+]:
+    code += '\n'.join(block(source, signature) for signature in signatures) + '\n'
+code += '\n'.join(block(rtl, signature) for signature in (
     'static RTL_BALANCED_NODE *rtl_node_parent(', 'static void rtl_set_node_parent(',
     'static void rtl_rotate(', 'static void rtl_flip_color(',
     'void WINAPI RtlRbInsertNodeEx(', 'void WINAPI RtlRbRemoveNode('))
@@ -155,8 +169,34 @@ int main(void) {
     RTL_RB_TREE bootstrap = {0};
     LDR_DATA_TABLE_ENTRY *module;
     ULONG_PTR base;
+    UNICODE_STRING mixed = { 6, 6, L"AbC" };
+    ULONG hash;
+    assert(!RtlHashUnicodeString(&mixed, TRUE, HASH_STRING_ALGORITHM_DEFAULT, &hash));
+    assert(hash == ('A' * 65599u + 'B') * 65599u + 'C');
+    assert(RtlHashUnicodeString(&mixed, TRUE, 42, &hash) == STATUS_INVALID_PARAMETER);
     teb.Peb = &peb;
     peb.LdrData = &ldr;
+    RTL_CRITICAL_SECTION lock = { .LockCount = -1 };
+    peb.FastPebLock = &lock;
+    RtlAcquirePebLock();
+    RtlAcquirePebLock();
+    assert(lock.RecursionCount == 2 && lock.LockCount == 1);
+    test_tid++;
+    assert(!RtlTryEnterCriticalSection(&lock));
+    test_tid--;
+    RtlReleasePebLock();
+    RtlReleasePebLock();
+    assert(!lock.OwningThread && lock.LockCount == -1);
+    RTL_BITMAP tls;
+    ULONG bits[3] = { 0, 0, 0x55aa };
+    RtlInitializeBitMap(&tls, bits, 64);
+    RtlSetBits(&tls, 31, 3);
+    assert(bits[0] == 0x80000000 && bits[1] == 3);
+    RtlSetBits(&tls, 63, 2);
+    assert(bits[1] == 3 && bits[2] == 0x55aa);
+    assert(RtlDetermineDosPathNameType_U(L"//server/share") == RtlPathTypeUncAbsolute);
+    assert(RtlDetermineDosPathNameType_U(L"//?/C:/") == RtlPathTypeLocalDevice);
+    assert(RtlDetermineDosPathNameType_U(L"C:filename") == RtlPathTypeDriveRelative);
     InitializeListHead(&ldr.InLoadOrderModuleList);
     for (unsigned i = 0; i < 7; ++i) prepare(i, names[i]);
     for (unsigned j = 0; j < 6; ++j) {

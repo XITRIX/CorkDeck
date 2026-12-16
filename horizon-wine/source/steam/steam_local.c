@@ -13,12 +13,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const struct { const char *name,*hash,*previous_hashes[9]; size_t size; unsigned machine; } payloads[] = {
-    {"steam_api.dll","5fad9bfc8331c84a22af5631dff2656d78319a6746633e5b5bda1ca4cbc15d29",{"1260113ec622176e563bda3b077570008b1d9a1e086b9bc9fecdc86e4e51a2b3","916e26cb3786d2a3f74b36ae31f6e5997ae227fa6120e33b5f57c1cf3e95326c","9f142b8b5d915026907231635f3e9495fdbbcad139df967ac67ac0f1de1dbbb6","6c07b437415e6a36ef28a0b5a0b738469071b527a848e6fd9ae852d92daa0436","8de20d1249db83aca4236ce9b1ee685e7507b50d8f5b934125bd07e3039cd648","e5aa414897739634065da8f88595cb32543b95eafe62b508fa42c646ba0b8abe","d9aec7f1d5452d142ba1a6eb9ffa709f2e53caa93c0e8ede5ecc562d7a24f9f7","8e9087f2156aa7397e70b12cf87204123e72b4d18448e77e06dacaa3d7b49331","bc87cd5f712fc8d65ff06e69ac26ce450aec6daa435f2894934fbc5630bad155"},596992,0x14c},
-    {"steam_api64.dll","f45dc3813465b69fec33b4a02ace851cfa3c10d2a399ec73f10c30857768c109",{"0564402e82e2844afb7fcc7a2dd8cde67226415207ded7a2a98401e37ef63467","667ff936d43d858d8690f0192dd8583be1a02b7fae152efa612f796e2db12ef7","02b2f2c7ac99b2ef2cbc6601882f43faefeb2812dd02b0004c5dc4ec5fb56197","e1c6aff3f88086fda769fe074b514f3ce8e01aa027515fda62d16739cd5a6fb7","dc061d912d5ce3933793002a2cd2e2391329768a3887eda724756f9e22a442e0","0503fc69e9ea089a59544b2279927215d5e15f0f9cdbb5988b41d76b7a323623","fa96bd051b9c74ebb753f786309dbbfb3a9e7c9236ad430bbc8869eb3f1e7010","d7bbb6abee6796742267cff9ed515b548864347e3700c60f8c337082c526c02e","a246cee2c9119ff901ed195e421470cdf3f14fc277ebc506aca8754444be8d6f"},586240,0x8664}
+static const struct { const char *name,*hash,*previous_hashes[13]; size_t size; unsigned machine; } payloads[] = {
+    {"steam_api.dll","0774aef3b2ac88861bae0a2fae7d7773c81b1a4203a6f37e9903cbd3232456ee",{"5fad9bfc8331c84a22af5631dff2656d78319a6746633e5b5bda1ca4cbc15d29","1260113ec622176e563bda3b077570008b1d9a1e086b9bc9fecdc86e4e51a2b3","916e26cb3786d2a3f74b36ae31f6e5997ae227fa6120e33b5f57c1cf3e95326c","9f142b8b5d915026907231635f3e9495fdbbcad139df967ac67ac0f1de1dbbb6","6c07b437415e6a36ef28a0b5a0b738469071b527a848e6fd9ae852d92daa0436","8de20d1249db83aca4236ce9b1ee685e7507b50d8f5b934125bd07e3039cd648","e5aa414897739634065da8f88595cb32543b95eafe62b508fa42c646ba0b8abe","d9aec7f1d5452d142ba1a6eb9ffa709f2e53caa93c0e8ede5ecc562d7a24f9f7","8e9087f2156aa7397e70b12cf87204123e72b4d18448e77e06dacaa3d7b49331","bc87cd5f712fc8d65ff06e69ac26ce450aec6daa435f2894934fbc5630bad155"},599040,0x14c},
+    {"steam_api64.dll","75a98ce6cbd95a242b5c359d84a2e3054183076738218408e0952080994bae03",{"c3d031c2adb5b74fad02b32558a45e7cb9812536a7f4b0028e5bb305e59de301","b719a02db353c40c69f46bb6969be0b01f4c2aeba254eb93e5af5cb2772b9703","a1f26412e273d4a8f0c151b149f14b5f9a9847693c80a9666d1cb18761cd9bf0","f45dc3813465b69fec33b4a02ace851cfa3c10d2a399ec73f10c30857768c109","0564402e82e2844afb7fcc7a2dd8cde67226415207ded7a2a98401e37ef63467","667ff936d43d858d8690f0192dd8583be1a02b7fae152efa612f796e2db12ef7","02b2f2c7ac99b2ef2cbc6601882f43faefeb2812dd02b0004c5dc4ec5fb56197","e1c6aff3f88086fda769fe074b514f3ce8e01aa027515fda62d16739cd5a6fb7","dc061d912d5ce3933793002a2cd2e2391329768a3887eda724756f9e22a442e0","0503fc69e9ea089a59544b2279927215d5e15f0f9cdbb5988b41d76b7a323623","fa96bd051b9c74ebb753f786309dbbfb3a9e7c9236ad430bbc8869eb3f1e7010","d7bbb6abee6796742267cff9ed515b548864347e3700c60f8c337082c526c02e","a246cee2c9119ff901ed195e421470cdf3f14fc277ebc506aca8754444be8d6f"},602624,0x8664}
 };
 static int previous_payload(unsigned index,const char *hash) {
-    for(unsigned i=0;i<9;++i)if(!strcmp(hash,payloads[index].previous_hashes[i]))return 1;
+    for(unsigned i=0;i<sizeof(payloads[index].previous_hashes)/sizeof(payloads[index].previous_hashes[0]);++i){
+        const char *previous=payloads[index].previous_hashes[i];
+        if(previous&&!strcmp(hash,previous))return 1;
+    }
     return 0;
 }
 static int join(char out[1024],const char *base,const char *leaf) {
@@ -56,11 +59,13 @@ static int matches(const char *path,unsigned index) {
     return !lstat(path,&s)&&S_ISREG(s.st_mode)&&(size_t)s.st_size==payloads[index].size&&
            hash_file(path,hex)&&!strcmp(hex,payloads[index].hash);
 }
-static unsigned machine(const unsigned char *data,size_t size) {
-    if(size<64||memcmp(data,"MZ",2))return 0;
+static unsigned machine(FILE *file,off_t size) {
+    unsigned char data[64],header[6];
+    if(size<64||fread(data,1,sizeof(data),file)!=sizeof(data)||memcmp(data,"MZ",2))return 0;
     uint32_t pe=(uint32_t)data[60]|(uint32_t)data[61]<<8|(uint32_t)data[62]<<16|(uint32_t)data[63]<<24;
-    if(pe>size-6||memcmp(data+pe,"PE\0\0",4))return 0;
-    return data[pe+4]|(unsigned)data[pe+5]<<8;
+    if(pe>size-6||fseeko(file,pe,SEEK_SET)||fread(header,1,6,file)!=6||
+       memcmp(header,"PE\0\0",4)||fseeko(file,0,SEEK_SET))return 0;
+    return header[4]|(unsigned)header[5]<<8;
 }
 /* The local Steam library is carried inside the application (assets/steamworks,
  * built from assets/steamworks/source) and is put on the card when the one
@@ -103,24 +108,42 @@ static int config(const char *source,const char *destination,uint32_t app,uint64
         {"ugc","STEAMUGC_INTERFACE_VERSION"},{"http","STEAMHTTP_INTERFACE_VERSION"},{"controller","SteamController"},{"inventory","STEAMINVENTORY_INTERFACE_V"},{"music","STEAMMUSIC_INTERFACE_VERSION"},{"musicremote","STEAMMUSICREMOTE_INTERFACE_VERSION"},{"video","STEAMVIDEO_INTERFACE_V"},{"applist","STEAMAPPLIST_INTERFACE_VERSION"},{"htmlsurface","STEAMHTMLSURFACE_INTERFACE_VERSION_"},{"unifiedmessages","STEAMUNIFIEDMESSAGES_INTERFACE_VERSION"},{"gameserverstats","SteamGameServerStats"},{"parentalsettings","STEAMPARENTALSETTINGS_INTERFACE_VERSION"},{"remoteplay","STEAMREMOTEPLAY_INTERFACE_VERSION"}
     };
     struct stat s;unsigned char *data=NULL;FILE *f=NULL,*out=NULL;char temp[1100];int ok=0;
-    if(!regular(source)||lstat(source,&s)||s.st_size<64||s.st_size>4*1024*1024)return 0;
-    if(!(data=malloc((size_t)s.st_size))||!(f=fopen(source,"rb")))goto done;
-    if(fread(data,1,(size_t)s.st_size,f)!=(size_t)s.st_size||machine(data,(size_t)s.st_size)!=payloads[index].machine)goto done;
+    enum { count=sizeof(versions)/sizeof(*versions), chunk=65536 };
+    size_t lengths[count],overlap=0,carry=0;
+    char chosen[count][4]={{0}};
+    if(!regular(source)||lstat(source,&s)||!(f=fopen(source,"rb")))return 0;
+    if(machine(f,s.st_size)!=payloads[index].machine)goto done;
+    for(size_t v=0;v<count;++v){
+        lengths[v]=strlen(versions[v].prefix);
+        if(lengths[v]+3>overlap)overlap=lengths[v]+3;
+    }
+    /* Retain every possible partial prefix + three digits until the NUL is available. */
+    if(!(data=malloc(chunk+overlap)))goto done;
+    for(off_t remaining=s.st_size;remaining>0;){
+        size_t n=remaining>chunk?chunk:(size_t)remaining;
+        if(fread(data+carry,1,n,f)!=n)goto done;
+        remaining-=n;
+        size_t total=carry+n,scan=remaining?total-overlap:total;
+        for(size_t i=0;i<scan;++i){
+            if(data[i]!='S')continue; /* All Steam interface names start with S. */
+            for(size_t v=0;v<count;++v){
+                size_t len=lengths[v];
+                if(total-i<len+4||memcmp(data+i,versions[v].prefix,len))continue;
+                const unsigned char *p=data+i+len;
+                if(p[0]<'0'||p[0]>'9'||p[1]<'0'||p[1]>'9'||p[2]<'0'||p[2]>'9'||p[3])continue;
+                if(memcmp(p,chosen[v],3)>0)memcpy(chosen[v],p,4);
+            }
+        }
+        carry=total-scan;
+        memmove(data,data+scan,carry);
+    }
     snprintf(temp,sizeof(temp),"%s.part",destination);
     if(!directories(temp)||kind(temp)<0)goto done;
     if(!(out=fopen(temp,"wb")))goto done;
     if(fprintf(out,"[autorun]\napp_id=%u\nsteam_id=%llu\n",app,(unsigned long long)account)<0)goto done;
     if(fprintf(out,"language=%s\nui_language=%s\n",language,nx_system_language().steam)<0)goto done;
-    for(size_t v=0;v<sizeof(versions)/sizeof(*versions);++v){
-        size_t prefix=strlen(versions[v].prefix);char chosen[128]="";
-        for(size_t i=0;i+prefix+4<=(size_t)s.st_size;++i){
-            if(memcmp(data+i,versions[v].prefix,prefix))continue;
-            const unsigned char *p=data+i+prefix;
-            if(p[0]<'0'||p[0]>'9'||p[1]<'0'||p[1]>'9'||p[2]<'0'||p[2]>'9'||p[3])continue;
-            if(!chosen[0]||strcmp((const char*)data+i,chosen)>0)snprintf(chosen,sizeof(chosen),"%s",data+i);
-        }
-        if(chosen[0]&&fprintf(out,"%s=%s\n",versions[v].key,chosen)<0)goto done;
-    }
+    for(size_t v=0;v<count;++v)
+        if(chosen[v][0]&&fprintf(out,"%s=%s%s\n",versions[v].key,versions[v].prefix,chosen[v])<0)goto done;
     if(fflush(out)||fsync(fileno(out)))goto done;
     if(fclose(out)){out=NULL;goto done;}out=NULL;
     ok=steam_file_replace(temp,destination);
@@ -213,25 +236,32 @@ int steam_local_restore_original(const char *executable, unsigned executable_mac
     if (strcmp(hash, payloads[index].hash) && !previous_payload(index, hash)) return STEAM_LOCAL_NONE;
 
     snprintf(backup, sizeof(backup), "%s.autorun-original", target);
-    if (lstat(backup, &info) || !S_ISREG(info.st_mode) || info.st_size < 64 || info.st_size > 4 * 1024 * 1024)
+    if (lstat(backup, &info) || !S_ISREG(info.st_mode) || info.st_size < 64)
         return STEAM_LOCAL_CONFLICT;
     if (!hash_file(backup, hash)) return STEAM_LOCAL_IO;
     if (!strcmp(hash, payloads[index].hash) || previous_payload(index, hash)) return STEAM_LOCAL_CONFLICT;
-    if (!(data = malloc(info.st_size))) return STEAM_LOCAL_IO;
     file = fopen(backup, "rb");
-    ok = file && fread(data, 1, info.st_size, file) == (size_t)info.st_size;
-    if (file) fclose(file);
-    if (!ok || machine(data, info.st_size) != executable_machine)
+    if (!file) return STEAM_LOCAL_IO;
+    if (machine(file, info.st_size) != executable_machine)
     {
-        free(data);
+        fclose(file);
         return STEAM_LOCAL_CONFLICT;
     }
 
     snprintf(temporary, sizeof(temporary), "%s.corkdeck-original-part", target);
-    file = fopen(temporary, "wbx");
-    if (!file) { free(data); return STEAM_LOCAL_IO; }
-    ok = fwrite(data, 1, info.st_size, file) == (size_t)info.st_size && !fflush(file) && !fsync(fileno(file));
-    if (fclose(file)) ok = 0;
+    enum { chunk = 65536 };
+    if (!(data = malloc(chunk))) { fclose(file); return STEAM_LOCAL_IO; }
+    FILE *out = fopen(temporary, "wbx");
+    if (!out) { fclose(file); free(data); return STEAM_LOCAL_IO; }
+    ok = 1;
+    for (off_t left = info.st_size; left > 0; )
+    {
+        size_t n = left > chunk ? chunk : (size_t)left;
+        if (fread(data, 1, n, file) != n || fwrite(data, 1, n, out) != n) { ok = 0; break; }
+        left -= n;
+    }
+    if (fclose(file) || fflush(out) || fsync(fileno(out))) ok = 0;
+    if (fclose(out)) ok = 0;
     free(data);
     if (ok) ok = hash_file(temporary, copied) && !strcmp(hash, copied) && steam_file_replace(temporary, target);
     if (!ok) { unlink(temporary); return STEAM_LOCAL_IO; }
@@ -334,6 +364,9 @@ unsigned steam_install_app_id(const char *executable) {
     fclose(f);
     return registered?(unsigned)app:0;
 }
+#ifdef __SWITCH2__
+#include "steam_engine_library.h"
+#endif
 int steam_legacy_prepare(const char *root,const char *executable,unsigned arch,
                          struct steam_legacy_context *context) {
     static const char steam_hash[]=STEAM_LEGACY_DLL_SHA256;

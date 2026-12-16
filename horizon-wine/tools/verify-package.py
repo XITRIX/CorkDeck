@@ -18,6 +18,7 @@ root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument("stage", type=Path)
 parser.add_argument("--dlls", type=Path, default=root / "horizon-dlls/switch/wine")
+parser.add_argument("--switch2", action="store_true", help="verify the kaiHEN package")
 args = parser.parse_args()
 stage, dlls = args.stage.resolve(), args.dlls.resolve()
 readobj = Path(os.environ.get("WINE_NX_LLVM_MINGW",
@@ -62,10 +63,13 @@ syswow64 = {p.name.lower() for p in (dlls / "drive_c/windows/syswow64").iterdir(
 setups = {
     # What the runtime runs before the first program on a card.
     "drive_c/windows/autorun-setup.exe": ("OleInitialize", "LoadLibraryExW", "RegSetValueExW", "NtDisplayString"),
-    "drive_c/WarCraft III Setup/war3-setup.exe": ("RegSetValueExW", "RegDeleteValueW", "NtDisplayString"),
-    "drive_c/The Sims 2 Setup/sims2-setup.exe": ("RegSetValueExW", "NtDisplayString"),
-    "drive_c/Guitar Hero III/gh3-setup.exe": ("RegSetValueExW", "NtDisplayString"),
 }
+if not args.switch2:
+    setups.update({
+        "drive_c/WarCraft III Setup/war3-setup.exe": ("RegSetValueExW", "RegDeleteValueW", "NtDisplayString"),
+        "drive_c/The Sims 2 Setup/sims2-setup.exe": ("RegSetValueExW", "NtDisplayString"),
+        "drive_c/Guitar Hero III/gh3-setup.exe": ("RegSetValueExW", "NtDisplayString"),
+    })
 for path, symbols in setups.items():
     info = inspect(stage / path, "--coff-imports")
     assert "Arch: i386\n" in info and "Type: HIGHLOW" in inspect(stage / path, "--coff-basereloc"), path
@@ -77,10 +81,24 @@ for path, symbols in setups.items():
 assert {"quartz.dll", "devenum.dll", "msacm32.dll", "ddraw.dll", "dsound.dll", "d3d9.dll"} <= syswow64
 for name in ("l3codeca.acm", "msacm32.drv"):
     assert card(f"drive_c/windows/syswow64/{name}").is_file(), f"{name} is not in the DLL repository"
+
+nro = (stage / "wine-nx-runtime.nro").read_bytes()
+assert nro[16:20] == b"NRO0"
+assert (stage / "share/wine/nls/locale.nls").exists()
+for folder in ("drive_c/windows/fonts", "share/wine/fonts"):
+    assert list((stage / folder).glob("*.ttf")), folder
+
+if args.switch2:
+    assert b"[INIT] OunceVK OpenGL and Vulkan" in nro
+    assert b"loader-stock.kip" not in nro and b"mesosphere.bin" not in nro
+    for folder in ("config", "target.txt", "atmosphere", "bootloader"):
+        assert not (stage / folder).exists(), folder
+    print("CorkDeck Switch 2 package: NRO, Wine resources, setup program and DLL interfaces passed")
+    raise SystemExit(0)
+
 for folder in ("drive_c/WarCraft III", "drive_c/The Sims 2"):
     assert (stage / folder).is_dir(), f"{folder} is where the player copies the game"
 
-assert (stage / "wine-nx-runtime.nro").read_bytes()[16:20] == b"NRO0"
 target = (stage / "target.txt").read_text().strip()
 assert target.startswith("sdmc:/switch/wine/drive_c/") and (stage / target[len("sdmc:/switch/wine/"):]).is_file(), \
     f"target.txt names {target}, which the package does not hold"
@@ -92,7 +110,4 @@ assert settings["windows-through-opengl"] is True and settings["core-balancing"]
 assert (stage / "config/keys.txt").exists()
 for gone in ("run-entry.txt", "verbose.txt", "profile.txt", "framebuffer.txt", "no-balance.txt", "keys.txt"):
     assert not (stage / gone).exists(), f"{gone} is a setting now, not a file"
-assert (stage / "share/wine/nls/locale.nls").exists()
-for folder in ("drive_c/windows/fonts", "share/wine/fonts"):
-    assert list((stage / folder).glob("*.ttf")), folder
 print("Autorun package: no modules of its own, setups and CPU exports against the DLL repository, NRO and settings passed")

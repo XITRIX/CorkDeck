@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source-extracted read-only local primary identity, not Steam authentication."""
+"""Test the local process token and its guest access masks."""
 from pathlib import Path
 import os, subprocess, tempfile
 root=Path(__file__).resolve().parents[2]
@@ -9,9 +9,11 @@ def function(text,signature):
   depth+=(text[end]=='{')-(text[end]=='}');end+=1
  return text[start:end]+'\n'
 code=function((root/'dlls/ntdll/unix/horizon.c').read_text(),
-              'static unsigned int horizon_token_read_access(')
+              'static unsigned int horizon_token_map_access(')
+code+=function((root/'dlls/ntdll/unix/horizon.c').read_text(), 'static unsigned int horizon_mapped_access(')
 code+=function((root/'dlls/ntdll/unix/horizon.c').read_text(),
-               'static unsigned int horizon_server_duplicate_object_handle(')
+               'static unsigned int horizon_server_duplicate_object_handle_locked(')
+code=function((root/'dlls/ntdll/unix/horizon.c').read_text(), 'static unsigned int horizon_link_read_access(')+code
 code+=(root/'dlls/ntdll/unix/horizon_security_server.h').read_text()
 code+=function((root/'dlls/ntdll/unix/horizon_registry_server.h').read_text(),
                'static int horizon_server_handle_registry_user(')
@@ -23,6 +25,7 @@ fixture=r'''
 #include <stdlib.h>
 #include <string.h>
 #include "wine/server_protocol.h"
+#define __SWITCH2__ 1
 #define HORIZON_STATUS_SUCCESS 0u
 #define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
 #define HORIZON_STATUS_INVALID_PARAMETER 0xc000000du
@@ -33,13 +36,16 @@ fixture=r'''
 #define HORIZON_STATUS_NOT_IMPLEMENTED 0xc0000002u
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define HORIZON_CURRENT_THREAD_HANDLE 0xfffffffeu
+#define HORIZON_SERVER_OBJECT_EVENT 5
+#define HORIZON_SERVER_OBJECT_MUTEX 6
+#define HORIZON_SERVER_OBJECT_SEMAPHORE 7
+#define HORIZON_SERVER_OBJECT_TIMER 8
 #define HORIZON_SERVER_OBJECT_PROCESS 1
 #define HORIZON_SERVER_OBJECT_THREAD 2
 #define HORIZON_SERVER_OBJECT_TOKEN 3
+#define HORIZON_SERVER_OBJECT_SYMLINK 4
 #define HORIZON_THREAD_ALL_ACCESS 0x1fffffu
 #define HORIZON_PROCESS_ALL_ACCESS 0x1fffffu
-struct horizon_server_request_header { int req; unsigned request_size,reply_size; };
-struct horizon_server_reply_header { unsigned error,reply_size; };
 struct horizon_server_object { int type; unsigned refs; };
 struct horizon_server_connection { int reply_fd;struct horizon_server_object *thread; };
 struct horizon_server_handle_entry { unsigned handle,access;struct horizon_server_object *object; };
@@ -55,13 +61,16 @@ static struct horizon_server_handle_entry *horizon_server_find_handle_locked(uns
  return handle && handle<=next_handle?entries[handle-1]:NULL;
 }
 static unsigned horizon_server_alloc_handle(void) { assert(next_handle<64);return ++next_handle; }
-static void horizon_server_link_handle_locked(struct horizon_server_handle_entry *entry) { entries[entry->handle-1]=entry; }
+static int horizon_server_link_handle_locked(struct horizon_server_handle_entry *entry) {
+ entry->handle=horizon_server_alloc_handle(); entry->object->refs++;
+ entries[entry->handle-1]=entry; return 1;
+}
 static unsigned horizon_thread_map_access(unsigned access) { return access; }
 static unsigned horizon_process_map_access(unsigned access) { return access; }
 static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(struct horizon_server_object *object) {
  if(fail_alloc)return NULL;
  struct horizon_server_handle_entry *entry=calloc(1,sizeof(*entry));assert(entry);
- entry->handle=horizon_server_alloc_handle();entry->object=object;object->refs++;
+ entry->object=object;
  horizon_server_link_handle_locked(entry);return entry;
 }
 static struct horizon_server_handle_entry *horizon_server_create_handle_locked(int type) {
@@ -80,7 +89,7 @@ static int horizon_server_write_reply(int fd,const void *reply,size_t size,const
  memset(reply_buffer,0,sizeof(reply_buffer));memcpy(reply_buffer,reply,size);
  payload_size=length;if(length)memcpy(payload,data,length);return 0;
 }
-static unsigned status(void) { return ((struct horizon_server_reply_header *)reply_buffer)->error; }
+static unsigned status(void) { return ((struct reply_header *)reply_buffer)->error; }
 static unsigned opened(void) { return ((struct open_token_reply *)reply_buffer)->token; }
 _Static_assert(REQ_open_token==221 && REQ_get_token_sid==229,"Wire opcodes changed");
 _Static_assert(offsetof(struct open_token_request,flags)==24,"Token request layout");
@@ -99,10 +108,10 @@ int main(void) {
  assert(entries[first-1]->object==entries[second-1]->object && horizon_primary_token->refs==2);
  assert(entries[second-1]->access==0x20008);
  unsigned duplicate=0;
- assert(!horizon_server_duplicate_object_handle(first,0,2,&duplicate) && duplicate!=first);
+ assert(!horizon_server_duplicate_object_handle_locked(first,0,2,&duplicate) && duplicate!=first);
  assert(entries[duplicate-1]->object==horizon_primary_token && entries[duplicate-1]->access==8);
  close_handle(duplicate);
- assert(horizon_server_duplicate_object_handle(first,0x20,0,&duplicate)==HORIZON_STATUS_ACCESS_DENIED && !duplicate);
+ assert(horizon_server_duplicate_object_handle_locked(first,0x20,0,&duplicate)==HORIZON_STATUS_ACCESS_DENIED && !duplicate);
  assert(horizon_primary_token->refs==2);
  fail_alloc=1;horizon_server_handle_open_token(&connection,(void *)&request);
  assert(status()==HORIZON_STATUS_NO_MEMORY&&!opened()&&horizon_primary_token->refs==2);
@@ -122,6 +131,15 @@ int main(void) {
  query.handle=no_query;horizon_server_handle_registry_user(&connection,(void *)&query);
  assert(status()==HORIZON_STATUS_ACCESS_DENIED);close_handle(no_query);
  request.access=0x20;horizon_server_handle_open_token(&connection,(void *)&request);
+ unsigned adjust=opened();assert(!status() && entries[adjust-1]->access==0x20);
+ query.handle=adjust;horizon_server_handle_registry_user(&connection,(void *)&query);
+ assert(status()==HORIZON_STATUS_ACCESS_DENIED);
+ assert(horizon_server_duplicate_object_handle_locked(adjust,8,0,&duplicate)==HORIZON_STATUS_ACCESS_DENIED && !duplicate);
+ assert(!horizon_server_duplicate_object_handle_locked(adjust,0,2,&duplicate) && entries[duplicate-1]->access==0x20);
+ close_handle(duplicate);close_handle(adjust);
+ request.access=0x28;horizon_server_handle_open_token(&connection,(void *)&request);
+ assert(!status() && entries[opened()-1]->access==0x28);close_handle(opened());
+ request.access=0x24;horizon_server_handle_open_token(&connection,(void *)&request);
  assert(status()==HORIZON_STATUS_ACCESS_DENIED&&!opened());
  request.access=8;request.attributes=1;horizon_server_handle_open_token(&connection,(void *)&request);
  assert(status()==HORIZON_STATUS_INVALID_PARAMETER);request.attributes=0;
@@ -146,12 +164,12 @@ int main(void) {
  assert(status()==HORIZON_STATUS_NO_MEMORY&&!opened()&&!horizon_primary_token);
  fail_alloc=0;request.access=0x02000000u;
  horizon_server_handle_open_token(&connection,(void *)&request);assert(!status());
- unsigned last=opened();assert(entries[last-1]->access==0x20008);close_handle(last);
+ unsigned last=opened();assert(entries[last-1]->access==0x20028);close_handle(last);
  assert(!live_objects);
  puts("Local primary identity: ordinary handles, query rights, SID size negotiation, shared object lifetime, invalid targets, no impersonation/mutation and allocation failure passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='horizon-security-') as folder:
  path=Path(folder);(path/'test.c').write_text(fixture+code+tests)
- subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-fsanitize=address,undefined','-no-pie','-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(path/'test.c'),'-pthread','-o',str(path/'test')],check=True)
+ subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-fsanitize=address,undefined',*(['-no-pie'] if os.uname().sysname != 'Darwin' else []),'-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(path/'test.c'),'-pthread','-o',str(path/'test')],check=True)
  subprocess.run([str(path/'test')],check=True)

@@ -100,6 +100,8 @@ static int fake_statvfs( const char *path, struct statvfs *buf )
     return 0;
 }
 
+/* Exercise the Horizon query even on a macOS host. */
+#undef __APPLE__
 #define stat(path, st) fake_stat( path, st )
 #define statvfs(path, buf) fake_statvfs( path, buf )
 #define free(ptr) (names_out--, free( ptr ))

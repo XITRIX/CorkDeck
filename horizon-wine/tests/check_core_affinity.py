@@ -73,13 +73,37 @@ globals_ = r'''
 static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int four_cores_enabled;
+#ifdef __SWITCH2__
+u64 wine_nx_process_cores;
+Result wine_nx_process_cores_rc;
+#endif
 static __thread int affinity_fixed;
-static int worker_policy;
+static int worker_policy, shared_app_cores;
 unsigned int wine_nx_application_core_mask = 7;
 '''
 test = r'''
 int main(void) {
     assert(!wine_nx_four_cores_available());
+#ifdef __SWITCH2__
+    allowed_cores = 0x3f;
+    wine_nx_thread_configure_cores(1);
+    assert(wine_nx_process_cores == 0x3f && !four_cores_enabled);
+    assert(strstr(log_line, "allowed=6 ") && strstr(log_line, "priority63=0"));
+    wine_nx_thread_configure_policy(4);
+    assert(wine_nx_application_core_mask == 63 && wine_nx_thread_distributed_hints());
+    assert(!worker_policy && !svcSetThreadCoreMask(10, 5, 0xff) && current_mask == 63);
+    assert(current_priority == 59);
+    wine_nx_thread_configure_policy(0);
+    assert(wine_nx_application_core_mask == 7 && !wine_nx_thread_distributed_hints());
+    assert(!svcSetThreadCoreMask(10, 5, 0x3f) && current_core == -1 && current_mask == 7);
+    allowed_cores = 15;
+    wine_nx_thread_configure_policy(4);
+    assert(wine_nx_application_core_mask == 7 && !wine_nx_thread_distributed_hints());
+    fail_info = 1;
+    wine_nx_thread_configure_cores(1);
+    assert(!wine_nx_process_cores && wine_nx_process_cores_rc && strstr(log_line, "allowed=-1 "));
+    fail_info = 0;
+#endif
     allowed_cores = 15;
     assert(!wine_nx_four_cores_available());
     priorities = UINT64_MAX;
@@ -152,16 +176,24 @@ int main(void) {
     wine_nx_thread_configure_cores(0);
     wine_nx_thread_configure_policy(4);
     assert(!wine_nx_thread_distributed_hints() && wine_nx_application_core_mask == 7);
+    assert(wine_nx_thread_share_app_cores());
+    assert(wine_nx_thread_distributed_hints() && wine_nx_application_core_mask == 7);
+    assert(!svcSetThreadCoreMask(10, 2, 15) && current_mask == 7 && current_core == 2);
+    wine_nx_thread_configure_policy(0);
+    assert(!wine_nx_thread_distributed_hints());
+    wine_nx_thread_configure_cores(1);
+    assert(!wine_nx_thread_share_app_cores());
     puts("Core affinity: permissions, opt-in, workers, native defaults, rollback, rename, explicit affinity, slot reuse and worker policy passed");
 }
 '''
 functions = "".join(definition(name) for name in (
-    "wine_nx_thread_distributed_hints", "__wrap_svcSetThreadCoreMask", "wine_nx_thread_configure_policy",
+    "wine_nx_thread_share_app_cores", "wine_nx_thread_distributed_hints", "__wrap_svcSetThreadCoreMask", "wine_nx_thread_configure_policy",
     "wine_nx_four_cores_available", "wine_nx_thread_configure_cores", "offload_thread_locked",
     "restore_thread_locked", "wine_nx_thread_set_name", "wine_nx_thread_set_affinity", "wine_nx_thread_register"))
 with tempfile.TemporaryDirectory(prefix="wine-nx-cores-") as tmp:
     c, exe = Path(tmp) / "test.c", Path(tmp) / "test"
     c.write_text(fixture + definition("nx_prof_thread", True) + globals_ + functions + test)
-    subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
-                    "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True, timeout=15)
+    for platform in ([], ["-D__SWITCH2__"]):
+        subprocess.run(["clang", *platform, "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=address,undefined",
+                        "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True, timeout=15)

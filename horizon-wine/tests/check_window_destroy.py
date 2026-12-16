@@ -20,14 +20,17 @@ fixture = r'''
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_INVALID_HANDLE 6
 struct horizon_server_connection { unsigned int pid, tid; int reply_fd; };
-struct horizon_destroy_window_request { unsigned int handle; };
-struct horizon_window_property { struct horizon_window_property *next; };
+struct destroy_window_request { unsigned int handle; };
+struct horizon_window_property { struct horizon_window_property *next; unsigned atom; };
+static unsigned releases;
+static void horizon_release_user_atom(unsigned atom) { assert(atom == 0xc123); ++releases; }
 struct horizon_user_window {
     unsigned int handle, pid, tid;
     struct horizon_window_property *properties;
     void *text, *win_region;
     struct horizon_user_window *next;
 };
+typedef struct horizon_input_shm input_shm_t;
 struct horizon_input_shm { unsigned int active, focus, capture, menu_owner, move_size, caret; };
 static struct horizon_user_window *horizon_windows;
 static struct horizon_input_shm input;
@@ -69,6 +72,7 @@ static void add(unsigned int handle, unsigned int pid, unsigned int tid)
     window->win_region = malloc(16);
     window->properties = calloc(1, sizeof(*window->properties));
     assert(window->text && window->win_region && window->properties);
+    window->properties->atom = 0xc123;
     window->next = horizon_windows;
     horizon_windows = window;
 }
@@ -76,7 +80,7 @@ static void add(unsigned int handle, unsigned int pid, unsigned int tid)
 static int destroy(unsigned int pid, unsigned int tid, unsigned int handle)
 {
     struct horizon_server_connection connection = {pid, tid, 0};
-    struct horizon_destroy_window_request request = {handle};
+    struct destroy_window_request request = {handle};
     unsigned int before = refreshed;
     int result = horizon_server_handle_destroy_window(&connection, (const unsigned char *)&request);
     assert(refreshed == before + 1);
@@ -93,13 +97,13 @@ int main(void)
 
     for (unsigned int count = 1; count <= 8; count++)
     {
-        ndropped = 0;
+        ndropped = releases = 0;
         for (unsigned int i = 1; i <= count; i++) add(i, 1, 44);
         assert(!destroy(1, 44, 0));
-        assert(!horizon_windows && ndropped == count);
+        assert(!horizon_windows && ndropped == count && releases == count);
     }
 
-    ndropped = 0;
+    ndropped = releases = 0;
     add(100, 0, 0);  /* desktop */
     add(101, 1, 4);  /* main game window */
     add(102, 1, 44);
@@ -128,7 +132,7 @@ int main(void)
     assert(horizon_windows->handle == 100 && !horizon_windows->next);
     assert(destroy(1, 4, 105) == HORIZON_STATUS_INVALID_HANDLE);
     assert(!destroy(0, 0, 100));
-    assert(!horizon_windows);
+    assert(!horizon_windows && releases == 7);
     puts("PASS: thread cleanup preserves other owners and visits every removed window");
     return 0;
 }

@@ -22,12 +22,12 @@ defines = '\n'.join(re.findall(r'^#define HORIZON_WM_\w+ .*$', horizon, re.M))
 fixture = r'''
 #include <assert.h>
 #include <stdio.h>
-struct horizon_get_message_request { unsigned int get_first, get_last; };
+struct get_message_request { unsigned int get_first, get_last; };
 struct horizon_input_message { unsigned int msg; };
 '''
 tests = r'''
 static int matches(unsigned int queued, unsigned int first, unsigned int last) {
-    struct horizon_get_message_request request = {first, last};
+    struct get_message_request request = {first, last};
     struct horizon_input_message message = {queued};
     return horizon_server_mouse_message_matches(&request, &message);
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import os
+import sys
 import subprocess
 import tempfile
 
@@ -65,7 +66,7 @@ int main() {
   using namespace FEXCore::Allocator;
   assert(HorizonInitialize() && HorizonAttachThread());
   assert(!HorizonFreeJit(nullptr));
-  int plain;
+  int plain = 0;
   assert(HorizonWritableAddress(&plain) == &plain);
   std::vector<void*> buffers;
   for (unsigned i = 0; i < 96; ++i) {
@@ -132,7 +133,8 @@ with tempfile.TemporaryDirectory(prefix='fex-jit-bridge-') as directory:
     cc = os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang')
     cxx = os.environ.get('WINE_NX_HOST_CXX', '/usr/bin/clang++')
     flags = ['-g', '-O1', '-pthread', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
-    subprocess.run([cc, *flags, '-c', str(horizon_wine / 'source/fex_jit.c'), '-o', str(path / 'jit.o')], check=True)
+    alias_flags = ['-DWINE_NX_TEST_DATA_ALIASES'] if sys.platform == 'darwin' else []
+    subprocess.run([cc, *flags, *alias_flags, '-c', str(horizon_wine / 'source/fex_jit.c'), '-o', str(path / 'jit.o')], check=True)
     subprocess.run([cxx, '-std=c++20', *flags, '-I', str(horizon_wine / 'fex'), '-I', str(horizon_wine / 'source'),
                     str(path / 'bridge.cpp'), str(path / 'jit.o'), '-o', str(path / 'bridge')], check=True)
     subprocess.run([str(path / 'bridge')], check=True)

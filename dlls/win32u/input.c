@@ -2115,6 +2115,10 @@ static void maybe_show_software_keyboard( HWND hwnd )
 {
     if (!(&wine_nx_swkbd_auto_enabled) || !wine_nx_swkbd_auto_enabled) return;
     if (!is_text_entry_window( hwnd )) return;
+#ifdef __SWITCH2__
+    /* Message dialogs can focus a selectable, read-only edit control. */
+    if (get_window_long( hwnd, GWL_STYLE ) & ES_READONLY) return;
+#endif
     NtUserShowSoftwareKeyboard( hwnd );
 }
 

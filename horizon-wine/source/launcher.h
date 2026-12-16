@@ -40,6 +40,7 @@ struct wine_nx_launcher_options
     unsigned int (*install_forwarder)( const char **step );
     unsigned int (*install_game_forwarder)( const struct wine_nx_forwarder *request, const char **step );
     const char *launch_error;
+    const char *guest_memory_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */
     int verbose;
@@ -47,6 +48,10 @@ struct wine_nx_launcher_options
     int framebuffer;
     int reopen_launcher;  /* come back here when a program ends, rather than to the menu */
     int dxvk_on_add;      /* a game added to the library starts with DXVK enabled */
+#ifdef __SWITCH2__
+    const char *(*retry_guest_memory)(void);
+    unsigned (*unlock_engine)(const char *exe,const char *pass);
+#endif
     int swkbd_auto;       /* the on-screen keyboard opens when a text field takes focus */
 };
 

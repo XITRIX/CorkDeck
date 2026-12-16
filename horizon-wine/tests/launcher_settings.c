@@ -70,7 +70,7 @@ static void test_settings( const char *dir )
 
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync && settings.fex && settings.four_cores &&
+    assert( settings.fast_sync == LAUNCHER_DEFAULT_FAST_SYNC && settings.fex && settings.four_cores &&
             settings.d3d == LAUNCHER_D3D_DXVK );
     load_text( &kv, "four-cores=0\n" );
     launcher_settings_read( &kv, &settings );
@@ -100,10 +100,13 @@ static void test_settings( const char *dir )
     launcher_settings_read( &kv, &back );
     assert( back.fast_sync );
     settings.fast_sync = 0;
-    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "sync=" ) );
+    assert( launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.fast_sync );
+    assert( !!strstr( kv.text, "sync=standard" ) == LAUNCHER_DEFAULT_FAST_SYNC );
     load_text( &kv, "sync=fsync\n" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync );
+    assert( settings.fast_sync == LAUNCHER_DEFAULT_FAST_SYNC );
 
     assert( launcher_settings_path( "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.EXE", path, sizeof(path) ) );
     assert( !strcmp( path, "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.wine-nx.txt" ) );
@@ -168,10 +171,16 @@ static void test_settings( const char *dir )
     settings.dxvk_hud = 0;
     assert( LAUNCHER_FRAME_LIMIT_COUNT == 8 );
     assert( launcher_dxvk_config( &settings, config, sizeof(config) ) );
+    assert( !strstr( config, "dxgi.maxFrameLatency" ) );
+#ifdef __SWITCH2__
+    assert( strstr( config, "dxvk.enableDescriptorUpdateTemplates = True\n" ) );
+#else
+    assert( !strstr( config, "dxvk.enableDescriptorUpdateTemplates" ) );
+#endif
     /* A game's own dxvk.conf follows, so its lines win; one without a final
      * newline gets one, and one that does not fit is refused whole. */
     {
-        char with_game[256];
+        char with_game[512];
         static const char game[] = "d3d9.maxAvailableMemory = 512";
 
         assert( launcher_dxvk_config( &settings, with_game, sizeof(with_game) ) );
@@ -217,6 +226,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
     settings.own_controls = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     strcpy( settings.title, "Need for Speed" );
@@ -236,6 +246,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = settings.own_controls = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
@@ -268,6 +279,18 @@ int main(void)
     test_get();
     test_set();
     test_settings( dir );
+    {
+        const char *exe = "sdmc:/switch/Other Port/Game/Game.exe";
+        struct launcher_kv kv = {0};
+        char local[512], path[512];
+        assert( !launcher_is_local_game( dir, exe ) );
+        assert( launcher_profile_path( dir, exe, 1, local, sizeof(local) ) );
+        assert( launcher_kv_set( &kv, "steam-engine", "off" ) && launcher_kv_save( &kv, local ) );
+        assert( launcher_is_local_game( dir, "SDMC:/SWITCH/Other Port/Game/GAME.EXE" ) );
+        assert( launcher_program_settings_path( dir, exe, path, sizeof(path) ) && !strcmp( local, path ) );
+        assert( !launcher_steam_engine_choice( dir, exe ) );
+        assert( !launcher_is_local_game( dir, "sdmc:/switch/Other Port/Game/Other.exe" ) );
+    }
     snprintf( command, sizeof(command), "rm -rf '%s'", dir );
     system( command );
     printf( "launcher_settings: all tests passed\n" );

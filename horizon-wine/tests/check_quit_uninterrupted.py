@@ -67,3 +67,47 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-pthread',
                     '-D__SWITCH__', str(source), '-o', str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
+
+# A helper not in the program registry must not satisfy the barrier.
+profile = (root / 'horizon-wine/source/thread_profile.c').read_text()
+start = profile.index('void wine_nx_thread_parked( int parked )')
+end = profile.index('unsigned int wine_nx_threads_program( void )', start)
+barrier = r'''
+#include <assert.h>
+#include <pthread.h>
+typedef unsigned int Handle;
+#define NX_PROF_MAX_THREADS 5
+static Handle current;
+static Handle threadGetCurHandle(void) { return current; }
+static pthread_mutex_t registry_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct { Handle handle; char kind; int parked; } registry[] = {
+    {1,'w',0}, {2,'w',0}, {3,'s',0}, {4,'c',0}, {0,0,0}
+};
+''' + profile[start:end] + r'''
+int main(void)
+{
+    unsigned total = 0;
+    current = 2; wine_nx_thread_parked(1);
+    current = 4; wine_nx_thread_parked(1);
+    current = 5; wine_nx_thread_parked(1);
+    current = 1;
+    assert(wine_nx_threads_parked(&total) == 1 && total == 2);
+    current = 3; wine_nx_thread_parked(1);
+    current = 1;
+    assert(wine_nx_threads_parked(&total) == 2 && total == 2);
+    pthread_mutex_lock(&registry_mutex);
+    assert(wine_nx_threads_parked(&total) == -1);
+    pthread_mutex_unlock(&registry_mutex);
+    current = 2; wine_nx_thread_parked(0);
+    current = 1;
+    assert(wine_nx_threads_parked(&total) == 1 && total == 2);
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / 'barrier.c'
+    executable = Path(tmp) / 'barrier'
+    source.write_text(barrier)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    str(source), '-o', str(executable)], check=True)
+    subprocess.run([str(executable)], check=True)
+print('Quit guard and registry parking barrier passed')

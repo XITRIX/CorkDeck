@@ -5,6 +5,7 @@
 #define USE_WS_PREFIX
 #include "winsock2.h"
 #include "../../dlls/ntdll/unix/horizon_nsi.c"
+#include "test_low_memory.h"
 #include "../source/dnsapi_unix.c"
 #include "iphlpapi.h"
 
@@ -231,18 +232,24 @@ static void test_validation(void)
         assert(!output && !size);
     }
     {
+#ifdef __APPLE__
+        BYTE *low=test_low_memory;
+#else
         BYTE *low=mmap((void *)0x10000000,65536,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
+        assert(low!=MAP_FAILED && (uintptr_t)low+65536<UINT32_MAX);
+#endif
         struct { USHORT family; ULONG addrs,len; } params;
         struct { ULONG list,len; } search;
-        assert(low!=MAP_FAILED && (uintptr_t)low+65536<UINT32_MAX);
-        params.family=WS_AF_INET; params.addrs=(uintptr_t)low; params.len=(uintptr_t)(low+4096);
+        params.family=WS_AF_INET; params.addrs=PtrToUlong(low); params.len=PtrToUlong(low+4096);
         *(DWORD *)(low+4096)=4096;
         assert(!wine_nx_dnsapi_wow64_unix_funcs[1](&params));
         assert(((DNS_ADDR_ARRAY *)low)->AddrCount==1);
-        search.list=(uintptr_t)low; search.len=params.len;
+        search.list=PtrToUlong(low); search.len=params.len;
         assert(!wine_nx_dnsapi_wow64_unix_funcs[0](&search));
         assert(!*(WCHAR *)low && *(DWORD *)(low+4096)==sizeof(WCHAR));
+#ifndef __APPLE__
         munmap(low,65536);
+#endif
     }
     puts("NSI: padding-independent lookup, malformed requests and 32-bit DNS marshalling passed");
 }

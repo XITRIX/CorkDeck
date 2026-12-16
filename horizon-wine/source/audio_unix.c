@@ -18,9 +18,14 @@
 #define NX_RATE 48000
 #define NX_CHUNK 480
 /* Buffers held by audout at once: the cushion that covers scheduling delays,
- * NX_BUFFERS * NX_CHUNK frames (40 ms) between the mixer and silence. Two of
+ * NX_BUFFERS * NX_CHUNK frames between the mixer and silence. Two of
  * them (20 ms) broke up when a frame of the game overran its slice. */
+#ifdef __SWITCH2__
+/* Two extra periods of headroom while workers translate new blocks. */
+#define NX_BUFFERS 6
+#else
 #define NX_BUFFERS 4
+#endif
 #define NX_MAX_CHANNELS 8
 struct nx_audio_stream
 {
@@ -240,6 +245,13 @@ done:
     return STATUS_SUCCESS;
 }
 unsigned int wine_nx_audio_underruns;
+#ifdef __SWITCH2__
+/* Written under audio_lock. The health thread reads without blocking audio. */
+unsigned int wine_nx_audio_starves, wine_nx_audio_queued, wine_nx_audio_clips;
+unsigned int wine_nx_audio_invalid, wine_nx_audio_jumps;
+static int previous_pcm[2];
+static BOOL previous_valid;
+#endif
 
 static BOOL nx_any_running(void)
 {
@@ -255,6 +267,10 @@ static void nx_reopen_output(void)
     audoutExit();
     initialized = R_SUCCEEDED(audoutInitialize());
     output_running = FALSE;
+#ifdef __SWITCH2__
+    previous_valid = FALSE;
+    __atomic_store_n(&wine_nx_audio_queued, 0, __ATOMIC_RELAXED);
+#endif
     memset(output_frames, 0, sizeof(output_frames));
     for (s = active; s; s = s->next)
     {
@@ -278,11 +294,18 @@ static void nx_pump(void)
     u32 count;
     unsigned int i, j, frames, pending;
     int mix[NX_CHUNK * 2];
+#ifdef __SWITCH2__
+    BOOL drained = FALSE;
+    unsigned int queued_frames = 0, jumps = 0;
+#endif
     if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count))) goto failed;
     while (count && released)
     {
         for (i = 0; i < NX_BUFFERS; i++) if (released == &output[i])
         {
+#ifdef __SWITCH2__
+            if (output_frames[i]) drained = TRUE;
+#endif
             output_frames[i] = 0;
             for (s = active; s; s = s->next) if (s->frames[i])
             {
@@ -301,10 +324,24 @@ static void nx_pump(void)
     {
         BOOL queued = FALSE;
         for (i = 0; i < NX_BUFFERS; i++) if (output_frames[i]) { queued = TRUE; break; }
-        if (!queued) for (s = active; s; s = s->next)
+        if (!queued)
         {
-            if (s->running && s->played && s->held > s->submitted)
-            { wine_nx_audio_underruns++; break; }
+#ifdef __SWITCH2__
+            /* Count the transition once, even when the producer has no
+             * new samples yet. Repeated polls in silence are not gaps. */
+            if (drained && nx_any_running())
+            {
+                for (s = active; s; s = s->next)
+                    if (s->running && s->held > s->submitted) break;
+                if (s) __atomic_add_fetch(&wine_nx_audio_underruns, 1, __ATOMIC_RELAXED);
+                else __atomic_add_fetch(&wine_nx_audio_starves, 1, __ATOMIC_RELAXED);
+                previous_valid = FALSE;
+            }
+#else
+            for (s = active; s; s = s->next)
+                if (s->running && s->played && s->held > s->submitted)
+                { wine_nx_audio_underruns++; break; }
+#endif
         }
     }
     for (i = 0; i < NX_BUFFERS; i++) if (!output_frames[i])
@@ -346,7 +383,18 @@ static void nx_pump(void)
                 }
             }
         }
-        for (j = 0; j < frames * 2; j++) ((short *)output[i].buffer)[j] = nx_sample(mix[j]);
+        for (j = 0; j < frames * 2; j++)
+        {
+            short sample = nx_sample(mix[j]);
+#ifdef __SWITCH2__
+            /* Measure unusually large same-channel steps, including seams
+             * between packets. Never filter or alter the measured samples. */
+            if (previous_valid && abs(sample - previous_pcm[j & 1]) > 32767) jumps++;
+            previous_pcm[j & 1] = sample;
+            if (j & 1) previous_valid = TRUE;
+#endif
+            ((short *)output[i].buffer)[j] = sample;
+        }
         output[i].data_size = frames * 4;
         armDCacheFlush(output[i].buffer, output[i].data_size);
         if (R_FAILED(audoutAppendAudioOutBuffer(&output[i])))
@@ -357,6 +405,11 @@ static void nx_pump(void)
         output_frames[i] = frames;
         for (s = active; s; s = s->next) s->submitted += s->frames[i];
     }
+#ifdef __SWITCH2__
+    for (i = 0; i < NX_BUFFERS; ++i) queued_frames += output_frames[i];
+    __atomic_store_n(&wine_nx_audio_queued, queued_frames, __ATOMIC_RELAXED);
+    if (jumps) __atomic_add_fetch(&wine_nx_audio_jumps, jumps, __ATOMIC_RELAXED);
+#endif
     return;
 failed:
     for (s = active; s; s = s->next) s->failed = TRUE;
@@ -378,6 +431,11 @@ static void nx_timer_loop(void *args)
             nx_pump();
             for (s = active; s; s = s->next) if (s->running && s->event) NtSetEvent(s->event, NULL);
         }
+#ifdef __SWITCH2__
+        /* Poll faster only when fewer than two device periods remain. */
+        delay.QuadPart = output_running && __atomic_load_n(&wine_nx_audio_queued, __ATOMIC_RELAXED)
+                          < 2 * NX_CHUNK ? -20000 : -50000;
+#endif
         pthread_mutex_unlock(&audio_lock);
         NtDelayExecution(FALSE, &delay);
     }
@@ -535,6 +593,9 @@ static NTSTATUS nx_release_render_buffer(void *args)
             p->result = AUDCLNT_E_BUFFER_TOO_LARGE;
             goto release_done;
         }
+#ifdef __SWITCH2__
+        unsigned int clips = 0, invalid = 0;
+#endif
         for (i = 0; i < out_frames; i++)
         {
             short *dst = (short *)s->ring + ((s->read + s->held + i) % s->capacity) * s->ring_channels;
@@ -549,7 +610,14 @@ static NTSTATUS nx_release_render_buffer(void *args)
                     if (s->source_tag == WAVE_FORMAT_IEEE_FLOAT)
                     {
                         float value; memcpy(&value, src + c * (s->source_bits / 8), sizeof(value));
+#ifdef __SWITCH2__
+                        unsigned int bits;
+                        memcpy(&bits, &value, sizeof(bits));
+                        if ((bits & 0x7f800000u) == 0x7f800000u) { invalid++; value = 0; }
+                        else if (value > 1.0f || value < -1.0f) clips++;
+#else
                         if (value != value) value = 0;
+#endif
                         if (value > 1.0f) value = 1.0f;
                         if (value < -1.0f) value = -1.0f;
                         sample = (int)(value * 32767.0f);
@@ -564,6 +632,10 @@ static NTSTATUS nx_release_render_buffer(void *args)
             }
             else memset(dst, 0, s->ring_channels * sizeof(*dst));
         }
+#ifdef __SWITCH2__
+        if (clips) __atomic_add_fetch(&wine_nx_audio_clips, clips, __ATOMIC_RELAXED);
+        if (invalid) __atomic_add_fetch(&wine_nx_audio_invalid, invalid, __ATOMIC_RELAXED);
+#endif
         s->held += out_frames;
         s->written += p->written_frames;
         s->converted = converted;

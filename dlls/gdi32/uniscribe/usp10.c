@@ -2837,6 +2837,13 @@ HRESULT WINAPI ScriptXtoCP(int iX,
         return S_OK;
     }
 
+    if (!cChars || !cGlyphs)
+    {
+        *piCP = 0;
+        *piTrailing = 0;
+        return S_OK;
+    }
+
     /* Looking for non-reversed clusters in a reversed string */
     if (direction < 0)
     {
@@ -2849,16 +2856,14 @@ HRESULT WINAPI ScriptXtoCP(int iX,
             }
     }
 
-    /* find the glyph_index based in iX */
-    if (direction > 0)
+    /* Consume only real glyphs. The leading RTL edge and the far edge
+     * are positions, not extra entries in the advance array. */
+    iPosX = iX;
+    glyph_index = -1;
+    while (direction > 0 ? iPosX >= 0 : iPosX > 0)
     {
-        for (glyph_index = -1, iPosX = iX; iPosX >=0 && glyph_index < cGlyphs; iPosX -= piAdvance[glyph_index+1], glyph_index++)
-            ;
-    }
-    else
-    {
-        for (glyph_index = -1, iPosX = iX; iPosX > 0 && glyph_index < cGlyphs; iPosX -= piAdvance[glyph_index+1], glyph_index++)
-            ;
+        if (++glyph_index == cGlyphs) break;
+        iPosX -= piAdvance[glyph_index];
     }
 
     TRACE("iPosX %i ->  glyph_index %i (%i)\n", iPosX, glyph_index, cGlyphs);
@@ -2951,23 +2956,20 @@ HRESULT WINAPI ScriptXtoCP(int iX,
             }
         }
     }
+    else if (direction > 0)
+        i = cChars;
+    else if (glyph_index < 0)
+    {
+        i = cChars - 1;
+        if (scriptInformation[psa->eScript].props.fNeedsCaretInfo)
+            *piTrailing = 1;
+        else
+            i++;
+    }
     else
     {
-        TRACE("Point falls outside of string\n");
-        if (glyph_index < 0)
-            i = cChars-1;
-        else /* (glyph_index >= cGlyphs) */
-            i = cChars;
-
-        /* If not snapping in the reverse direction (such as Hebrew) Then 0
-           point flow to the next character */
-        if (direction < 0)
-        {
-            if (!scriptInformation[psa->eScript].props.fNeedsCaretInfo && abs(iPosX) == piAdvance[glyph_index])
-                i++;
-            else
-                *piTrailing = 1;
-        }
+        i = -1;
+        *piTrailing = 1;
     }
 
     *piCP = i;

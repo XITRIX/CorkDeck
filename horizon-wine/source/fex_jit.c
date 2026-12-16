@@ -8,14 +8,31 @@
 #include <string.h>
 #ifdef __SWITCH__
 #include <switch.h>
+#ifdef __SWITCH2__
+#include <assert.h>
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
+#include <kaihen.h>
+#endif
 #else
+#if defined(__APPLE__) && defined(WINE_NX_TEST_DATA_ALIASES)
+#include <stdio.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
 #include "fex_jit.h"
 
 #define FEX_JIT_MAX_SIZE (64u * 1024 * 1024)
+#ifdef __SWITCH2__
+/* Keep the dispatcher separate from the first full code chunk. Starting
+ * at 16 MiB puts arena growth one doubling ahead of FEX's 16/32/64 MiB
+ * requests, leaving half of each staged JIT object unused. */
+#define FEX_ARENA_FIRST_SIZE (64u * 1024)
+#else
 #define FEX_ARENA_FIRST_SIZE (16u * 1024 * 1024)
+#endif
 #define FEX_ARENA_MAX_SIZE (128u * 1024 * 1024)
 #define FEX_ARENA_LARGE_ALIGNMENT (2u * 1024 * 1024)
 
@@ -25,7 +42,9 @@ static struct fex_jit_arena
     void *rx, *rw;
     size_t size;
     unsigned int users, ready;
-#ifdef __SWITCH__
+#ifdef __SWITCH2__
+    Jit jit;
+#elif defined(__SWITCH__)
     void *backing;
     void *rw_reservation, *rx_reservation;
     size_t reservation_size;
@@ -39,12 +58,15 @@ static struct fex_jit_mapping
     struct fex_jit_arena *arena;
     void *rx, *rw;
     size_t size, offset;
+#ifdef __SWITCH2__
+    unsigned char *published;
+#endif
 } *mappings;
 static size_t next_arena_size = FEX_ARENA_FIRST_SIZE;
 static pthread_mutex_t mapping_lock = PTHREAD_MUTEX_INITIALIZER;
 static int close_arena( struct fex_jit_arena *arena );
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
 extern void *horizon_reserve_native_code( size_t size, void **token );
 extern void horizon_release_native_code( void *token );
 extern void horizon_get_address_space_limits( void **start, void **limit );
@@ -110,13 +132,33 @@ static struct fex_jit_arena *create_arena( size_t size )
 {
     struct fex_jit_arena *arena = calloc( 1, sizeof(*arena) );
     size_t capacity = size > next_arena_size ? size : next_arena_size;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
     const char *stage = "metadata";
     unsigned int result = 0;
 #endif
 
     if (!arena) return NULL;
-#ifdef __SWITCH__
+#ifdef __SWITCH2__
+    /* Full FEX chunks already have their own growth policy. In particular
+     * an equal-sized follow-up chunk must not reserve twice the request. */
+    if (size >= 16u * 1024 * 1024) capacity = size;
+    while (R_FAILED(jitCreate(&arena->jit, capacity)))
+    {
+        if (capacity == size) { free(arena); return NULL; }
+        capacity = capacity / 2 < size ? size : capacity / 2;
+        capacity = (capacity + 4095) & ~(size_t)4095;
+    }
+    arena->rw = jitGetRwAddr(&arena->jit);
+    arena->rx = jitGetRxAddr(&arena->jit);
+    arena->size = capacity;
+    if (!arena->rw || !arena->rx || arena->rw == arena->rx ||
+        arena->rw == arena->jit.src_addr || (((uintptr_t)arena->rx | (uintptr_t)arena->rw) & 4095))
+    {
+        if (close_arena(arena)) { arena->next = arenas; arenas = arena; }
+        else free(arena);
+        return NULL;
+    }
+#elif defined(__SWITCH__)
     {
         void *start, *limit;
         size_t alignment = FEX_ARENA_LARGE_ALIGNMENT;
@@ -149,7 +191,15 @@ static struct fex_jit_arena *create_arena( size_t size )
     }
 #else
     {
+#if defined(__APPLE__) && defined(WINE_NX_TEST_DATA_ALIASES)
+        /* Darwin host tests need a common file for the two shared views.
+         * tmpfile removes its directory entry when the stream closes. */
+        FILE *file = tmpfile();
+        int fd = file ? dup( fileno( file ) ) : -1;
+        if (file) fclose( file );
+#else
         int fd = memfd_create( "wine-nx-fex", 0 );
+#endif
         void *write = MAP_FAILED, *exec = MAP_FAILED;
 
         if (fd >= 0)
@@ -157,7 +207,13 @@ static struct fex_jit_arena *create_arena( size_t size )
             if (!ftruncate( fd, capacity ))
             {
                 write = mmap( NULL, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
+#if defined(__APPLE__) && defined(WINE_NX_TEST_DATA_ALIASES)
+                /* The bridge fixture only checks alias coherence and lifetime.
+                 * Darwin rejects executable shared mappings of this file. */
+                exec = mmap( NULL, capacity, PROT_READ, MAP_SHARED, fd, 0 );
+#else
                 exec = mmap( NULL, capacity, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0 );
+#endif
             }
             close( fd );
         }
@@ -225,6 +281,10 @@ int wine_nx_fex_jit_create( size_t size, void **rx, void **rw )
     pthread_mutex_lock( &mapping_lock );
     mapping = calloc( 1, sizeof(*mapping) );
     if (!mapping) goto done;
+#ifdef __SWITCH2__
+    /* One bit per 16-byte FEX allocation. Never republish live code. */
+    if (!(mapping->published = calloc(1, size / 128))) goto done;
+#endif
     arena = NULL;
     for (candidate = arenas; candidate; candidate = candidate->next)
     {
@@ -254,7 +314,13 @@ done:
             mapping->next = mappings;
             mappings = mapping;
         }
-        else free( mapping );
+        else
+        {
+#ifdef __SWITCH2__
+            free(mapping->published);
+#endif
+            free(mapping);
+        }
     }
     pthread_mutex_unlock( &mapping_lock );
     return error;
@@ -263,7 +329,9 @@ done:
 static int close_arena( struct fex_jit_arena *arena )
 {
     arena->ready = 0;
-#ifdef __SWITCH__
+#ifdef __SWITCH2__
+    if (R_FAILED(jitClose(&arena->jit))) return EIO;
+#elif defined(__SWITCH__)
     if (arena->slave_mapped)
     {
         if (R_FAILED(svcControlCodeMemory( arena->handle, CodeMapOperation_UnmapSlave,
@@ -297,10 +365,20 @@ static int close_mapping( struct fex_jit_mapping *mapping )
 {
     struct fex_jit_arena *arena = mapping->arena, **entry, *next;
 
-    if (arena->users > 1) { arena->users--; return 0; }
+    if (arena->users > 1)
+    {
+        arena->users--;
+#ifdef __SWITCH2__
+        free(mapping->published);
+#endif
+        return 0;
+    }
     for (entry = &arenas; *entry != arena; entry = &(*entry)->next) {}
     next = arena->next;
     if (close_arena( arena )) return EIO;
+#ifdef __SWITCH2__
+    free(mapping->published);
+#endif
     *entry = next;
     free( arena );
     if (!arenas) next_arena_size = FEX_ARENA_FIRST_SIZE;
@@ -336,7 +414,17 @@ int wine_nx_fex_jit_flush( const void *rx, size_t size )
     {
         size_t offset = (uintptr_t)rx - (uintptr_t)mapping->rx;
         char *rw = (char *)mapping->rw + offset;
-#ifdef __SWITCH__
+#ifdef __SWITCH2__
+        size_t first = offset / 16, end = (offset + size + 15) / 16;
+        if ((offset | size) & 3) goto done;
+        for (size_t i = first; i < end; i++)
+            if (mapping->published[i / 8] & (1u << (i % 8))) { error = EBUSY; goto done; }
+        error = EIO;
+        if (R_FAILED(kaihenPublishJitAlias(&mapping->arena->jit, mapping->offset + offset, rw, size))) goto done;
+        armICacheInvalidate((void *)rx, size);
+        if (memcmp(rx, rw, size)) goto done;
+        for (size_t i = first; i < end; i++) mapping->published[i / 8] |= 1u << (i % 8);
+#elif defined(__SWITCH__)
         armDCacheFlush( rw, size );
         armICacheInvalidate( (void *)rx, size );
 #else
@@ -345,6 +433,9 @@ int wine_nx_fex_jit_flush( const void *rx, size_t size )
 #endif
         error = 0;
     }
+#ifdef __SWITCH2__
+done:
+#endif
     pthread_mutex_unlock( &mapping_lock );
     return error;
 }
@@ -399,3 +490,19 @@ size_t wine_nx_fex_jit_release(void)
     pthread_mutex_unlock( &mapping_lock );
     return retained;
 }
+
+#ifdef __SWITCH2__
+int wine_nx_fex_jit_probe(void)
+{
+    /* Exercise a nonzero offset on the same backend as FEX. */
+    static const uint32_t code[] = { 0xd503245f, 0x52800540, 0xd65f03c0 }; /* bti c, mov w0,#42, ret */
+    void *rx, *rw;
+    int rc = wine_nx_fex_jit_create(4096, &rx, &rw);
+    if (rc) return rc;
+    memcpy((char *)rw + 64, code, sizeof(code));
+    rc = wine_nx_fex_jit_flush((char *)rx + 64, sizeof(code));
+    if (!rc && ((int (*)(void))((char *)rx + 64))() != 42) rc = EIO;
+    if (wine_nx_fex_jit_close(rx)) return EIO;
+    return rc;
+}
+#endif

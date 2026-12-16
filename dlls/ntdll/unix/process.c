@@ -681,6 +681,36 @@ static NTSTATUS alloc_handle_list( const PS_ATTRIBUTE *handles_attr, obj_handle_
 /**********************************************************************
  *           NtCreateUserProcess  (NTDLL.@)
  */
+#ifdef __SWITCH2__
+/* Correlate a failed OpenProcess with the calling thread's most recent
+ * process queries. Never retain command lines or application data. */
+static __thread struct
+{
+    unsigned int basic_queries, last_pid, last_parent, create_calls, create_status, child_pid;
+} nx_process_history;
+
+/* Queries and launches need not originate on the same thread. Count all
+ * requests, including early failures. Keep paths and arguments out of logs. */
+static unsigned int nx_create_requests, nx_zero_pid_successes;
+
+static void nx_record_create( unsigned int serial, unsigned int status, unsigned int pid )
+{
+    extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+    nx_process_history.create_calls++;
+    nx_process_history.create_status = status;
+    nx_process_history.child_pid = status ? 0 : pid;
+    if (!status && !pid) __atomic_add_fetch( &nx_zero_pid_successes, 1, __ATOMIC_RELAXED );
+    if (serial <= 16 && wine_nx_runtime_trace)
+    {
+        char line[128];
+        snprintf( line, sizeof(line), "[NXPROC] create seq=%u tid=%u status=%08x child=%u", serial,
+                  (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ),
+                  status, nx_process_history.child_pid );
+        wine_nx_runtime_trace( line );
+    }
+}
+#endif
+
 NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
                                      ACCESS_MASK process_access, ACCESS_MASK thread_access,
                                      OBJECT_ATTRIBUTES *process_attr, OBJECT_ATTRIBUTES *thread_attr,
@@ -699,7 +729,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     ULONG startup_info_size, env_size;
     int unixdir, socketfd[2] = { -1, -1 };
     struct pe_image_info pe_info;
-    ULONG process_id, thread_id;
+    ULONG process_id = 0, thread_id;
     USHORT machine = 0;
     HANDLE parent = 0, debug = 0, token = 0;
     UNICODE_STRING nt_name, path = {0};
@@ -708,11 +738,17 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
+#ifdef __SWITCH2__
+    unsigned int serial = __atomic_add_fetch( &nx_create_requests, 1, __ATOMIC_RELAXED );
+#endif
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
         WARN( "Invalid thread flags %#x.\n", thread_flags );
 
+#ifdef __SWITCH2__
+        nx_record_create( serial, STATUS_INVALID_PARAMETER, 0 );
+#endif
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -768,6 +804,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             memset( info, 0, sizeof(*info) );
             free( unix_name );
             free( nt_name.Buffer );
+#ifdef __SWITCH2__
+            nx_record_create( serial, STATUS_SUCCESS, 0 );
+#endif
             return STATUS_SUCCESS;
         }
         goto done;
@@ -974,6 +1013,9 @@ output:
     status = STATUS_SUCCESS;
 
 done:
+#ifdef __SWITCH2__
+    nx_record_create( serial, status, process_id );
+#endif
     if (file_handle) NtClose( file_handle );
     if (process_info) NtClose( process_info );
     if (process_handle) NtClose( process_handle );
@@ -1015,8 +1057,10 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
             /* The runtime wants it for a program it ran for itself (the
              * components setup). */
             extern unsigned int wine_nx_program_exit_code __attribute__((weak));
+            extern unsigned int wine_nx_program_exited __attribute__((weak));
 
             if (&wine_nx_program_exit_code) wine_nx_program_exit_code = exit_code;
+            if (&wine_nx_program_exited) __atomic_store_n( &wine_nx_program_exited, 1, __ATOMIC_RELEASE );
         }
         if (&wine_nx_runtime_trace)
         {
@@ -1198,13 +1242,31 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                      * locals so DllMain doesn't get a NULL PebBaseAddress and fault. */
                     TEB *current_teb = NtCurrentTeb();
 
+#ifdef __SWITCH2__
+                    /* A completed launcher child may be an event. Never
+                     * identify it (or a closed handle) as the current PID. */
+                    if (handle != NtCurrentProcess())
+                    {
+                        ULONG_PTR mask;
+                        ret = horizon_query_process_affinity( wine_server_obj_handle( handle ), &mask );
+                        if (ret) break;
+                    }
+                    memset( &pbi, 0, sizeof(pbi) );
+#endif
                     pbi.ExitStatus = STATUS_PENDING;
                     pbi.PebBaseAddress = peb ? peb : (current_teb ? current_teb->Peb : NULL);
                     pbi.AffinityMask = affinity_mask;
                     pbi.BasePriority = 8 /* NORMAL_PRIORITY_CLASS */;
                     pbi.UniqueProcessId = current_teb ?
                         (ULONG_PTR)current_teb->ClientId.UniqueProcess : 0;
+                    /* The native launcher starts the root Wine process directly.
+                     * It has no Windows parent, matching the process snapshot. */
                     pbi.InheritedFromUniqueProcessId = 0;
+#ifdef __SWITCH2__
+                    nx_process_history.basic_queries++;
+                    nx_process_history.last_pid = pbi.UniqueProcessId;
+                    nx_process_history.last_parent = pbi.InheritedFromUniqueProcessId;
+#endif
                     ret = STATUS_SUCCESS;
 #else
                     SERVER_START_REQ(get_process_info)
@@ -1368,6 +1430,9 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         len = sizeof(DWORD_PTR);
         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
         if (!info) ret = STATUS_ACCESS_VIOLATION;
+#ifdef __SWITCH2__
+        else ret = horizon_query_process_debug( wine_server_obj_handle( handle ), class, info );
+#else
         else
         {
             HANDLE debug;
@@ -1391,6 +1456,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             }
             else return ret;
         }
+#endif
         break;
 
     case ProcessPriorityBoost:
@@ -1415,6 +1481,9 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
         if (size == len)
         {
             if (!info) ret = STATUS_ACCESS_VIOLATION;
+#ifdef __SWITCH2__
+            else ret = horizon_query_process_debug( wine_server_obj_handle( handle ), class, info );
+#else
             else
             {
                 HANDLE debug;
@@ -1430,6 +1499,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                 if (ret == STATUS_SUCCESS) NtClose( debug );
                 else if (ret == STATUS_PORT_NOT_SET) ret = STATUS_SUCCESS;
             }
+#endif
         }
         else ret = STATUS_INFO_LENGTH_MISMATCH;
         break;
@@ -1994,6 +2064,25 @@ NTSTATUS WINAPI NtOpenProcess( HANDLE *handle, ACCESS_MASK access,
         if (!status) *handle = wine_server_ptr_handle( reply->handle );
     }
     SERVER_END_REQ;
+#ifdef __SWITCH2__
+    if (status && !id->UniqueProcess)
+    {
+        static unsigned int samples;
+        extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+        if (wine_nx_runtime_trace && __atomic_fetch_add( &samples, 1, __ATOMIC_RELAXED ) < 4)
+        {
+            char line[240];
+            snprintf( line, sizeof(line), "[NXPROC] zero target tid=%u access=%#x basic=%u last_pid=%u "
+                      "parent=%u creates=%u last_child=%u create_status=%08x all_requests=%u zero_pid_successes=%u",
+                      (unsigned int)HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ), (unsigned int)access,
+                      nx_process_history.basic_queries, nx_process_history.last_pid, nx_process_history.last_parent,
+                      nx_process_history.create_calls, nx_process_history.child_pid, nx_process_history.create_status,
+                      __atomic_load_n( &nx_create_requests, __ATOMIC_RELAXED ),
+                      __atomic_load_n( &nx_zero_pid_successes, __ATOMIC_RELAXED ) );
+            wine_nx_runtime_trace( line );
+        }
+    }
+#endif
 #ifdef __SWITCH__
     {
         extern void wine_nx_steam_start_trace( const char *, unsigned int, unsigned int,

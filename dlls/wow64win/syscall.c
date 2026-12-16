@@ -27,6 +27,16 @@
 #include "winternl.h"
 #include "rtlsupportapi.h"
 #include "wow64win_private.h"
+#ifdef __aarch64__
+struct nx_guest_image __wine_nx_guest_image_v1;
+void *get_ptr( UINT **args ) { return nx_guest_ptr( *(*args)++ ); }
+void *nx_guest_ptr( ULONG p )
+{
+    return (void *)(ULONG_PTR)nx_image_host( __wine_nx_guest_image_v1, p );
+}
+
+#endif
+
 
 static void DECLSPEC_NORETURN stub_syscall( const char *name )
 {

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "steam_install.h"
+#include "../launcher_ue_libraries.h"
 #include "steam_manifest.h"
 #include "steam_engine.h"
 #include "steam_hash.h"
@@ -596,6 +597,8 @@ struct request {
 };
 /* Folders known to exist on the card during one depot, by a hash of their
  * path: each is looked at once, not once per file in it. */
+#include "steam_missing.h"
+#include "steam_update.h"
 #define KNOWN_DIRECTORIES 4096
 struct depot_run {
   struct transfer *t;
@@ -610,6 +613,11 @@ struct depot_run {
   int fresh;
   struct steam_manifest_file mapping;
   int have_mapping, exhausted;
+  unsigned repair;
+  struct missing_plan *plan;
+  const char *installed;
+  int in_place;
+  size_t depot_index;
   struct steam_engine_file *file;
   struct steam_chunk *chunks;
   unsigned char *missing;
@@ -802,7 +810,7 @@ static int run_file(struct depot_run *r) {
     v->error = 5;
     return -1;
   }
-  if (existing && (uint64_t)st.st_size == mapping->size &&
+  if (!r->installed && existing && (uint64_t)st.st_size == mapping->size &&
       steam_engine_verified(r->engine, mapping->path, mapping->size,
                             mapping->sha)) {
     *r->reused += mapping->size;
@@ -830,7 +838,65 @@ static int run_file(struct depot_run *r) {
   }
   memset(missing, 1, count ? count : 1);
   pending = count;
-  if (existing && count) {
+  if (r->installed && count && !r->in_place) {
+    const struct missing_entry *entry=&r->plan->files[r->plan->cursor-1];
+    if (entry->chunks!=count || memcmp(entry->sha,mapping->sha,20)) {
+      free(missing); free(chunks);
+      v->error=INSTALL_CORRUPT;
+      return -1;
+    }
+    char source[1024];
+    FILE *local=NULL, *out=NULL;
+    uint64_t last=millis();
+    unsigned failure=0;
+    for (i=0;i<count;i++) {
+      if (entry->offsets[i]==UINT64_MAX) continue;
+      if (!tick(r->t->cb)) { failure=INSTALL_CANCELLED; break; }
+      if (r->active && !steam_cdn_pump(r->t->cdn->pool,0)) { failure=INSTALL_CDN; break; }
+      if (!local) {
+        if (!path(source,sizeof(source),r->installed,entry->destination) ||
+            !(local=fopen(source,"rb")) || !(out=fopen(target,existing?"r+b":"w+b"))) {
+          failure=INSTALL_IO; break;
+        }
+      }
+      struct steam_chunk c=chunks[i];
+      c.offset=entry->offsets[i];
+      if (!valid_chunk(local,&c,r->plain)) { failure=INSTALL_CORRUPT; break; }
+      if (fseek(out,(long)chunks[i].offset,SEEK_SET) ||
+          fwrite(r->plain,1,c.original,out)!=c.original) {
+        failure=errno==ENOSPC ? INSTALL_DISK : INSTALL_IO; break;
+      }
+      if (millis()-last>=250) {
+        last=millis();
+        snprintf(v->file,sizeof(v->file),"%.127s",entry->path);
+        v->downloaded=*r->reused+chunks[i].offset;
+        progress(r->t->cb,v);
+      }
+    }
+    if (local) fclose(local);
+    if (out) {
+      if (fclose(out) || lstat(target,&st)) failure=INSTALL_IO;
+      existing=1;
+    }
+    if (failure) {
+      free(missing); free(chunks);
+      v->error=failure; return -1;
+    }
+  }
+  if (r->in_place) {
+    const struct missing_entry *entry=&r->plan->files[r->plan->cursor-1];
+    if (!existing || entry->chunks!=count || (uint64_t)st.st_size!=entry->previous_size) {
+      free(missing); free(chunks);
+      v->error=INSTALL_IO;
+      return -1;
+    }
+    for (i=0;i<count;i++) {
+      if (entry->offsets[i]!=chunks[i].offset) continue;
+      missing[i]=0;
+      --pending;
+      *r->reused+=chunks[i].original;
+    }
+  } else if (existing && count) {
     /* Bytes left by an interrupted attempt: keep every chunk that still
      * matches, and if all of them do, the file's own hash comes out of the
      * same single read. */
@@ -889,7 +955,7 @@ static int run_file(struct depot_run *r) {
       return 1;
     }
   }
-  r->file = steam_engine_open(r->engine, mapping->path, mapping->size,
+  r->file = steam_engine_open_at(r->engine, r->stage, mapping->path, mapping->size,
                               mapping->sha, r->key, (unsigned int)pending,
                               existing);
   if (!r->file) {
@@ -946,12 +1012,28 @@ static int run_next(struct depot_run *r, struct work *out) {
         r->exhausted = 1;
         return 0;
       }
+      if (r->plan) {
+        if ((r->mapping.flags & 64) ||
+            (r->installed && (r->plan->cursor>=r->plan->count ||
+             r->mapping.size!=r->plan->files[r->plan->cursor].size ||
+             memcmp(r->mapping.sha,r->plan->files[r->plan->cursor].sha,20))) ||
+            !missing_match(r->plan,r->depot_index,r->mapping.path)) {
+          if (!r->installed) continue;
+          r->t->view->error=INSTALL_CORRUPT;
+          return -1;
+        }
+      } else if (r->repair) {
+        int index = ue_library_index(r->mapping.path);
+        if (index < 0 || !(r->repair & (1u << index))) continue;
+      }
       r->have_mapping = 1;
     }
     n = run_file(r);
     if (n <= 0)
       return n;
     r->have_mapping = 0;
+    /* Drain the CDN, decode and writer queues before verifying this file. */
+    if (r->installed) r->exhausted=1;
   }
 }
 /* Connections are spread over the nearest few servers; one that just failed
@@ -1278,6 +1360,7 @@ done:
   r->chunks = NULL;
   r->missing = NULL;
   r->retries = NULL;
+  r->retry_count=r->retry_capacity=0;
   run_metrics(r);
   return ok;
 }
@@ -1292,24 +1375,6 @@ static void console_for_download(int on) {
 #else
   (void)on;
 #endif
-}
-/* A depot shared with another application has its manifest listed there. */
-static int shared_manifests(struct steam_backend *backend, uint32_t appid,
-                            struct steam_app *app) {
-  size_t i, j;
-  for (i = 0; i < app->count; ++i)
-    if (!app->depots[i].manifest && app->depots[i].source_app != appid) {
-      struct steam_app shared;
-      if (!steam_backend_app(backend, app->depots[i].source_app, &shared))
-        return 0;
-      for (j = 0; j < shared.count; ++j)
-        if (shared.depots[j].id == app->depots[i].id) {
-          app->depots[i].manifest = shared.depots[j].manifest;
-          app->depots[i].size = shared.depots[j].size;
-          break;
-        }
-    }
-  return 1;
 }
 /* An application lists every depot it has, and an account's licence covers
  * some of them: the files of an add-on sold separately, a language sold in
@@ -1365,9 +1430,63 @@ static int licensed_depots(struct steam_backend *backend, uint32_t appid,
   }
   return 1;
 }
-int steam_install_run(struct steam_backend *backend, const char *root,
-                      uint32_t appid,
-                      const struct steam_install_callbacks *original) {
+/* Restore only missing, known game libraries from the very same Steam build.
+ * The installed marker pins the depot. A newer release needs a full update. */
+static int repair_depots(const char *folder, struct steam_app *app, uint32_t appid) {
+  char name[1024], line[512], expected[64];
+  unsigned char pinned[STEAM_DEPOT_LIMIT] = {0};
+  int marker = 0, owner = 0, valid = 1;
+  size_t kept = 0;
+  FILE *fp;
+  if (!appid || app->count > STEAM_DEPOT_LIMIT ||
+      !path(name,sizeof(name),folder,"autorun-steam-install.ini") ||
+      !(fp = fopen(name,"r"))) return 0;
+  while (valid && fgets(line,sizeof(line),fp)) {
+    size_t len = strcspn(line,"\r\n");
+    if (len == sizeof(line)-1) { valid = 0; break; }
+    line[len] = 0;
+    if (!strcmp(line,"autorun_steam_install=1")) marker = 1;
+    if (!strncmp(line,"appid=",6)) {
+      snprintf(expected,sizeof(expected),"appid=%u",appid);
+      if (owner || strcmp(expected,line)) valid = 0;
+      owner = 1;
+    }
+    if (strncmp(line,"depot.",6)) continue;
+    /* Require each installed depot to match its current manifest exactly.
+     * Newly offered depots are ineligible, even if they contain the DLL. */
+    size_t i;
+    for (i=0; i<app->count; ++i) {
+      const struct steam_depot *d = &app->depots[i];
+      if (!d->manifest || !d->id) continue;
+      snprintf(expected,sizeof(expected),"depot.%u=%llu",d->id,(unsigned long long)d->manifest);
+      if (!strcmp(expected,line)) break;
+    }
+    if (i == app->count || pinned[i]) valid = 0;
+    else pinned[i] = 1;
+  }
+  if (ferror(fp)) valid = 0;
+  fclose(fp);
+  if (!valid || !marker || !owner) return 0;
+  for (size_t i=0; i<app->count; ++i)
+    if (pinned[i]) app->depots[kept++] = app->depots[i];
+  app->count = kept;
+  return kept != 0;
+}
+
+static int install_files(struct steam_backend *backend, const char *root,
+                         uint32_t appid, const struct steam_install_callbacks *original,
+                         unsigned repair) {
+  unsigned selected = 0;
+  int check=repair==STEAM_CHECK_MISSING, update=repair==STEAM_UPDATE_GAME, pinned=0;
+  struct update_index index={0};
+  struct scan_report report={0};
+  uint64_t scan_last=0, install_size=0;
+  char old_dir[1024],lock[1024]={0};
+  size_t exe_depot=SIZE_MAX;
+  struct missing_plan plan={0};
+  char installed_exe[512]={0};
+  unsigned char exe_digest[20];
+  char relative[UE_LIB_COUNT][384];
   struct install_observer observer={.original=original,.root=root};
   struct steam_install_callbacks observed={.context=&observer,.tick=observe_tick,.progress=observe_progress};
   const struct steam_install_callbacks *cb=&observed;
@@ -1405,6 +1524,30 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     v.error = INSTALL_CANCELLED;
     goto done;
   }
+  if (update) {
+    char folder[512],line[512];
+    if (!steam_update_recover(root) || !steam_storage_directory(root,appid,folder) ||
+        !steam_install_executable(root,appid,installed_exe) ||
+        !path(zip,sizeof(zip),folder,UPDATE_MARKER) || !(file=fopen(zip,"rb"))) goto io_error;
+    while (fgets(line,sizeof(line),file)) {
+      if (strncmp(line,"language=",9)) continue;
+      line[strcspn(line,"\r\n")]=0;
+      const char *language=line+9;
+      size_t len=strlen(language);
+      if (len && len<sizeof(backend->language) &&
+          strspn(language,"abcdefghijklmnopqrstuvwxyz0123456789_-")==len) {
+        strcpy(backend->language,language);
+        strcpy(v.language,language);
+      }
+    }
+    fclose(file); file=NULL;
+    strcpy(final,folder);
+    if (!path(lock,sizeof(lock),final,STEAM_UPDATE_LOCK) || update_kind(lock)<0) goto io_error;
+    v.update_pending=update_kind(lock)==1;
+    pinned=missing_has_pins(final);
+    if (pinned<0) goto io_error;
+    v.imported_depot=!pinned;
+  }
   if (!steam_backend_app(backend, appid, &app)) {
     v.error = backend->error;
     goto done;
@@ -1433,7 +1576,7 @@ int steam_install_run(struct steam_backend *backend, const char *root,
   }
   if (app.executable[0] && !steam_content_path(app.executable))
     app.executable[0] = 0;
-  if (!shared_manifests(backend, appid, &app)) {
+  if (!steam_backend_resolve_depots(backend, &app)) {
     v.error = backend->error;
     goto done;
   }
@@ -1441,34 +1584,78 @@ int steam_install_run(struct steam_backend *backend, const char *root,
   if (!path(stage, sizeof(stage), root, suffix))
     goto path_error;
   char pending_directory[512];
-  if (steam_install_present(root, appid) ||
-      steam_storage_pending(root, appid, pending_directory)) {
-    v.error = INSTALL_UNSUPPORTED;
-    goto done;
+  if (update) {
+    if (!update_paths(root,appid,stage,old_dir)) goto path_error;
+  } else if (repair) {
+    char folder[512];
+    if (!steam_storage_directory(root,appid,folder)) goto path_error;
+    /* An import has no recorded manifest IDs. For startup repair, inspect
+     * only its executable depot and ask before adding any DLLs. */
+    if (!path(lock,sizeof(lock),folder,STEAM_UPDATE_LOCK) || update_kind(lock)!=0) {
+      v.error=STEAM_UPDATE_INCOMPLETE;
+      goto done;
+    }
+    if (!check && !missing_has_pins(folder)) {
+      check=1;
+      v.libraries_only=1;
+    }
+    if (check) {
+      pinned=missing_has_pins(folder);
+      if (pinned<0 || !steam_install_executable(root,appid,installed_exe)) goto io_error;
+      if (pinned && !repair_depots(folder,&app,appid)) {
+        v.error=STEAM_BUILD_MISMATCH;
+        goto done;
+      }
+      v.imported_depot=!pinned;
+      v.error=missing_executable(installed_exe,exe_digest,cb);
+      if (v.error) goto done;
+      snprintf(suffix,sizeof(suffix),"steam/repair/%u",appid);
+      if (!path(stage,sizeof(stage),root,suffix)) goto path_error;
+    } else if (!repair_depots(folder,&app,appid) ||
+               !path(stage,sizeof(stage),folder,".corkdeck-library-repair")) {
+      v.error = INSTALL_UNSUPPORTED;
+      goto done;
+    }
+    strcpy(final,folder);
+  } else {
+    if (steam_install_present(root, appid) ||
+        steam_storage_pending(root, appid, pending_directory)) {
+      v.error = INSTALL_UNSUPPORTED;
+      goto done;
+    }
+    if (!steam_storage_plan(root, appid, app.name, final))
+      goto path_error;
+    if (!lstat(final, &st)) {
+      v.error = INSTALL_UNSUPPORTED;
+      goto done;
+    } /* Updates require a separate validated transaction. */
   }
-  if (!steam_storage_plan(root, appid, app.name, final))
-    goto path_error;
-  if (!lstat(final, &st)) {
-    v.error = INSTALL_UNSUPPORTED;
-    goto done;
-  } /* Updates require a separate validated transaction. */
   {
     int language;
     if (!licensed_depots(backend, appid, &app, cb, &v.error, &language))
       goto done;
     /* The chosen language is not in the licence: English, as when the game
      * has no files in that language at all. */
-    if (language && strcmp(backend->language, "english") &&
+    if (update && language) { v.error=3111; goto done; }
+    if (!repair && language && strcmp(backend->language, "english") &&
         app.english_available) {
       snprintf(backend->language, sizeof(backend->language), "english");
       snprintf(v.language, sizeof(v.language), "english");
       if (!steam_backend_app(backend, appid, &app) ||
-          !shared_manifests(backend, appid, &app)) {
+          !steam_backend_resolve_depots(backend, &app)) {
         v.error = backend->error;
         goto done;
       }
       if (!licensed_depots(backend, appid, &app, cb, &v.error, &language))
         goto done;
+    }
+  }
+  if (update && pinned && !v.update_pending) {
+    struct steam_app previous=app;
+    if (repair_depots(final,&previous,appid) && previous.count==app.count) {
+      v.state=STEAM_DOWNLOAD_COMPLETE;
+      ok=1;
+      goto done;
     }
   }
   snprintf(suffix, sizeof(suffix), "steam/manifests/%u", appid);
@@ -1479,7 +1666,7 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     fresh = !existed;
     if (!mkdirs(stage) || !mkdirs(cache))
       goto io_error;
-    if (!staging_plan(&app, stage, existed)) {
+    if (!repair && !staging_plan(&app, stage, existed)) {
       v.error = 3110;
       goto done;
     }
@@ -1550,8 +1737,37 @@ int steam_install_run(struct steam_backend *backend, const char *root,
       v.error = INSTALL_PROTOCOL;
       goto done;
     }
+    if (check || update) {
+      struct steam_manifest_file candidate;
+      int n;
+      while ((n=steam_manifest_next(&m,&candidate))==1) {
+        if (!tick(cb)) { v.error=INSTALL_CANCELLED; goto done; }
+        if (candidate.flags&64) continue;
+        if (update && !update_index_add(&index,candidate.path,i)) { v.error=5; goto done; }
+        if (strcasecmp(candidate.path,installed_exe+strlen(final)+1)) continue;
+        if (update) { exe_depot=i; continue; }
+        if (!pinned && memcmp(candidate.sha,exe_digest,20)) {
+          v.different_build=1;
+          v.libraries_only=1;
+        }
+        if (exe_depot!=SIZE_MAX || (pinned && memcmp(candidate.sha,exe_digest,20))) {
+          v.error=STEAM_BUILD_MISMATCH;
+          goto done;
+        }
+        exe_depot=i;
+      }
+      if (n<0) { v.error=INSTALL_CORRUPT; goto done; }
+    }
     v.total += m.total_size;
     steam_manifest_close(&m);
+  }
+  if ((check || update) && exe_depot==SIZE_MAX) { v.error=STEAM_BUILD_MISMATCH; goto done; }
+  if (update) {
+    v.scan_total=v.total;
+    if (!v.update_pending) report_open(&report,cache);
+    plain=malloc(STEAM_CHUNK_LIMIT);
+    if (!plain) { v.error=5; goto done; }
+    progress(cb,&v);
   }
   {
     uint64_t needed = 0;
@@ -1559,12 +1775,16 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     for (i = 0; i < app.count; ++i) {
       struct steam_manifest_file mapping;
       int n;
+      if (check && !pinned && i!=exe_depot) continue;
       if (!steam_manifest_open(&m, manifest_paths[i], app.depots[i].id,
                                app.depots[i].manifest, keys[i])) {
         v.error = INSTALL_CORRUPT;
         goto done;
       }
-      while ((n = steam_manifest_next(&m, &mapping)) == 1) {
+      for (;;) {
+        uint64_t position=m.payload_size-m.remaining;
+        n=steam_manifest_next(&m,&mapping);
+        if(n!=1) break;
         char target[1024];
         uint64_t allocated = 0;
         if (!tick(cb)) {
@@ -1573,7 +1793,66 @@ int steam_install_run(struct steam_backend *backend, const char *root,
         }
         if (mapping.flags & 64)
           continue;
-        if (!strcasecmp(mapping.path, "autorun-steam-install.ini") ||
+        if (update) {
+          struct update_owner *owner=index.table+update_slot(&index,mapping.path);
+          if (!owner->name || !owner->remaining) { v.error=INSTALL_CORRUPT; goto done; }
+          if (--owner->remaining || owner->depot!=i || update_protected(mapping.path)) continue;
+          if (install_size>UINT64_MAX-mapping.size) goto path_error;
+          install_size+=mapping.size;
+          size_t previous=plan.count;
+          v.error=update_scan(&report,app.depots[i].manifest,&mapping,i,final,stage,&plan,&v,cb,plain,&scan_last);
+          if (v.error) goto done;
+          if (plan.count==previous) continue;
+          plan.files[previous].manifest_position=position;
+          if (plan.files[previous].in_place) ++v.patch_files;
+
+        } else if (check) {
+          if (v.libraries_only) {
+            int lib=ue_library_index(mapping.path);
+            const char *exe=installed_exe+strlen(final)+1;
+            const char *leaf=strrchr(exe,'/');
+            size_t prefix=leaf ? (size_t)(leaf+1-exe) : 0;
+            if (lib<0 && !strncasecmp(mapping.path,exe,prefix)) {
+              for (unsigned j=0;j<UE_LIB_COUNT;j++)
+                if (!strcasecmp(mapping.path+prefix,ue_libraries[j].name)) { lib=(int)j; break; }
+            }
+#ifdef __SWITCH2__
+            const char *dll=strrchr(mapping.path,'/');
+            dll=dll ? dll+1 : mapping.path;
+            for (unsigned j=0;j<UE_LIB_COUNT;j++) {
+              if (strcasecmp(dll,ue_libraries[j].name)) continue;
+              extern void wine_nx_runtime_trace(const char *);
+              char info[480];
+              snprintf(info,sizeof(info),"[STEAM] Library candidate app=%u supported=%d path=%s",
+                       appid,lib>=0,mapping.path);
+              wine_nx_runtime_trace(info);
+              break;
+            }
+#endif
+            if (lib<0 || (v.different_build && lib==UE_STEAM_INDEX) ||
+                (repair!=STEAM_CHECK_MISSING && !(repair & (1u<<lib))) ||
+                !mapping.size || mapping.size>128u*1024u*1024u) continue;
+          }
+          if (!path(target,sizeof(target),final,mapping.path)) goto path_error;
+          if (!lstat(target,&st)) {
+            if (!S_ISREG(st.st_mode)) goto path_error;
+            continue;
+          }
+          if (errno!=ENOENT) goto io_error;
+          if (!missing_add(&plan,i,&mapping)) { v.error=5; goto done; }
+          v.missing_files=(unsigned)plan.count;
+        } else if (repair) {
+          int index = ue_library_index(mapping.path);
+          if (index < 0 || !(repair & (1u << index))) continue;
+          if (!path(target,sizeof(target),final,mapping.path)) goto path_error;
+          if (!lstat(target,&st) || errno != ENOENT) continue;
+          if (!mapping.size || mapping.size > 128u*1024u*1024u ||
+              (selected & (1u << index))) goto path_error;
+          selected |= 1u << index;
+          strcpy(relative[index],mapping.path);
+        }
+        if (!strcasecmp(mapping.path, STEAM_UPDATE_LOCK) ||
+            !strcasecmp(mapping.path, "autorun-steam-install.ini") ||
             !strcasecmp(mapping.path, STEAM_ENGINE_JOURNAL)) {
           v.error = INSTALL_PATH;
           goto done;
@@ -1593,7 +1872,21 @@ int steam_install_run(struct steam_backend *backend, const char *root,
           goto done;
         }
         v.total += mapping.size;
-        needed += mapping.size - allocated;
+        if (update) {
+          struct missing_entry *e=&plan.files[plan.count-1];
+          if (mapping.size>INT64_MAX || e->previous_size>INT64_MAX) goto path_error;
+          if(e->in_place) {
+            if(mapping.size>=e->previous_size) e->required=mapping.size-e->previous_size;
+            else e->released=e->previous_size-mapping.size;
+          } else {
+            e->required=mapping.size-allocated;
+            e->released=e->previous_size;
+            if(e->mirror) {
+              e->required+=mapping.size;
+              e->released+=e->previous_size;
+            }
+          }
+        } else needed += mapping.size - allocated;
       }
       if (n < 0) {
         v.error = INSTALL_CORRUPT;
@@ -1601,6 +1894,9 @@ int steam_install_run(struct steam_backend *backend, const char *root,
       }
       steam_manifest_close(&m);
     }
+    if (update && !update_peak(&plan,&needed)) goto path_error;
+    if (update) v.report_saved=report_close(&report,1);
+    v.stage_bytes=needed;
     if (statvfs(root, &disk))
       goto io_error;
     v.free_known = 1;
@@ -1611,7 +1907,20 @@ int steam_install_run(struct steam_backend *backend, const char *root,
       goto done;
     }
   }
-  plain = malloc(STEAM_CHUNK_LIMIT);
+  if (v.different_build && !plan.count) { v.error=STEAM_BUILD_MISMATCH; goto done; }
+  if (update || (check && plan.count)) {
+    if (!original->confirm_missing || !original->confirm_missing(original->context,&v) || !tick(cb)) {
+      v.error=INSTALL_CANCELLED;
+      goto done;
+    }
+  }
+  if (!update && repair && !selected && !plan.count) {
+    v.state = STEAM_DOWNLOAD_COMPLETE;
+    v.error = 0;
+    ok = 1;
+    goto done;
+  }
+  if (!plain) plain = malloc(STEAM_CHUNK_LIMIT);
   if (!plain) {
     v.error = 5;
     goto done;
@@ -1625,6 +1934,12 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     v.error = errno == ENOSPC ? INSTALL_DISK : 5;
     goto done;
   }
+  if (update && plan.count) {
+    if (!update_begin(lock,appid)) goto io_error;
+    v.update_pending=1;
+    if (report.name[0]) unlink(report.name);
+    v.report_saved=0;
+  }
   console_for_download(1);
   boosted = 1;
   v.state = STEAM_DOWNLOAD_FILES;
@@ -1633,6 +1948,7 @@ int steam_install_run(struct steam_backend *backend, const char *root,
   for (i = 0; i < app.count; ++i) {
     struct transfer t = {.cdn = &cdn, .backend = backend, .app = appid,
                          .depot = app.depots[i].id, .cb = cb, .view = &v};
+    if ((check || update) && (plan.cursor==plan.count || plan.files[plan.cursor].depot!=i)) continue;
     struct depot_run *run = calloc(1, sizeof(*run));
     int finished;
     if (!run) {
@@ -1646,6 +1962,10 @@ int steam_install_run(struct steam_backend *backend, const char *root,
       v.error = INSTALL_CORRUPT;
       goto done;
     }
+    run->repair = selected;
+    run->plan = (check || update) ? &plan : NULL;
+    run->installed = update ? final : NULL;
+    run->depot_index = i;
     run->t = &t;
     run->engine = engine;
     run->hosts = hosts;
@@ -1666,12 +1986,40 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     run->launch = &launch_exe_found;
     /* Every file of a depot is verified before the next depot starts: a later
      * depot may replace a file of an earlier one. */
-    finished = run_depot(run);
+    if (!update) finished = run_depot(run);
+    else {
+      finished=1;
+      while (plan.cursor<plan.count && plan.files[plan.cursor].depot==i) {
+        size_t before=plan.cursor;
+        struct missing_entry *entry=&plan.files[before];
+        struct missing_plan one={.files=entry,.count=1};
+        /* Reopen the exact mapping selected in the planning pass. The
+         * payload cursor is independent of the order of the file writes. */
+        uint64_t pos=entry->manifest_position;
+        if(pos>=m.payload_size || m.payload_offset>LONG_MAX || pos>LONG_MAX-m.payload_offset ||
+           (pos!=m.payload_size-m.remaining && fseek(m.file,(long)(m.payload_offset+pos),SEEK_SET))) {
+          v.error=INSTALL_IO; finished=0; break;
+        }
+        m.remaining=m.payload_size-pos;
+        run->exhausted=0;
+        run->in_place=entry->in_place;
+        run->stage=entry->in_place ? final : stage;
+        run->fresh=entry->in_place ? 0 : fresh;
+        if (!run_depot(run)) { finished=0; break; }
+        if (plan.cursor!=before+1) { v.error=INSTALL_CORRUPT; finished=0; break; }
+        v.error=update_verify(&one,run->stage,&v,cb);
+        if (!v.error && !entry->in_place && !update_commit(root,appid,final,&one))
+          v.error=INSTALL_IO;
+        if (v.error) { finished=0; break; }
+        ++v.completed_files;
+      }
+    }
     free(run);
     if (!finished)
       goto done;
     steam_manifest_close(&m);
   }
+  if (update && plan.cursor!=plan.count) { v.error=INSTALL_CORRUPT; goto done; }
   v.state = STEAM_DOWNLOAD_COMMITTING;
   progress(cb, &v);
   /* Publish the non-cancellable boundary, then honor any request accepted
@@ -1684,6 +2032,24 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     goto path_error;
   if (unlink(zip) && errno != ENOENT)
     goto io_error;
+  if (repair && !update) {
+    if (check && (plan.cursor!=plan.count || !missing_publish(&plan,stage,final))) goto io_error;
+    /* Only publish files verified by the engine in this run. Never replace
+     * an existing DLL, install marker, or original SDK backup. */
+    for (i=0; i<UE_LIB_COUNT; ++i) {
+      char destination[1024];
+      if (!(selected & (1u << i))) continue;
+      if (!path(zip,sizeof(zip),stage,relative[i]) ||
+          !path(destination,sizeof(destination),final,relative[i]) ||
+          !parents(destination) || lstat(zip,&st) || !S_ISREG(st.st_mode) ||
+          !lstat(destination,&st) || errno != ENOENT) goto path_error;
+      if (rename(zip,destination)) goto io_error;
+    }
+    v.state = STEAM_DOWNLOAD_COMPLETE;
+    v.error = 0;
+    ok = 1;
+    goto done;
+  }
   if (!path(zip, sizeof(zip), stage, "autorun-steam-install.ini"))
     goto path_error;
   if (!regular_or_missing(zip))
@@ -1710,9 +2076,11 @@ int steam_install_run(struct steam_backend *backend, const char *root,
   if (app.hero[0] && fprintf(file, "art-hero=%s\n", app.hero) < 0)
     goto io_error;
   /* What the files take, for the Storage page: it is not counted again. */
-  if (fprintf(file, "size=%llu\n", (unsigned long long)v.total) < 0)
+  if (fprintf(file, "size=%llu\n", (unsigned long long)(update ? install_size : v.total)) < 0)
     goto io_error;
-  if ((launch_exe_found || exe_count == 1) &&
+  if (update) {
+    if (fprintf(file,"executable=%s\n",installed_exe+strlen(final)+1)<0) goto io_error;
+  } else if ((launch_exe_found || exe_count == 1) &&
       fprintf(file, "executable=%s\n",
               launch_exe_found ? app.executable : one_exe) < 0)
     goto io_error;
@@ -1727,6 +2095,17 @@ int steam_install_run(struct steam_backend *backend, const char *root,
     goto io_error;
   }
   file = NULL;
+  if (update) {
+    struct missing_plan marker_only={0};
+    if (!update_commit(root,appid,final,&marker_only) ||
+        (unlink(lock) && errno!=ENOENT)) goto io_error;
+    v.update_pending=0;
+    if (report.name[0]) unlink(report.name);
+    v.state=STEAM_DOWNLOAD_COMPLETE;
+    v.error=0;
+    ok=1;
+    goto done;
+  }
   if (!parents(final) || !steam_storage_record(root, appid, final) ||
       rename(stage, final))
     goto io_error;
@@ -1763,6 +2142,9 @@ done:
   if (file)
     fclose(file);
   steam_manifest_close(&m);
+  report_close(&report,0);
+  update_index_free(&index);
+  missing_free(&plan);
   free(one_exe);
   free(manifest_paths);
   if (plain) {
@@ -1770,7 +2152,7 @@ done:
     free(plain);
   }
   steam_secret_clear(keys, sizeof(keys));
-  if (v.state != STEAM_DOWNLOAD_COMPLETE && original->discard_requested &&
+  if (!repair && v.state != STEAM_DOWNLOAD_COMPLETE && original->discard_requested &&
       original->discard_requested(original->context)) {
     steam_install_discard(root, &v, cb);
     return 0;
@@ -1815,4 +2197,15 @@ void steam_install_discard(const char *root, struct steam_download_view *v,
     v->downloaded = v->total = 0;
   }
   progress(cb, v);
+}
+
+int steam_install_run(struct steam_backend *backend, const char *root,
+                      uint32_t appid, const struct steam_install_callbacks *cb) {
+  return install_files(backend,root,appid,cb,0);
+}
+
+int steam_install_repair_libraries(struct steam_backend *backend, const char *root,
+                                   uint32_t appid, const struct steam_install_callbacks *cb,
+                                   unsigned mask) {
+  return mask && install_files(backend,root,appid,cb,mask);
 }

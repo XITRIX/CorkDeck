@@ -13,7 +13,7 @@ struct task {
   SDL_atomic_t stop, done;
   struct steam_prereq_progress view;
   const char *root;
-  unsigned int arch;
+  unsigned int arch, guest;
 };
 static int stop(void *opaque) {
   return SDL_AtomicGet(&((struct task *)opaque)->stop);
@@ -27,12 +27,17 @@ static void tick(void *opaque, const struct steam_prereq_progress *view) {
 static int worker(void *opaque) {
   struct task *t = opaque;
   struct steam_prereq_callbacks cb = {t, stop, tick};
-  steam_prereq_fetch(t->root, t->arch, &cb);
+  unsigned int error = t->arch == STEAM_PREREQ_MONO
+      ? steam_mono_install(t->root, t->guest, &cb)
+      : steam_prereq_fetch(t->root, t->arch, &cb);
+  SDL_LockMutex(t->mutex);
+  t->view.error = error;
+  SDL_UnlockMutex(t->mutex);
   SDL_AtomicSet(&t->done, 1);
   return 0;
 }
-static unsigned int fetch(struct ui *ui, const char *root, unsigned int arch) {
-  struct task t = {.root = root, .arch = arch};
+static unsigned int fetch(struct ui *ui, const char *root, unsigned int arch, unsigned int guest) {
+  struct task t = {.root = root, .arch = arch, .guest = guest};
   struct steam_prereq_progress v = {0};
   SDL_Thread *thread;
   struct ui_input in;
@@ -58,7 +63,9 @@ static unsigned int fetch(struct ui *ui, const char *root, unsigned int arch) {
     ui_background(ui);
     ui_header_back(ui, "Game dependencies", steam_prereq_catalog(arch)->name);
     ui_text(ui, ui->normal, 84, 210,
-            arch == STEAM_PREREQ_STEAM_ENGINE
+            arch == STEAM_PREREQ_MONO
+                ? (v.installing ? "Installing Wine Mono and XNA support" : "Downloading Wine Mono from WineHQ")
+            : arch == STEAM_PREREQ_STEAM_ENGINE
                 ? "Downloading the Steam client engine from Valve"
             : arch == STEAM_PREREQ_STEAM_CLIENT
                 ? "Downloading the Steam client library from Valve"
@@ -74,13 +81,15 @@ static unsigned int fetch(struct ui *ui, const char *root, unsigned int arch) {
                  ui->value);
     ui_text(
         ui, ui->small, 84, 398,
-        arch == STEAM_PREREQ_STEAM_ENGINE
+        arch == STEAM_PREREQ_MONO
+            ? "Other .NET Framework games can reuse these files on the SD card."
+        : arch == STEAM_PREREQ_STEAM_ENGINE
             ? "Games protected by Steam need it. It is checked by SHA-256 before use."
         : arch == STEAM_PREREQ_STEAM_CLIENT
             ? "Older Steam games need it. It is checked by SHA-256 before use."
             : "The installer will run through CorkDeck after SHA-256 verification.",
         ui->dim);
-    const struct ui_hint hints[] = {{UI_B, "Cancel download"}};
+    const struct ui_hint hints[] = {{UI_B, "Cancel"}};
     ui_footer(ui, hints, 1);
     ui_present(ui);
     SDL_Delay(16);
@@ -100,7 +109,15 @@ static unsigned int fetch(struct ui *ui, const char *root, unsigned int arch) {
   return v.error;
 }
 unsigned int steam_prerequisites_fetch_ui(struct ui *ui, const char *root, unsigned int arch) {
-  return steam_prereq_cached(root, arch) ? 0 : fetch(ui, root, arch);
+  return steam_prereq_cached(root, arch) ? 0 : fetch(ui, root, arch, 0);
+}
+int steam_mono_ensure_ui(struct ui *ui, const char *root, unsigned int guest) {
+  if (steam_mono_ready(root, guest)) return 1;
+  unsigned int error = fetch(ui, root, STEAM_PREREQ_MONO, guest);
+  if (!error) return 1;
+  if (error != STEAM_PREREQ_CANCELLED)
+    ui_message(ui, "Wine Mono setup failed", steam_prereq_error_text(error));
+  return 0;
 }
 int steam_prerequisites_ui(struct ui *ui, const char *root, uint32_t app,
                            const char *script,
@@ -146,11 +163,12 @@ int steam_prerequisites_ui(struct ui *ui, const char *root, uint32_t app,
              v.needs & STEAM_PREREQ_CUSTOM ? "Custom installer" : "");
     if (!rows[1].value[0])
       strcpy(rows[1].value, "Not detected");
-    rows[1].help = v.needs & STEAM_PREREQ_STEAMWORKS
+    rows[1].help = v.managed
+        ? "Play checks Wine Mono and installs missing .NET Framework and XNA support automatically."
+        : v.needs & STEAM_PREREQ_STEAMWORKS
         ? "This game imports Steamworks. CorkDeck sign-in and downloads do not "
           "provide its Steam client interfaces. Launch support is unverified."
-        : "These components are not automatically installed in this "
-          "first version. Graphics runtime stays unchanged.";
+        : "Play checks supported dependencies. Other installers may still be required.";
     for (i = 0; i < 2; ++i) {
       int result = steam_prereq_result(root, (unsigned)i);
       snprintf(rows[2 + i].label, sizeof(rows[2 + i].label),
@@ -198,7 +216,7 @@ int steam_prerequisites_ui(struct ui *ui, const char *root, uint32_t app,
                       "installed games may also use this component.",
                       "Install"))
         continue;
-      error = fetch(ui, root, arch);
+      error = fetch(ui, root, arch, 0);
       cached[arch] = !error;
       if (error) {
         snprintf(message, sizeof(message), "Error %u: %s", error,

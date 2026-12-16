@@ -142,10 +142,12 @@ static ME_Run *split_run_extents( ME_WrapContext *wc, ME_Run *run, int nVChar )
   run_split( editor, &cursor );
 
   run2 = cursor.run;
-  run2->script_analysis = run->script_analysis;
-
-  shape_run( wc->context, run );
-  shape_run( wc->context, run2 );
+  if (wc->para->nFlags & MEPF_COMPLEX)
+  {
+      run2->script_analysis = run->script_analysis;
+      if (FAILED( shape_run( wc->context, run ) ) || FAILED( shape_run( wc->context, run2 ) ))
+          wc->para->nFlags &= ~MEPF_COMPLEX;
+  }
   calc_run_extent(wc->context, wc->para, wc->nRow ? wc->nLeftMargin : wc->nFirstMargin, run);
 
   run2->pt.x = run->pt.x + run->nWidth;
@@ -167,10 +169,46 @@ static ME_Run *split_run_extents( ME_WrapContext *wc, ME_Run *run, int nVChar )
  * pixel horizontal position. This version rounds left (ie. if the second
  * character is at pixel position 8, then for cx=0..7 it returns 0).
  */
-static int find_split_point( ME_Context *c, int cx, ME_Run *run )
+static int find_split_point( ME_Context *c, int cx, ME_Run *run, int *first )
 {
-    if (!run->len || cx <= 0) return 0;
-    return ME_CharFromPointContext( c, cx, run, FALSE, FALSE );
+    int fit;
+    *first = 1;
+    if (run->len <= 1) return 0;
+#ifdef WINE_NX_SIMPLE_RICHEDIT
+    /* A hit test may return a caret inside a ligature or surrogate pair.
+     * Wrap only at whole clusters. itemize_para requests logical glyph order. */
+    if ((run->para->nFlags & MEPF_COMPLEX) && !(run->nFlags & MERF_NONTEXT) &&
+        run->script_analysis.fLogicalOrder && run->num_glyphs > 0 &&
+        run->clusters && run->advances && !run->clusters[0])
+    {
+        int i = 0, glyph = 0;
+        NX_RICH_STEP("wrap shaped clusters");
+        while (*first < run->len && !run->clusters[*first]) ++*first;
+        if (cx <= 0) return 0;
+        while (i < run->len)
+        {
+            int next = i + 1, end;
+            while (next < run->len && run->clusters[next] == glyph) ++next;
+            end = next == run->len ? run->num_glyphs : run->clusters[next];
+            if (end <= glyph || end > run->num_glyphs) return i;
+            for (; glyph < end; ++glyph)
+            {
+                if (run->advances[glyph] < 0 || run->advances[glyph] > cx) return i;
+                cx -= run->advances[glyph];
+            }
+            if (next == run->len) return i;
+            i = next;
+        }
+    }
+#endif
+    if (cx <= 0) return 0;
+    NX_RICH_STEP("measure fit");
+    fit = ME_CharFromPointContext( c, cx, run, FALSE, FALSE );
+    NX_RICH_STEP("fit ready");
+    /* The run already overflowed. A second measurement can round differently.
+     * Never pass a negative offset or create an empty trailing run. */
+    if (fit < 0) return 0;
+    return fit < run->len ? fit : run->len - 1;
 }
 
 static ME_Row *row_create( int height, int baseline, int width )
@@ -470,9 +508,9 @@ static ME_Run *ME_MaximizeSplit( ME_WrapContext *wc, ME_Run *run, int i )
 static ME_Run *ME_SplitByBacktracking( ME_WrapContext *wc, ME_Run *run, int loc )
 {
   ME_Run *new_run;
-  int i, idesp, len;
+  int i, idesp, len, first;
 
-  idesp = i = find_split_point( wc->context, loc, run );
+  idesp = i = find_split_point( wc->context, loc, run, &first );
   len = run->len;
   assert( len > 0 );
   assert( i < len );
@@ -529,12 +567,8 @@ static ME_Run *ME_SplitByBacktracking( ME_WrapContext *wc, ME_Run *run, int loc 
   }
   else
   {
-    /* split point inside first character - no choice but split after that char */
-    if (len != 1)
-      /* the run is more than 1 char, so we may split */
-      return split_run_extents( wc, run, 1 );
-
-    /* the run is one char, can't split it */
+    /* Keep an oversized first cluster intact, even on a very narrow row. */
+    if (first < len) return split_run_extents( wc, run, first );
     return run;
   }
 }
@@ -814,6 +848,31 @@ static HRESULT shape_para( ME_Context *c, ME_Paragraph *para )
     return hr;
 }
 
+static void prepare_run_layout( ME_Context *c, ME_Paragraph *para )
+{
+    /* Rewrapping can merge runs. Their old cluster arrays no longer
+     * describe the text, even if itemization fails this time. */
+    para->nFlags &= ~MEPF_COMPLEX;
+    if (c->editor->password_char) return;
+
+#ifdef WINE_NX_SIMPLE_RICHEDIT
+    /* Use the same GDI metrics for measurement, hit testing and drawing
+     * of ordinary LTR dialog text. Keep bidi and shaping for other runs. */
+    if (!(para->fmt.dwMask & PFM_RTLPARA && para->fmt.wEffects & PFE_RTLPARA))
+    {
+        int i;
+        for (i = 0; i < para->text->nLen; ++i)
+        {
+            WCHAR ch = para->text->szData[i];
+            if ((ch < ' ' || ch > '~') && ch != '\r' && ch != '\n' && ch != '\t') break;
+        }
+        if (i == para->text->nLen) return;
+    }
+#endif
+
+    if (SUCCEEDED( itemize_para( c, para ) )) shape_para( c, para );
+}
+
 static void ME_WrapTextParagraph( ME_TextEditor *editor, ME_Context *c, ME_Paragraph *para )
 {
   ME_Run *run;
@@ -828,22 +887,9 @@ static void ME_WrapTextParagraph( ME_TextEditor *editor, ME_Context *c, ME_Parag
   /* Calculate paragraph numbering label */
   para_num_init( c, para );
 
-  /* For now treating all non-password text as complex for better testing */
-  if (!c->editor->password_char /* &&
-      ScriptIsComplex( tp->member.para.text->szData, tp->member.para.text->nLen, SIC_COMPLEX ) == S_OK */)
-  {
-      if (SUCCEEDED( itemize_para( c, para ) ))
-          shape_para( c, para );
-  }
-  else
-  {
-      /* If the user has just converted a normal rich editor with already
-       * existing text into a password input, the text may contain paragraphs
-       * with MEPF_COMPLEX set.  Since we don't really shape any paragraphs
-       * here, we need to ensure that the MEPF_COMPLEX flag is unset.
-       */
-      para->nFlags &= ~MEPF_COMPLEX;
-  }
+  if (para->text->nLen > 2) NX_RICH_STEP("layout paragraph");
+  prepare_run_layout( c, para );
+  if (para->text->nLen > 2) NX_RICH_STEP("runs ready");
 
   wc.context = c;
   wc.para = para;
@@ -902,6 +948,7 @@ static void ME_WrapTextParagraph( ME_TextEditor *editor, ME_Context *c, ME_Parag
     if (wc.nRow && run == wc.pRowStart) wc.pt.y += linespace;
   }
   ME_WrapEndParagraph( &wc );
+  if (para->text->nLen > 2) NX_RICH_STEP("wrapped paragraph");
   if (!(para->fmt.dwMask & PFM_TABLE && para->fmt.wEffects & PFE_TABLE) &&
       (para->fmt.dwMask & PFM_BORDER) && (para->fmt.wBorders & 8))
     wc.pt.y += border;

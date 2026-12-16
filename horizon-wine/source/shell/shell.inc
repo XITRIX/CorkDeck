@@ -209,6 +209,8 @@ static int sh_is_steam( struct launcher *l, int index )
     if (sh.known[index] & 1) return sh.steam[index];
     sh.known[index] |= 1;
     sh.steam[index] = 0;
+    sh.app_id[index] = 0;
+    if (launcher_is_local_game( l->options->runtime_dir, l->programs[index].path )) return 0;
     snprintf( dir, sizeof(dir), "%s", l->programs[index].path );
     for (depth = 0; depth < 8; depth++)
     {
@@ -949,6 +951,17 @@ static int sh_settings_has( const struct sh_settings *s, const struct app_settin
     /* Without developer mode its switch is all there is of diagnostics. */
     if (def->group == APP_GROUP_DIAGNOSTICS && def->id != APP_SET_DEVELOPER && !sh.developer) return 0;
     if (!s->p && def->id == APP_SET_SHARPNESS) return s->resolved.values[APP_SET_UPSCALING].effective == 1;
+#ifdef __SWITCH2__
+    if (def->id == APP_SET_BOX64_DYNAREC || def->id == APP_SET_BOX64_LINKS)
+    {
+#ifndef WINE_NX_BOX64_DYNAREC
+        return 0;
+#endif
+        if (s->p && s->resolved.values[APP_SET_TRANSLATOR].effective == 1) return 0;
+        if (s->p && s->p->machine != 0x014c && s->p->machine != 0x8664) return 0;
+        if (def->id == APP_SET_BOX64_LINKS && !s->resolved.values[APP_SET_BOX64_DYNAREC].effective) return 0;
+    }
+#endif
     if (!s->p) return def->global_key != NULL;
     if (!def->profile_key) return 0;
     if (def->id == APP_SET_DIAGNOSTICS_MODE) return 0;
@@ -960,6 +973,9 @@ static int sh_settings_has( const struct sh_settings *s, const struct app_settin
     return 1;
 }
 
+#ifdef __SWITCH2__
+#include "../fex_staged.h"
+#endif
 static void sh_settings_resolve( struct sh_settings *s )
 {
     struct launcher *l = s->l;
@@ -970,6 +986,9 @@ static void sh_settings_resolve( struct sh_settings *s )
     if (s->p)
     {
         limits.machine = s->p->machine;
+#ifdef __SWITCH2__
+        limits.fex_installed = nx_fex_staged_available(l->options->runtime_dir, limits.machine);
+#endif
         limits.vulkan = l->options->vulkan;
         limits.four_cores_available = l->options->four_cores_available;
         runtime_file( l, "lsfg/Lossless.dll", path, sizeof(path) );
@@ -1096,8 +1115,11 @@ static void sh_settings_change( struct sh_settings *s, int id )
 
         snprintf( first, sizeof(first), "%s", sh_tr( "Default" ) );
         items[count++] = first;
-        for (i = 0; i < option->value_count && count <= APP_SETTING_CHOICES; i++) items[count++] = option->value_names[i];
+        /* Automatic SMC is the Default row above. Keep the explicit choices. */
+        for (i = 0; i < option->value_count && count <= APP_SETTING_CHOICES; i++)
+            if (strcmp( option->values[i], "auto" )) items[count++] = option->value_names[i];
         current = launcher_kv_get( &s->profile, option->name, value, sizeof(value) ) ? nx_fex_option_choice( option, value ) + 1 : 0;
+        if (current >= count) current = 0;
         chosen = ui_menu( ui, sh_fex_title( option ), items, count, current < 0 ? 0 : current );
         ui_start_screen( ui );
         if (chosen < 0) return;
@@ -1970,16 +1992,23 @@ static void sh_manage( struct launcher *l, int index, int *gone )
     struct program *p = &l->programs[index];
     struct app_record *record = sh_record( l, index );
     const char *items[9];
-    int count = 0, chosen, favorite, category, art, shortcut, locate = -1, hide, remove_item, delete_item;
+    int count = 0, chosen, favorite, category, art, shortcut, locate = -1, check_files = -1, update_game = -1, hide, remove_item, delete_item;
 
     items[favorite = count++] = sh_tr( p->favorite ? "Remove from favourites" : "Add to favourites" );
     items[category = count++] = sh_tr( "Category" );
     items[art = count++] = sh_tr( "Download artwork" );
     items[shortcut = count++] = sh_tr( "Create a HOME menu shortcut" );
     if (p->missing) items[locate = count++] = sh_tr( "Locate the program" );
+    if (!p->missing && sh_is_steam( l, index ) && sh.app_id[index])
+    {
+        items[update_game = count++] = sh_tr( "Check for updates" );
+        items[check_files = count++] = sh_tr( "Check for missing files" );
+    }
     items[hide = count++] = sh_tr( p->settings.hidden ? "Show in the library" : "Hide from the library" );
     items[remove_item = count++] = sh_tr( "Remove from the library" );
-    items[delete_item = count++] = sh_tr( "Delete from the card" );
+    delete_item = -1;
+    if (!launcher_is_local_game( l->options->runtime_dir, p->path ))
+        items[delete_item = count++] = sh_tr( "Delete from the card" );
     chosen = ui_menu( &l->ui, p->title, items, count, 0 );
     ui_start_screen( &l->ui );
     if (chosen < 0) return;
@@ -2001,6 +2030,16 @@ static void sh_manage( struct launcher *l, int index, int *gone )
             snprintf( record->category, sizeof(record->category), "%s", text );
             if (!app_record_save( l->options->runtime_dir, record )) ui_toast( &l->ui, "Could not save the category", 2500 );
         }
+    }
+    else if (chosen == update_game)
+    {
+        steam_ui_repair_libraries( &l->ui, sh.app_id[index], STEAM_UPDATE_GAME );
+        sh_forget( index );
+    }
+    else if (chosen == check_files)
+    {
+        steam_ui_check_missing( &l->ui, sh.app_id[index] );
+        sh_forget( index );
     }
     else if (chosen == art) download_artwork( l, p );
     else if (chosen == shortcut)
@@ -2074,22 +2113,47 @@ static int sh_side_card( struct ui *ui, int x, int y, int w, const char *title, 
 
 /* What the program's file asks for that Windows here does not have. A missing
  * part of Microsoft's Visual C++ 2015-2022 package is fetched from Microsoft,
- * checked, and its libraries are put in the Windows folder -- once for each
- * architecture, for any program, with nothing to press. Returns -1 when the
+ * checked and added to the relevant Windows folder. The import scan is
+ * authoritative even after a previous successful repair. Returns -1 when the
  * user chose not to start, 0 to go on. */
-static int sh_dependencies( struct launcher *l, struct program *p )
+static int sh_dependencies( struct launcher *l, struct program *p, unsigned app )
 {
     struct ui *ui = &l->ui;
     struct steam_prereq_missing missing;
     char names[400] = "", text[900];
     unsigned int i, error, added = 0, kept = 0;
+    int repair_status = 0;
+    char shipping[512], installed[512];
+    unsigned int depots = 0;
+    const char *exe = launcher_shipping_target( p->path, shipping, sizeof(shipping), l->options->machine_of );
 
-    if (!steam_prereq_missing( l->options->runtime_dir, p->path, &missing ) || !missing.count) return 0;
+    int local = launcher_is_local_game( l->options->runtime_dir, p->path );
+    if (!local && app && steam_storage_directory( l->options->runtime_dir, app, installed ))
+        depots = steam_prereq_depots( installed );
+    if (depots) launcher_log( "[SHELL] Shared dependency mask=%x for app=%u", depots, app );
+    if (!steam_prereq_check( l->options->runtime_dir, exe, depots, &missing )) return 0;
+    /* mscoree.dll is only the loader. Even a clean DLL scan can lack Mono. */
+    if (missing.managed && !steam_mono_ensure_ui( ui, l->options->runtime_dir, missing.architecture )) return -1;
+    if (missing.repair && !local)
+    {
+        unsigned mask = missing.repair;
+        if (mask & 4u) mask |= 3u; /* Vorbisfile also needs Vorbis and Ogg. */
+        launcher_log( "[SHELL] Game libraries app=%u missing=%x delayed=%x", app, missing.repair, missing.delayed );
+        if (app && steam_ui_online())
+        {
+            repair_status = steam_ui_repair_libraries( ui, app, mask );
+            if (repair_status < 0) return -1;
+            if (!steam_prereq_check( l->options->runtime_dir, exe, depots, &missing )) return 0;
+            launcher_log( "[SHELL] After Steam check missing=%x delayed=%x", missing.repair, missing.delayed );
+        }
+    }
+    if (local && !missing.vc14) return 0;
+    if (!missing.count) return 0;
     for (i = 0; i < missing.count; i++)
         snprintf( names + strlen( names ), sizeof(names) - strlen( names ), "%s%s", i ? ", " : "", missing.names[i] );
     launcher_log( "[SHELL] \"%s\" asks for libraries that are not here: %s%s", p->title, names,
                   missing.vc14 ? " (Visual C++ 2015-2022)" : "" );
-    if (missing.vc14 && !steam_prereq_tried( l->options->runtime_dir, missing.architecture, 0 ))
+    if (missing.vc14)
     {
         error = steam_prerequisites_fetch_ui( ui, l->options->runtime_dir, missing.architecture );
         if (error == STEAM_PREREQ_CANCELLED) return -1;
@@ -2099,8 +2163,6 @@ static int sh_dependencies( struct launcher *l, struct program *p )
             ui_progress_update( ui, "Microsoft libraries", sh_tr( "Adding Microsoft Visual C++ 2015-2022 to Windows..." ), 0, 0 );
             error = steam_prereq_unpack( l->options->runtime_dir, missing.architecture, &added, &kept );
             ui_progress_end( ui );
-            /* Tried means the package was read: a download that failed is tried again. */
-            if (!error) steam_prereq_tried( l->options->runtime_dir, missing.architecture, 1 );
         }
         launcher_log( "[SHELL] Visual C++ 2015-2022 %s for \"%s\": error %u, %u libraries added, %u already there",
                       missing.architecture ? "x64" : "x86", p->title, error, added, kept );
@@ -2111,13 +2173,26 @@ static int sh_dependencies( struct launcher *l, struct program *p )
                       names, error );
             return ui_confirm( ui, sh_tr( "Microsoft libraries" ), text, sh_tr( "Play anyway" ) ) ? 0 : -1;
         }
-        if (!steam_prereq_missing( l->options->runtime_dir, p->path, &missing ) || !missing.count)
+        if (!steam_prereq_check( l->options->runtime_dir, exe, depots, &missing ))
+            return ui_confirm( ui, sh_tr( "Microsoft libraries" ),
+                               "CorkDeck could not verify the required libraries after installation.",
+                               sh_tr( "Play anyway" ) ) ? 0 : -1;
+        if (!missing.count)
         {
             ui_toast( ui, "Microsoft Visual C++ 2015-2022 was added for this game", 3000 );
             return 0;
         }
         for (names[0] = 0, i = 0; i < missing.count; i++)
             snprintf( names + strlen( names ), sizeof(names) - strlen( names ), "%s%s", i ? ", " : "", missing.names[i] );
+    }
+    if (local) return 0;
+    if (missing.repair)
+    {
+        const char *reason = !steam_ui_online() ? "Connect to Steam and press Play again to check the installed version." :
+                             repair_status ? "Steam did not supply these files for the installed version." :
+                                             "CorkDeck could not restore these files from Steam. Check the connection and game version.";
+        snprintf( text, sizeof(text), "Missing startup libraries: %s. %s", names, reason );
+        return ui_confirm( ui, "Game dependencies", text, sh_tr( "Play anyway" ) ) ? 0 : -1;
     }
     snprintf( text, sizeof(text),
               sh_tr( "This game asks for libraries that are not installed: %s. CorkDeck has no automatic installation for them yet. The game may not start." ),
@@ -2260,13 +2335,16 @@ static int sh_app_page( struct launcher *l, int index, char *target, size_t size
                 ui_sound( ui, LAUNCHER_SOUND_ACCEPT );
                 if (focus == 0)
                 {
-                    if (p->missing)
+                    if (steam_update_blocked( l->options->runtime_dir, p->path ))
+                        ui_message( ui, "Update incomplete", "Use Manage > Check for updates to finish this game before playing." );
+                    else if (p->missing)
                         ui_message( ui, sh_tr( "Program unavailable" ),
                                     sh_tr( "The program's file is not where it was. Connect its drive, or use Manage > Locate the program." ) );
                     else
                     {
-                        if (!sh_legacy_steam( l, p ) && !sh_steam_engine( l, p ) && !sh_dependencies( l, p ) &&
-                            start_program( l, p, target, size )) return 1;
+                        if ((launcher_is_local_game( l->options->runtime_dir, p->path ) ||
+                             (!sh_legacy_steam( l, p ) && !sh_steam_engine( l, p ))) &&
+                            start_program( l, p, target, size, &sh.app_id[index] )) return 1;
                     }
                     ui_start_screen( ui );
                 }
@@ -2301,7 +2379,9 @@ static int sh_app_page( struct launcher *l, int index, char *target, size_t size
                 dxvk_resolve_version( (enum dxvk_source)s.resolved.values[APP_SET_DXVK_SOURCE].effective,
                                       l->options->runtime_dir, p->machine, s.resolved.values[APP_SET_DXVK_VERSION].text, &dxvk );
             has_last = p->catalog_id && app_record_sessions( l->options->runtime_dir, p->catalog_id, &last, 1 );
-            if (p->missing || !steam_prereq_missing( l->options->runtime_dir, p->path, &libraries )) libraries.count = 0;
+            char shipping[512];
+            const char *exe = launcher_shipping_target( p->path, shipping, sizeof(shipping), l->options->machine_of );
+            if (p->missing || !steam_prereq_missing( l->options->runtime_dir, exe, &libraries )) libraries.count = 0;
             dirty = 0;
         }
         sh_frame_begin( l );
@@ -2764,7 +2844,7 @@ static void sh_maintenance( struct launcher *l )
 {
     struct sh_row rows[6];
     char text[512];
-    int selection = 0, chosen, tone;
+    int selection = 0, chosen, tone, count = sizeof(rows) / sizeof(rows[0]);
 
     for (;;)
     {
@@ -2796,8 +2876,16 @@ static void sh_maintenance( struct launcher *l )
         rows[5].section = "About CorkDeck";
         snprintf( rows[3].value, sizeof(rows[3].value), "%s", steam_ui_online() ? "OK - signed in" : "Sign in to Steam" );
         rows[3].tone = steam_ui_online() ? UI_VALUE_SUCCESS : UI_VALUE_NORMAL;
-        chosen = sh_rows( l, "Maintenance", "Version " CORKDECK_VERSION, rows, 6, &selection );
+#ifdef __SWITCH2__
+        /* The original Switch setup and forwarder do not apply on Switch 2. */
+        memmove( rows + 1, rows + 3, 3 * sizeof(*rows) );
+        count -= 2;
+#endif
+        chosen = sh_rows( l, "Maintenance", "Version " CORKDECK_VERSION, rows, count, &selection );
         if (chosen < 0) return;
+#ifdef __SWITCH2__
+        if (chosen > 0) chosen += 2;
+#endif
         if (chosen == 0) launcher_dlls_open( l->dlls );
         else if (chosen == 1) quick_setup( l );
         else if (chosen == 2) make_forwarder( l );
@@ -3951,9 +4039,9 @@ static void sh_search( struct launcher *l )
     sh_rebuild( l, -1 );
 }
 
-static void sh_add( struct launcher *l )
+static void sh_add( struct launcher *l, int local )
 {
-    int added = add_game( l );
+    int added = add_game( l, local );
 
     if (added >= 0)
     {
@@ -4063,7 +4151,7 @@ static void sh_category_add( struct launcher *l )
 static void sh_item_menu( struct launcher *l, int item )
 {
     const char *items[7];
-    int chosen, gone = 0, count = 0, add, search, category = -1, manage = -1, fill = -1, take = -1;
+    int chosen, gone = 0, count = 0, add, local, search, category = -1, manage = -1, fill = -1, take = -1;
 
     if (sh.page == PAGE_LIBRARY && sh.tab == TAB_CATEGORY)
     {
@@ -4072,13 +4160,14 @@ static void sh_item_menu( struct launcher *l, int item )
     }
     if (item >= 0) items[manage = count++] = sh_tr( "Manage this application" );
     items[add = count++] = sh_tr( "Add a program from the card" );
+    items[local = count++] = sh_tr( "Add local game folder" );
     items[search = count++] = sh_tr( "Search" );
     if (sh.page == PAGE_LIBRARY) items[category = count++] = sh_tr( "Choose or create a category" );
     chosen = ui_menu( &l->ui, sh_tr( "Actions" ), items, count, 0 );
     ui_start_screen( &l->ui );
     if (chosen < 0) return;
     if (chosen == manage) sh_manage( l, item, &gone );
-    else if (chosen == add) sh_add( l );
+    else if (chosen == add || chosen == local) sh_add( l, chosen == local );
     else if (chosen == search) sh_search( l );
     else if (chosen == category) sh_category_choose( l );
     else if (chosen == fill) sh_category_add( l );
@@ -4134,7 +4223,7 @@ static int shell_run( struct launcher *l, char *target, size_t size )
     ui_start_screen( ui );
     while (ui_begin_frame( ui ))
     {
-#ifdef __SWITCH__
+#ifdef CORKDECK_BUILTIN_UPDATER
         const char *version = corkdeck_pending_update();
         if (version)
         {
@@ -4162,7 +4251,7 @@ static int shell_run( struct launcher *l, char *target, size_t size )
             if (describe_program( l, &prerequisite, requested ))
             {
                 prerequisite.settings.d3d = LAUNCHER_D3D_WINE;
-                if (start_program( l, &prerequisite, target, size )) { sh_art_stop(); ui->global_key = NULL; return 1; }
+                if (start_program( l, &prerequisite, target, size, NULL )) { sh_art_stop(); ui->global_key = NULL; return 1; }
             }
         }
         pump_icons( l );

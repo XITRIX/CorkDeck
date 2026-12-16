@@ -54,6 +54,9 @@ static pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef WINE_NX_LSFG
 #include "../../horizon-wine/source/lsfg.h"
 #endif
+#ifdef __SWITCH2__
+#include "../../horizon-wine/source/diagnostics/gpu_trace.h"
+#endif
 #ifdef __SWITCH__
 #include "../../horizon-wine/source/native_heap.h"
 #include "../../horizon-wine/source/osk.h"
@@ -66,18 +69,19 @@ static pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nx_upscaling_mode;
 static float nx_upscaling_sharpness = 0.4f;
 
-#if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
-/* mesa-switch's loaderless NVK (build-mesa-switch.sh) is linked into the Switch
- * runtime, which has no dynamic linker. */
+#if defined(__SWITCH__) && defined(WINE_NX_VULKAN)
+/* The Switch runtime links its Vulkan driver directly. */
 extern int wine_nx_vk_swapchain_acquire( void );
 extern void wine_nx_vk_swapchain_release( void );
 extern PFN_vkVoidFunction wine_nx_vkGetDeviceProcAddr( VkDevice device, const char *name ) __asm__("vkGetDeviceProcAddr");
 extern PFN_vkVoidFunction wine_nx_vkGetInstanceProcAddr( VkInstance instance, const char *name ) __asm__("vkGetInstanceProcAddr");
+#ifdef WINE_NX_MESA_SWITCH
 extern VkResult wine_nx_vk_allocate_shared_memory( VkDevice device,
                                                     const VkMemoryAllocateInfo *allocate_info,
                                                     uint32_t nvmap_id, VkDeviceMemory *memory_out );
 extern BOOL wine_nx_vk_export_memory( VkDeviceMemory memory, uint32_t *nvmap_id,
                                       void **reference );
+#endif
 
 static uint64_t nx_frame_interval;
 static VkPresentModeKHR nx_present_mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -121,6 +125,17 @@ static void nx_pace_present( uint64_t *previous )
 
 /* [NXVK] lines in the runtime's log: this build keeps no TRACE output. */
 extern void wine_nx_runtime_trace( const char *msg ) __attribute__((weak));
+
+#ifdef __SWITCH2__
+extern void nx_native_worker( unsigned int, const char *, uintptr_t ) __attribute__((weak));
+
+/* Preserve device lifetime transitions even if the buffered guest log cuts off. */
+static void nx_vk_device_event( const char *step, VkDevice client )
+{
+    if (nx_native_worker)
+        nx_native_worker( HandleToULong(NtCurrentTeb()->ClientId.UniqueThread), step, (uintptr_t)client );
+}
+#endif
 
 static void nx_vk_trace( const char *format, ... )
 {
@@ -232,6 +247,10 @@ struct device_memory
     struct vulkan_device_memory obj;
     VkDeviceSize size;
     void *vm_map;
+#ifdef __SWITCH2__
+    struct vulkan_device *cached_device;
+    struct device_memory *cached_next;
+#endif
 
     D3DKMT_HANDLE local;
     D3DKMT_HANDLE global;
@@ -307,7 +326,7 @@ struct swapchain
     struct nx_osk_overlay *nx_osk;
     struct nx_cursor_overlay *nx_cursor;
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     uint64_t nx_last_present;
     VkPresentModeKHR nx_present_mode;
 #endif
@@ -321,7 +340,8 @@ struct swapchain
     /* fs hack data below */
     UINT fshack_dpi;
     VkExtent2D host_extents;
-    VkCommandPool *cmd_pools; /* VkCommandPool[device->queue_count] */
+    uint32_t cmd_pool_count;
+    VkCommandPool *cmd_pools; /* indexed by queue family */
     VkDeviceMemory user_image_memory;
     uint32_t n_images;
     struct fs_hack_image *fs_hack_images; /* struct fs_hack_image[n_images] */
@@ -330,6 +350,7 @@ struct swapchain
     VkDescriptorSetLayout descriptor_set_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline;
+    BOOL copy_only;          /* same-size guest image copied into the display */
     BOOL fsr;                /* pipeline is EASU, and rcas_pipeline follows it */
     VkPipeline rcas_pipeline;
 };
@@ -380,6 +401,15 @@ static LONG nx_host_import_logs;
  * DXVK sub-allocates, so an allocator that churns or fails shows nowhere else. */
 static LONG nx_memory_allocs, nx_memory_frees, nx_memory_imports, nx_memory_failure_logs;
 static LONGLONG nx_memory_alloc_bytes, nx_memory_free_bytes;
+
+#ifdef __SWITCH2__
+unsigned long long wine_nx_vk_live_bytes(void)
+{
+    LONGLONG freed = __atomic_load_n( &nx_memory_free_bytes, __ATOMIC_RELAXED );
+    LONGLONG allocated = __atomic_load_n( &nx_memory_alloc_bytes, __ATOMIC_RELAXED );
+    return allocated > freed ? allocated - freed : 0;
+}
+#endif
 
 static void nx_memory_note_alloc( VkDeviceSize size, BOOL imported )
 {
@@ -442,19 +472,188 @@ static BOOL nx_can_import_fragmented_memory( const VkMemoryAllocateInfo *info )
     {
         if (next->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO &&
             (((const VkMemoryAllocateFlagsInfo *)next)->flags &
-             (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)))
+             (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT
+#ifndef __SWITCH2__
+              | VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT
+#endif
+             )))
             return FALSE;
         if (next->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO &&
             ((const VkMemoryOpaqueCaptureAddressAllocateInfo *)next)->opaqueCaptureAddress)
             return FALSE;
-        if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO &&
-            (((const VkMemoryDedicatedAllocateInfo *)next)->image || ((const VkMemoryDedicatedAllocateInfo *)next)->buffer))
-            return FALSE;
+        if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+        {
+            const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)next;
+#ifdef __SWITCH2__
+            /* Keep the resource and its exact requirements on the import chain. */
+            if (dedicated->image && dedicated->buffer) return FALSE;
+#else
+            if (dedicated->image || dedicated->buffer) return FALSE;
+#endif
+        }
         if (next->sType == VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_MEMORY_ALLOCATE_INFO_NV ||
             next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_TENSOR_ARM)
             return FALSE;
     }
     return TRUE;
+}
+#endif
+
+#if defined(__SWITCH__) && defined(__SWITCH2__)
+/* Imported host pointers can allocate successfully but cannot back tiled
+ * images on OunceVK. Keep a single unused native block only for repeated
+ * zero-initialized 64 MiB heaps. Never recycle previously bound contents. */
+static BOOL nx_image_block_request( const VkMemoryAllocateInfo *info, uint32_t flags )
+{
+    const VkBaseInStructure *node;
+    BOOL zero = FALSE;
+    if (flags != VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT || info->allocationSize != 64 * UINT64_C(1048576))
+        return FALSE;
+    for (node = info->pNext; node; node = node->pNext)
+    {
+        if (node->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+        {
+            const VkMemoryAllocateFlagsInfo *f = (const VkMemoryAllocateFlagsInfo *)node;
+            if (zero || f->flags != VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT) return FALSE;
+            zero = TRUE;
+            continue;
+        }
+        if (node->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+        {
+            const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)node;
+            if (!dedicated->image && !dedicated->buffer) continue;
+        }
+        return FALSE;
+    }
+    return zero;
+}
+
+/* A native image reserve competes with the guest allocator on UMA.
+ * A CPU commit can fail before the driver ever needs the block. Sample
+ * at presentation, outside Wine's mapping and allocator locks. */
+static void nx_trim_image_block( struct vulkan_device *device )
+{
+    VkDeviceMemory block;
+    size_t available;
+
+    if (!__atomic_load_n( &device->nx_image_block, __ATOMIC_ACQUIRE )) return;
+    available = wine_nx_native_heap_free_exact();
+    if (available >= UINT64_C(1024) * 1048576) return;
+    block = __atomic_exchange_n( &device->nx_image_block, VK_NULL_HANDLE, __ATOMIC_ACQ_REL );
+    if (!block) return;
+    device->p_vkFreeMemory( device->host.device, block, NULL );
+    nx_vk_trace( "[NXVK] returned unused 64 MiB image reserve at %llu MiB free",
+                 (unsigned long long)(available >> 20) );
+}
+
+static VkResult nx_image_block_retry( struct vulkan_device *device, const VkMemoryAllocateInfo *info,
+                                      uint32_t flags, VkResult result, VkDeviceMemory *out )
+{
+    VkDeviceMemory block = VK_NULL_HANDLE;
+    BOOL match = nx_image_block_request( info, flags );
+    if (result == VK_SUCCESS && match &&
+        __atomic_add_fetch( &device->nx_image_requests, 1, __ATOMIC_RELAXED ) == 2 &&
+        wine_nx_native_heap_free_exact() >= UINT64_C(2048) * 1048576)
+    {
+        VkResult extra = device->p_vkAllocateMemory( device->host.device, info, NULL, &block );
+        if (extra == VK_SUCCESS)
+        {
+            device->nx_image_type = info->memoryTypeIndex;
+            __atomic_store_n( &device->nx_image_block, block, __ATOMIC_RELEASE );
+        }
+        nx_vk_trace( "[NXVK] native image block type=%u result=%d", info->memoryTypeIndex, extra );
+    }
+    if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) return result;
+    block = __atomic_exchange_n( &device->nx_image_block, VK_NULL_HANDLE, __ATOMIC_ACQ_REL );
+    if (!block) return result;
+    if (match && device->nx_image_type == info->memoryTypeIndex)
+    {
+        *out = block;
+        nx_vk_trace( "[NXVK] claimed native image block type=%u", info->memoryTypeIndex );
+        return VK_SUCCESS;
+    }
+    /* A different allocation needs the space first. Return the block and
+     * retry its original request unchanged, without any type substitution. */
+    device->p_vkFreeMemory( device->host.device, block, NULL );
+    *out = VK_NULL_HANDLE;
+    result = device->p_vkAllocateMemory( device->host.device, info, NULL, out );
+    nx_vk_trace( "[NXVK] released native image block for type=%u bytes=%llu retry=%d",
+                 info->memoryTypeIndex, (unsigned long long)info->allocationSize, result );
+    return result;
+}
+#endif
+
+#ifdef __SWITCH2__
+/* OunceVK imports cached host pages only. DXVK persistently maps coherent
+ * buffers. Publish CPU writes before a queue submission and discard stale
+ * lines on completion. Clean + invalidate also preserves unrelated CPU
+ * writes in a different mapped suballocation. Never retain a freed mapping
+ * or hold the list lock across a driver call. */
+extern void armDCacheFlush( void *, size_t );
+static struct device_memory *nx_cached_maps;
+static pthread_mutex_t nx_cached_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void nx_cache_mapping( struct device_memory *memory, BOOL mapped )
+{
+    struct device_memory **cursor;
+    if (!memory->cached_device) return;
+    pthread_mutex_lock( &nx_cached_lock );
+    for (cursor = &nx_cached_maps; *cursor && *cursor != memory; cursor = &(*cursor)->cached_next) {}
+    if (mapped && !*cursor)
+    {
+        armDCacheFlush( memory->vm_map, memory->size );
+        memory->cached_next = nx_cached_maps;
+        nx_cached_maps = memory;
+    }
+    else if (!mapped && *cursor)
+    {
+        armDCacheFlush( memory->vm_map, memory->size );
+        *cursor = memory->cached_next;
+        memory->cached_next = NULL;
+    }
+    pthread_mutex_unlock( &nx_cached_lock );
+}
+
+void wine_nx_vk_sync_cached( struct vulkan_device *device )
+{
+    struct device_memory *memory;
+    if (!zero_bits) return;
+    pthread_mutex_lock( &nx_cached_lock );
+    for (memory = nx_cached_maps; memory; memory = memory->cached_next)
+        if (memory->cached_device == device) armDCacheFlush( memory->vm_map, memory->size );
+    pthread_mutex_unlock( &nx_cached_lock );
+}
+
+/* Only substitute the cached UMA equivalent on the same heap. Image
+ * layouts and external sharing require the original type. */
+static BOOL nx_cached_buffer_type( const VkPhysicalDeviceMemoryProperties *props, uint32_t bits,
+                                   VkMemoryAllocateInfo *info, uint32_t flags )
+{
+    const VkBaseInStructure *node;
+    uint32_t i, src = info->memoryTypeIndex;
+    const uint32_t uma = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    if (!zero_bits || flags != (uma | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return FALSE;
+    for (node = info->pNext; node; node = node->pNext)
+    {
+        if (node->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+        {
+            if (((const VkMemoryDedicatedAllocateInfo *)node)->image) return FALSE;
+        }
+        else if (node->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+        {
+            if (((const VkMemoryAllocateFlagsInfo *)node)->flags & ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
+                return FALSE;
+        }
+        else if (node->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) return FALSE;
+    }
+    for (i = 0; i < props->memoryTypeCount; ++i)
+    {
+        if (!(bits & (1u << i)) || props->memoryTypes[i].heapIndex != props->memoryTypes[src].heapIndex ||
+            props->memoryTypes[i].propertyFlags != (uma | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) continue;
+        info->memoryTypeIndex = i;
+        return TRUE;
+    }
+    return FALSE;
 }
 #endif
 
@@ -476,20 +675,68 @@ static VkResult import_external_host_memory( struct vulkan_device *device, VkMem
 
     if (!(props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex)))
     {
-        /* If requested memory type is not allowed to use external memory, try to find a supported compatible type. */
-        uint32_t mask = mem_flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
+#ifdef __SWITCH2__
+        /* OunceVK may expose a cached host-import type for an ordinary
+         * coherent UMA allocation. Keep dedicated bindings on their original
+         * type. Only allow the host cache policy to differ on the same heap. */
+        if (!zero_bits)
         {
-            if (!(props.memoryTypeBits & (1u << i))) continue;
-            if ((physical_device->memory_properties.memoryTypes[i].propertyFlags & mask) != mask) continue;
+            const VkBaseInStructure *node;
+            const VkMemoryType *types = physical_device->memory_properties.memoryTypes;
+            uint32_t src = alloc_info->memoryTypeIndex;
 
-            TRACE( "Memory type not compatible with host memory, using %u instead\n", i );
-            alloc_info->memoryTypeIndex = i;
-            break;
+            nx_vk_trace( "[NXVK] host types=%#x requested=%u flags=%#x heap=%u",
+                         props.memoryTypeBits, src, mem_flags, types[src].heapIndex );
+            for (node = alloc_info->pNext; node; node = node->pNext)
+            {
+                if (node->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+                {
+                    const VkMemoryDedicatedAllocateInfo *dedicated = (const VkMemoryDedicatedAllocateInfo *)node;
+                    if (dedicated->image || dedicated->buffer) return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            if (!(mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return VK_ERROR_FEATURE_NOT_PRESENT;
+            for (i = 0; i < physical_device->memory_properties.memoryTypeCount; ++i)
+            {
+                if (!(props.memoryTypeBits & (1u << i))) continue;
+                nx_vk_trace( "[NXVK] import candidate=%u flags=%#x heap=%u", i, types[i].propertyFlags, types[i].heapIndex );
+                if (types[i].heapIndex != types[src].heapIndex) continue;
+                if (types[i].propertyFlags != mem_flags &&
+                    types[i].propertyFlags != (mem_flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) continue;
+                alloc_info->memoryTypeIndex = i;
+                break;
+            }
+            if (i == physical_device->memory_properties.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (i == physical_device->memory_properties.memoryTypeCount)
+        else
+#endif
         {
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            /* If requested memory type is not allowed to use external memory, try to find a supported compatible type. */
+            uint32_t mask = mem_flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
+            {
+                if (!(props.memoryTypeBits & (1u << i))) continue;
+                if ((physical_device->memory_properties.memoryTypes[i].propertyFlags & mask) != mask) continue;
+
+                TRACE( "Memory type not compatible with host memory, using %u instead\n", i );
+                alloc_info->memoryTypeIndex = i;
+                break;
+            }
+            if (i == physical_device->memory_properties.memoryTypeCount)
+            {
+#ifdef __SWITCH2__
+                if (!nx_cached_buffer_type( &physical_device->memory_properties, props.memoryTypeBits,
+                                            alloc_info, mem_flags ))
+#endif
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+#ifdef __SWITCH2__
+                /* Publish the initial zero fill before the GPU can use this buffer. */
+                armDCacheFlush( mapping, alloc_info->allocationSize );
+                if (__atomic_load_n( &nx_host_import_logs, __ATOMIC_RELAXED ) < 8)
+                    nx_vk_trace( "[NXVK] WoW64 cached import type=%u bytes=%llu, explicit cache sync",
+                                 alloc_info->memoryTypeIndex, (unsigned long long)alloc_info->allocationSize );
+#endif
+            }
         }
     }
 
@@ -552,6 +799,9 @@ static VkResult allocate_external_host_memory( struct vulkan_device *device, VkM
 #endif
         alloc_size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), &mapping, &alloc_size, MEM_RELEASE );
+#ifdef __SWITCH2__
+        if (!zero_bits) return res;
+#endif
         if (res == VK_ERROR_FEATURE_NOT_PRESENT) return VK_SUCCESS;
     }
     return res;
@@ -958,7 +1208,8 @@ static BOOL add_instance_extension( const char *extension, size_t len, struct vu
     return FALSE;
 }
 
-#ifdef __SWITCH__
+/* OunceVK must receive only the negotiated instance extensions. */
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
 static VkBool32 VKAPI_CALL wine_nx_vk_debug_cb(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT types,
@@ -1003,7 +1254,7 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
     list_init( &instance->report_callbacks );
 
     if ((res = convert_instance_create_info( &pool, create_info, instance ))) goto failed;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
     {
         const char *exts[64];
         uint32_t j, n = create_info->enabledExtensionCount;
@@ -1146,7 +1397,10 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     }
     else if (physical_device->external_memory_align)
     {
-        device->extensions.has_VK_KHR_external_memory = 1;
+        /* Host memory import can use Vulkan 1.1 core external memory. An
+         * implementation need not also advertise the legacy extension name. */
+        if (physical_device->extensions.has_VK_KHR_external_memory)
+            device->extensions.has_VK_KHR_external_memory = 1;
         device->extensions.has_VK_EXT_external_memory_host = 1;
     }
 
@@ -1265,6 +1519,22 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
     ALL_VK_DEVICE_FUNCS
 #undef USE_VK_FUNC
+#ifdef __SWITCH2__
+    for (i = 0; i < create_info->queueCreateInfoCount; ++i)
+        nx_vk_trace( "[NXVK] queue family=%u count=%u flags=%#x",
+                     create_info->pQueueCreateInfos[i].queueFamilyIndex,
+                     create_info->pQueueCreateInfos[i].queueCount, create_info->pQueueCreateInfos[i].flags );
+    /* Flags zero keeps driver synchronization enabled across compiler workers. */
+    device->nx_pipeline_cache = VK_NULL_HANDLE;
+    if (device->p_vkCreatePipelineCache && device->p_vkDestroyPipelineCache)
+    {
+        VkPipelineCacheCreateInfo info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        VkPipelineCache cache = VK_NULL_HANDLE;
+        VkResult result = device->p_vkCreatePipelineCache(device->host.device, &info, NULL, &cache);
+        if (result == VK_SUCCESS) device->nx_pipeline_cache = cache;
+        nx_vk_trace("[NXVK] shared pipeline cache result=%d", result);
+    }
+#endif
 
     for (i = 0; i < create_info->queueCreateInfoCount; i++) init_device_queues( device, create_info->pQueueCreateInfos + i, client_device );
     instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device, &props_count, device->queue_props );
@@ -1273,11 +1543,32 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device, 
     for (struct vulkan_queue *queue = device->queues; queue < device->queues + device->queue_count; queue++)
         instance->p_insert_object( instance, &queue->obj );
     instance->p_insert_object( instance, &device->obj );
+#ifdef __SWITCH2__
+    nx_vk_device_event( "Vulkan device ready", client_device );
+#endif
 
 failed:
     if (res)
     {
 #ifdef __SWITCH__
+        if (res == VK_ERROR_EXTENSION_NOT_PRESENT)
+        {
+            unsigned int missing = 0;
+
+#define USE_VK_EXT(x)                                                                                \
+            if (device->extensions.has_ ## x && !physical_device->extensions.has_ ## x)              \
+            {                                                                                       \
+                nx_vk_trace( "[NXVK] requested host device extension unavailable: %s", #x );           \
+                missing++;                                                                          \
+            }
+            ALL_VK_DEVICE_EXTS
+#undef USE_VK_EXT
+            if (!missing)
+                nx_vk_trace( "[NXVK] driver rejected device extensions it advertised; logging all %u names",
+                             create_info->enabledExtensionCount );
+            for (i = 0; !missing && i < create_info->enabledExtensionCount; i++)
+                nx_vk_trace( "[NXVK] requested host device extension: %s", create_info->ppEnabledExtensionNames[i] );
+        }
         {
             VkPhysicalDeviceFeatures supported = {0};
             const VkBool32 *want = (const VkBool32 *)create_info->pEnabledFeatures, *have = (const VkBool32 *)&supported;
@@ -1304,17 +1595,28 @@ failed:
 static void win32u_vkDestroyDevice( VkDevice client_device, const VkAllocationCallbacks *allocator )
 {
     struct vulkan_device *device = vulkan_device_from_handle( client_device );
-    struct vulkan_instance *instance = device->physical_device->instance;
+    struct vulkan_instance *instance;
     unsigned int i;
 
     if (!device) return;
+    instance = device->physical_device->instance;
 
+#ifdef __SWITCH2__
+    nx_vk_device_event( "Vulkan destroy begin", client_device );
+    if (device->nx_image_block)
+        device->p_vkFreeMemory( device->host.device, device->nx_image_block, NULL );
+    if (device->nx_pipeline_cache)
+        device->p_vkDestroyPipelineCache(device->host.device, device->nx_pipeline_cache, NULL);
+#endif
     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
     for (i = 0; i < device->queue_count; i++)
         instance->p_remove_object( instance, &device->queues[i].obj );
     instance->p_remove_object( instance, &device->obj );
 
     free( device );
+#ifdef __SWITCH2__
+    nx_vk_device_event( "Vulkan destroy done", client_device );
+#endif
 }
 
 static VkQueue device_find_queue( VkDevice client_device, const VkDeviceQueueInfo2 *info )
@@ -1428,6 +1730,12 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
 #ifdef __SWITCH__
     host_import_retry = !export_info && !import_win32 && !pointer_info && physical_device->external_memory_align &&
                         (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && nx_can_import_fragmented_memory( alloc_info );
+#ifdef __SWITCH2__
+    /* Do not round a dedicated resource up or import an under-aligned pointer. */
+    if (physical_device->external_memory_align > 4096 ||
+        (alloc_info->allocationSize & (physical_device->external_memory_align - 1)))
+        host_import_retry = FALSE;
+#endif
     if (host_import_retry && nx_vulkan_preserve_host_memory( alloc_info->allocationSize ))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
 #endif
@@ -1538,14 +1846,45 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     else
 #endif
         res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory );
+#ifdef __SWITCH2__
+    if (!export_info && !import_win32 && !pointer_info && !mapping && !native_shared_request && !zero_bits)
+        res = nx_image_block_retry( device, alloc_info, mem_flags, res, &host_device_memory );
+#endif
 #ifdef WINE_NX_SWAP_POC
         if (reclaim_host_memory) horizon_swap_native_end();
 #endif
 #ifdef __SWITCH__
-    if (res == VK_ERROR_OUT_OF_HOST_MEMORY && host_import_retry)
+    if (host_import_retry && (res == VK_ERROR_OUT_OF_HOST_MEMORY
+#ifdef __SWITCH2__
+        /* Native GPU allocations share the host heap and can fail on fragmentation. */
+        || res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+#endif
+        ))
     {
-        VkResult import_res;
+        VkResult import_res, native_res = res;
 
+#ifdef __SWITCH2__
+        VkMemoryAllocateFlagsInfo *flags_info = NULL;
+        VkMemoryAllocateFlags saved_flags = 0;
+        VkBaseOutStructure *node;
+        unsigned dedicated = 0;
+
+        for (node = (VkBaseOutStructure *)alloc_info->pNext; node; node = node->pNext)
+        {
+            if (node->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO)
+            {
+                flags_info = (VkMemoryAllocateFlagsInfo *)node;
+                saved_flags = flags_info->flags;
+            }
+            if (node->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+            {
+                VkMemoryDedicatedAllocateInfo *resource = (VkMemoryDedicatedAllocateInfo *)node;
+                dedicated = resource->buffer ? 1 : resource->image ? 2 : 0;
+            }
+        }
+        nx_vk_trace( "[NXVK] retry request bytes=%llu type=%u alloc_flags=%#x dedicated=%u",
+                     (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, saved_flags, dedicated );
+#endif
         /* Chunked Wine backing can use holes too small for one native allocation. */
         host_import_retry = FALSE;
         import_res = allocate_external_host_memory( device, alloc_info, mem_flags, &host_pointer_info );
@@ -1555,9 +1894,22 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
             alloc_attempts++;
             reclaim_host_memory = FALSE;
 #endif
+#ifdef __SWITCH2__
+            /* Fresh MEM_COMMIT pages are already zero-filled. The Vulkan
+             * zero-initialize flag is not permitted on an imported allocation. */
+            if (flags_info) flags_info->flags &= ~VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+#endif
+            host_device_memory = VK_NULL_HANDLE;
             res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory );
+#ifdef __SWITCH2__
+            if (flags_info) flags_info->flags = saved_flags;
+#endif
         }
-        else if (import_res) res = import_res;
+        else if (import_res && import_res != VK_ERROR_FEATURE_NOT_PRESENT &&
+                 (native_res == VK_ERROR_OUT_OF_HOST_MEMORY || import_res == VK_ERROR_DEVICE_LOST))
+            res = import_res;
+        nx_vk_trace( "[NXVK] fragmented retry bytes=%llu native=%d import=%d mapped=%u result=%d",
+                     (unsigned long long)alloc_info->allocationSize, native_res, import_res, !!mapping, res );
     }
 #endif
 #ifdef WINE_NX_SWAP_POC
@@ -1636,6 +1988,12 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     vulkan_object_init( &memory->obj.obj, host_device_memory );
     memory->size = alloc_info->allocationSize;
     memory->vm_map = mapping;
+#ifdef __SWITCH2__
+    if (zero_bits && mapping && (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+        !(physical_device->memory_properties.memoryTypes[alloc_info->memoryTypeIndex].propertyFlags &
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        memory->cached_device = device;
+#endif
     instance->p_insert_object( instance, &memory->obj.obj );
 #ifdef __SWITCH__
     nx_memory_note_alloc( memory->size, mapping != NULL );
@@ -1649,8 +2007,9 @@ failed:
 #ifdef __SWITCH__
     if (nx_memory_log_failure())
     {
-        nx_vk_trace( "[NXVK] vkAllocateMemory of %llu bytes of memory type %u failed: %d%s",
-                     (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, res,
+        nx_vk_trace( "[NXVK] vkAllocateMemory of %llu bytes of memory type %u failed: %d flags=%#x retry_available=%d%s",
+                     (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex, res, mem_flags,
+                     host_import_retry,
                      mapping ? " (with an imported host mapping)" : "" );
     }
 #endif
@@ -1678,6 +2037,9 @@ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_m
     if (!client_memory) return;
     memory = device_memory_from_handle( client_memory );
 
+#ifdef __SWITCH2__
+    nx_cache_mapping( memory, FALSE );
+#endif
     if (memory->vm_map && !physical_device->external_memory_align)
     {
         const VkMemoryUnmapInfoKHR info =
@@ -1847,6 +2209,9 @@ done:
     }
 #endif
 
+#ifdef __SWITCH2__
+    if (res == VK_SUCCESS) nx_cache_mapping( memory, TRUE );
+#endif
     return res;
 }
 
@@ -1873,7 +2238,13 @@ static VkResult win32u_vkUnmapMemory2KHR( VkDevice client_device, const VkMemory
     VkMemoryUnmapInfoKHR info;
     VkResult res;
 
-    if (memory->vm_map && physical_device->external_memory_align) return VK_SUCCESS;
+    if (memory->vm_map && physical_device->external_memory_align)
+    {
+#ifdef __SWITCH2__
+        nx_cache_mapping( memory, FALSE );
+#endif
+        return VK_SUCCESS;
+    }
 
     if (!device->p_vkUnmapMemory2KHR)
     {
@@ -2178,6 +2549,9 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
     struct surface *surface;
     HWND dummy = NULL;
     VkResult res;
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+    struct client_surface pending = {0};
+#endif
 
     TRACE( "client_instance %p, create_info %p, allocator %p, ret %p\n", client_instance, create_info, allocator, ret );
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
@@ -2195,6 +2569,10 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
         surface->hwnd = dummy;
     }
 
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+    pending.hwnd = surface->hwnd;
+    wine_nx_pending_vulkan_surface( &pending, TRUE );
+#endif
     if (!(surface->client = get_unused_client_surface( surface->hwnd, 0, fshack_enabled )))
         res = VK_ERROR_OUT_OF_HOST_MEMORY;
     else
@@ -2202,6 +2580,9 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
         res = driver_funcs->p_vulkan_surface_create( surface->client, instance, &host_surface );
         use_window_client_surface( surface->client, !res );
     }
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+    wine_nx_pending_vulkan_surface( &pending, FALSE );
+#endif
     if (res)
     {
         if (surface->client) client_surface_release( surface->client );
@@ -2233,7 +2614,7 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
     if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
 
     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
-#if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+#if defined(__SWITCH__) && defined(WINE_NX_VULKAN)
     {
         extern void wine_nx_vk_screen_idle( int now );
         wine_nx_vk_screen_idle( 1 );
@@ -2757,7 +3138,7 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
     if ((res = device->p_vkCreateDescriptorPool( device->host.device, &poolInfo, NULL, &swapchain->descriptor_pool )))
     {
         ERR( "vkCreateDescriptorPool: %d\n", res );
-        goto fail;
+        return res;
     }
 
     layoutBindings[0].binding = 0;
@@ -2783,7 +3164,7 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
                                                       NULL, &swapchain->descriptor_set_layout )))
     {
         ERR( "vkCreateDescriptorSetLayout: %d\n", res );
-        goto fail;
+        return res;
     }
 
     pushConstants.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -2800,17 +3181,17 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
                                                  &swapchain->pipeline_layout )))
     {
         ERR( "vkCreatePipelineLayout: %d\n", res );
-        goto fail;
+        return res;
     }
 
     if (swapchain->fsr)
     {
         if ((res = create_pipeline( device, swapchain, easu_comp_spv, sizeof(easu_comp_spv), &swapchain->pipeline )) ||
             (res = create_pipeline( device, swapchain, rcas_comp_spv, sizeof(rcas_comp_spv), &swapchain->rcas_pipeline )))
-            goto fail;
+            return res;
     }
     else if ((res = create_pipeline( device, swapchain, blit_comp_spv, sizeof(blit_comp_spv), &swapchain->pipeline )))
-        goto fail;
+        return res;
 
     for (i = 0; i < swapchain->n_images; ++i)
     {
@@ -2819,7 +3200,11 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewInfo.image = hack->swapchain_image;
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+#ifdef __SWITCH2__
+        viewInfo.format = swapchain->nx_format;
+#else
         viewInfo.format = VK_FORMAT_B8G8R8A8_UNORM;
+#endif
         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         viewInfo.subresourceRange.baseMipLevel = 0;
         viewInfo.subresourceRange.levelCount = 1;
@@ -2829,41 +3214,13 @@ static VkResult init_blit_images( struct vulkan_device *device, struct swapchain
         if ((res = device->p_vkCreateImageView( device->host.device, &viewInfo, NULL, &hack->blit_view )))
         {
             ERR( "vkCreateImageView(blit): %d\n", res );
-            goto fail;
+            return res;
         }
 
-        if ((res = create_descriptor_set( device, swapchain, hack ))) goto fail;
+        if ((res = create_descriptor_set( device, swapchain, hack ))) return res;
     }
 
     return VK_SUCCESS;
-
-fail:
-    for (i = 0; i < swapchain->n_images; ++i)
-    {
-        struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
-
-        device->p_vkDestroyImageView( device->host.device, hack->blit_view, NULL );
-        hack->blit_view = VK_NULL_HANDLE;
-    }
-
-    device->p_vkDestroyPipeline( device->host.device, swapchain->pipeline, NULL );
-    swapchain->pipeline = VK_NULL_HANDLE;
-    device->p_vkDestroyPipeline( device->host.device, swapchain->rcas_pipeline, NULL );
-    swapchain->rcas_pipeline = VK_NULL_HANDLE;
-
-    device->p_vkDestroyPipelineLayout( device->host.device, swapchain->pipeline_layout, NULL );
-    swapchain->pipeline_layout = VK_NULL_HANDLE;
-
-    device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
-    swapchain->descriptor_set_layout = VK_NULL_HANDLE;
-
-    device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
-    swapchain->descriptor_pool = VK_NULL_HANDLE;
-
-    device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-    swapchain->sampler = VK_NULL_HANDLE;
-
-    return res;
 }
 
 static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
@@ -2876,6 +3233,29 @@ static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchai
     device->p_vkDestroyImage( device->host.device, hack->mid_image, NULL );
     if (hack->cmd) device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
     device->p_vkDestroySemaphore( device->host.device, hack->blit_finished, NULL );
+}
+
+static void destroy_fs_hack_images( struct vulkan_device *device, struct swapchain *swapchain )
+{
+    for (uint32_t i = 0; i < swapchain->n_images; ++i)
+    {
+        destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
+    }
+    for (uint32_t i = 0; swapchain->cmd_pools && i < swapchain->cmd_pool_count; ++i)
+    {
+        if (!swapchain->cmd_pools[i]) continue;
+        device->p_vkDestroyCommandPool( device->host.device, swapchain->cmd_pools[i], NULL );
+    }
+
+    device->p_vkDestroyPipeline( device->host.device, swapchain->pipeline, NULL );
+    device->p_vkDestroyPipeline( device->host.device, swapchain->rcas_pipeline, NULL );
+    device->p_vkDestroyPipelineLayout( device->host.device, swapchain->pipeline_layout, NULL );
+    device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
+    device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
+    device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
+    device->p_vkFreeMemory( device->host.device, swapchain->user_image_memory, NULL );
+    free( swapchain->cmd_pools );
+    free( swapchain->fs_hack_images );
 }
 
 static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapchain *swapchain,
@@ -2901,9 +3281,16 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     }
 
     real_images = malloc( count * sizeof(VkImage) );
-    swapchain->cmd_pools = calloc( device->queue_count, sizeof(VkCommandPool) );
+    /* Family indices need not be dense among the queues a game requests. */
+    for (i = 0; i < device->queue_count; ++i)
+        swapchain->cmd_pool_count = max( swapchain->cmd_pool_count, device->queues[i].info.queueFamilyIndex + 1 );
+    swapchain->cmd_pools = calloc( swapchain->cmd_pool_count, sizeof(VkCommandPool) );
     swapchain->fs_hack_images = calloc( count, sizeof(struct fs_hack_image) );
-    if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images) goto fail;
+    if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images)
+    {
+        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+        goto fail;
+    }
 
     if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, real_images )))
     {
@@ -2917,6 +3304,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
         struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
 
         hack->swapchain_image = real_images[i];
+        swapchain->n_images++;
 
         semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         if ((res = device->p_vkCreateSemaphore( device->host.device, &semaphoreInfo, NULL, &hack->blit_finished )))
@@ -2935,7 +3323,8 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
         imageInfo.format = createinfo->imageFormat;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        imageInfo.usage = createinfo->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT;
+        imageInfo.usage = createinfo->imageUsage |
+                          (swapchain->copy_only ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_SAMPLED_BIT);
         imageInfo.sharingMode = createinfo->imageSharingMode;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.queueFamilyIndexCount = createinfo->queueFamilyIndexCount;
@@ -2943,7 +3332,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
 
         if (createinfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
             imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-        else if (createinfo->imageFormat != VK_FORMAT_B8G8R8A8_SRGB || swapchain->fsr)
+        else if (!swapchain->copy_only && (createinfo->imageFormat != VK_FORMAT_B8G8R8A8_SRGB || swapchain->fsr))
             imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 
         if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
@@ -2959,8 +3348,6 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
 
         userMemTotal += userMemReq.size;
         type_bits &= userMemReq.memoryTypeBits;
-
-        swapchain->n_images++;
 
         /* What EASU writes and RCAS reads, the size of the screen buffer: one
          * per image, so frames in flight do not share it. */
@@ -3044,6 +3431,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
         }
 
         userMemTotal += userMemReq.size;
+        if (swapchain->copy_only) continue;
 
         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewInfo.image = swapchain->fs_hack_images[i].user_image;
@@ -3102,10 +3490,7 @@ static VkResult init_fs_hack_images( struct vulkan_device *device, struct swapch
     return VK_SUCCESS;
 
 fail:
-    for (i = 0; i < swapchain->n_images; ++i) destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
     free( real_images );
-    free( swapchain->cmd_pools );
-    free( swapchain->fs_hack_images );
     return res;
 }
 
@@ -3121,15 +3506,60 @@ static BOOL surface_get_fshack_dpi( struct surface *surface )
  * game in full screen, gets host images of the screen's size instead, and the
  * program's images are scaled into them by the fullscreen hack's compute blit.
  * Its host swapchain does not depend on DPI, so it never needs recreating. */
-static BOOL nx_scaled_host_extent( const VkSurfaceCapabilitiesKHR *capabilities, const VkExtent2D *extent,
-                                   VkExtent2D *host_extent )
+static BOOL nx_scaled_host_extent( const VkSurfaceCapabilitiesKHR *capabilities, const VkSwapchainCreateInfoKHR *guest,
+                                   const VkExtent2D *previous, VkExtent2D *host_extent, BOOL *copy_only )
 {
     const VkExtent2D *screen = &capabilities->currentExtent;
 
-    if (screen->width == 0xffffffff || !screen->width || !screen->height) return FALSE;
-    if (screen->width == extent->width && screen->height == extent->height) return FALSE;
+    *copy_only = FALSE;
+    if (screen->width == UINT32_MAX || screen->height == UINT32_MAX || !screen->width || !screen->height) return FALSE;
+    if (!guest->imageExtent.width || !guest->imageExtent.height) return FALSE;
+    if (screen->width == guest->imageExtent.width && screen->height == guest->imageExtent.height)
+    {
+#ifdef __SWITCH2__
+        /* A resized native window used separate guest images before the
+         * handoff change. Keep that isolation for the new swapchain, even
+         * when the final copy is 1:1. Stable windows can still go direct. */
+        BOOL resized = previous->width && previous->height &&
+                       previous->width != UINT32_MAX && previous->height != UINT32_MAX &&
+                       (previous->width != screen->width || previous->height != screen->height);
+        /* OunceVK can advertise transfer destinations without storage images.
+         * Use a transfer only for an exact, single-layer RGBA copy. */
+        *copy_only = resized && (capabilities->supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+                     guest->imageArrayLayers == 1 && guest->imageFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+                     guest->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                     !(guest->flags & (VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR |
+                                       VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR));
+        if (*copy_only || (resized && (capabilities->supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT)))
+        {
+            *host_extent = *screen;
+            return TRUE;
+        }
+        /* Equal dimensions can still require a format or usage conversion. */
+        if (guest->imageFormat == VK_FORMAT_R8G8B8A8_UNORM &&
+            guest->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            !(guest->imageUsage & ~capabilities->supportedUsageFlags) &&
+            !(guest->flags & (VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR |
+                              VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR)))
+#endif
+            return FALSE;
+    }
     *host_extent = *screen;
     return TRUE;
+}
+#endif
+
+#ifdef __SWITCH2__
+/* The native display accepts RGBA8 UNORM with nonlinear sRGB color space.
+ * The guest's mutable views belong to the separate, unscaled user images.
+ * Keep their format list and scaling options off the display images. */
+static void nx_configure_scaled_display( VkSwapchainCreateInfoKHR *host )
+{
+    host->imageFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    host->imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    host->flags &= ~(VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR |
+                     VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_KHR);
+    host->pNext = NULL;
 }
 #endif
 
@@ -3153,16 +3583,23 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     struct vulkan_instance *instance = physical_device->instance;
     VkSwapchainCreateInfoKHR create_info_host = *create_info;
     VkSurfaceCapabilitiesKHR capabilities;
+#ifdef __SWITCH__
+    VkExtent2D previous_extent = {0};
+#endif
     VkSwapchainKHR host_swapchain;
 #ifdef WINE_NX_LSFG
     BOOL lsfg;
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     VkSwapchainPresentModesCreateInfoKHR *present_modes;
+    BOOL screen_acquired = FALSE;
 #endif
     RECT client_rect;
     VkResult res;
 
+#ifdef __SWITCH2__
+    nx_vk_device_event( "Vulkan swapchain begin", client_device );
+#endif
     if (!NtUserIsWindow( surface->hwnd ))
     {
         ERR( "surface %p, hwnd %p is invalid!\n", surface, surface->hwnd );
@@ -3172,9 +3609,24 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     if (surface) create_info_host.surface = surface->obj.host.surface;
     if (old_swapchain) create_info_host.oldSwapchain = old_swapchain->obj.host.swapchain;
 
+    if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+    /* Only the post-handoff capabilities describe the display images.
+     * The old dimensions tell us whether the window was resized. */
+    res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device,
+                                                                create_info_host.surface, &capabilities );
+    if (res) goto failed;
+    previous_extent = capabilities.currentExtent;
+    if (!(screen_acquired = wine_nx_vk_swapchain_acquire()))
+    {
+        res = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+        goto failed;
+    }
+#endif
     /* Windows allows client rect to be empty, but host Vulkan often doesn't, adjust extents back to the host capabilities */
     res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device, surface->obj.host.surface, &capabilities );
-    if (res) return res;
+    if (res) goto failed;
 
     create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
     create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
@@ -3192,17 +3644,23 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         create_info_host.pNext = &scaling;
     }
 
-    if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
-
 #ifdef __SWITCH__
-    if (nx_scaled_host_extent( &capabilities, &create_info_host.imageExtent, &swapchain->host_extents ))
+    /* Compare the guest size before the host minimum clamps it. */
+    if (nx_scaled_host_extent( &capabilities, create_info, &previous_extent, &swapchain->host_extents,
+                               &swapchain->copy_only ))
     {
         swapchain->fshack_dpi = 1;
         create_info_host.imageExtent = swapchain->host_extents;
+#ifdef __SWITCH2__
+        nx_configure_scaled_display( &create_info_host );
+#else
         create_info_host.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
-        /* Transfer source for the [NXVK] read-back of the scaled frame. */
-        create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        nx_vk_trace( "[NXVK] swapchain %ux%u format %d scaled into %ux%u screen buffers (%s)",
+#endif
+        create_info_host.imageUsage = swapchain->copy_only ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+#ifndef __SWITCH2__
+        create_info_host.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+#endif
+        nx_vk_trace( "[NXVK] swapchain %ux%u format %d into %ux%u screen buffers (%s)",
                      create_info->imageExtent.width, create_info->imageExtent.height, create_info->imageFormat,
                      swapchain->host_extents.width, swapchain->host_extents.height,
                      create_info->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo" );
@@ -3217,8 +3675,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                                                                           create_info_host.surface, &caps )))
         {
             TRACE( "vkGetPhysicalDeviceSurfaceCapabilities failed, res=%d\n", res );
-            free( swapchain );
-            return res;
+            goto failed;
         }
 
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
@@ -3234,7 +3691,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
                    create_info_host.imageFormat );
     }
 
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     create_info_host.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     if (nx_present_mode != VK_PRESENT_MODE_FIFO_KHR)
     {
@@ -3268,7 +3725,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
     lsfg = wine_nx_lsfg_prepare_swapchain( instance->host.instance, physical_device->host.physical_device,
                                           &create_info_host );
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     swapchain->nx_present_mode = create_info_host.presentMode;
     present_modes = (void *)find_next_struct( (const void *)&create_info_host, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR );
     if (present_modes)
@@ -3277,56 +3734,59 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         present_modes->pPresentModes = &create_info_host.presentMode;
     }
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#if defined(WINE_NX_VULKAN) && !defined(__SWITCH2__)
     /* The driver gives the screen's buffers to the swapchain, so the windows'
      * presenter lets go of them first (horizon-wine/source/runtime.c). */
-    if (!wine_nx_vk_swapchain_acquire())
+    if (!(screen_acquired = wine_nx_vk_swapchain_acquire()))
     {
         ERR( "hwnd %p: the screen has an OpenGL surface\n", surface->hwnd );
-        free( swapchain );
-        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+        res = VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+        goto failed;
     }
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+    nx_vk_trace( "[NXVK] host display %ux%u format=%u space=%u count=%u flags=%x usage=%x mode=%u path=%s previous=%ux%u supported=%x",
+                 create_info_host.imageExtent.width, create_info_host.imageExtent.height,
+                 create_info_host.imageFormat, create_info_host.imageColorSpace, create_info_host.minImageCount,
+                 create_info_host.flags, create_info_host.imageUsage, create_info_host.presentMode,
+                 swapchain->copy_only ? "copy" : swapchain->fshack_dpi ? "scaled" : "direct",
+                 previous_extent.width, previous_extent.height, capabilities.supportedUsageFlags );
 #endif
     if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
     {
-#ifdef WINE_NX_MESA_SWITCH
-        wine_nx_vk_swapchain_release();
+#ifdef __SWITCH2__
+        nx_vk_trace( "[NXVK] host swapchain failed rc=%d", res );
 #endif
-        free( swapchain );
-        return res;
+        goto failed;
     }
 
     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
     swapchain->surface = surface;
     swapchain->extents = create_info->imageExtent;
-    instance->p_insert_object( instance, &swapchain->obj.obj );
 
     if (swapchain->fshack_dpi)
     {
         /* EASU is made for enlarging; a game drawing more than the screen
          * holds is scaled down by the blit as before. */
-        swapchain->fsr = nx_upscaling_mode == 1 && swapchain->host_extents.width >= swapchain->extents.width &&
+        swapchain->fsr = !swapchain->copy_only && nx_upscaling_mode == 1 &&
+                         swapchain->host_extents.width >= swapchain->extents.width &&
                          swapchain->host_extents.height >= swapchain->extents.height;
         if ((res = init_fs_hack_images( device, swapchain, create_info )))
         {
-            ERR( "creating fs hack images failed: %d\n", res );
-            device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-#ifdef WINE_NX_MESA_SWITCH
-            wine_nx_vk_swapchain_release();
+#ifdef __SWITCH2__
+            nx_vk_trace( "[NXVK] guest images failed rc=%d", res );
 #endif
-            free( swapchain );
-            return res;
+            ERR( "creating fs hack images failed: %d\n", res );
+            goto failed_host;
         }
 
-        if ((res = init_blit_images( device, swapchain )))
+        if (!swapchain->copy_only && (res = init_blit_images( device, swapchain )))
         {
-            ERR( "creating blit images failed: %d\n", res );
-            device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-#ifdef WINE_NX_MESA_SWITCH
-            wine_nx_vk_swapchain_release();
+#ifdef __SWITCH2__
+            nx_vk_trace( "[NXVK] scaling views failed rc=%d", res );
 #endif
-            free( swapchain );
-            return res;
+            ERR( "creating blit images failed: %d\n", res );
+            goto failed_host;
         }
 
         WARN( "Enabled fullscreen hack on swapchain %p, scalind from %s -> %s\n", swapchain,
@@ -3338,8 +3798,23 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
         swapchain->lsfg = wine_nx_lsfg_create( instance->host.instance, physical_device->host.physical_device,
                                              device->host.device, host_swapchain, &create_info_host );
 #endif
+    instance->p_insert_object( instance, &swapchain->obj.obj );
+#ifdef __SWITCH2__
+    nx_vk_device_event( swapchain->copy_only ? "Vulkan swapchain copy" :
+                        swapchain->fshack_dpi ? "Vulkan swapchain scaled" : "Vulkan swapchain direct", client_device );
+#endif
     *ret = swapchain->obj.client.swapchain;
     return VK_SUCCESS;
+
+failed_host:
+    destroy_fs_hack_images( device, swapchain );
+    device->p_vkDestroySwapchainKHR( device->host.device, host_swapchain, NULL );
+failed:
+#ifdef WINE_NX_VULKAN
+    if (screen_acquired) wine_nx_vk_swapchain_release();
+#endif
+    free( swapchain );
+    return res;
 }
 
 void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client_swapchain,
@@ -3355,28 +3830,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
 #ifdef WINE_NX_LSFG
     wine_nx_lsfg_destroy( swapchain->lsfg );
 #endif
-    if (swapchain->fshack_dpi)
-    {
-        for (uint32_t i = 0; i < swapchain->n_images; ++i)
-        {
-            destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
-        }
-        for (uint32_t i = 0; i < device->queue_count; ++i)
-        {
-            if (!swapchain->cmd_pools[i]) continue;
-            device->p_vkDestroyCommandPool( device->host.device, swapchain->cmd_pools[i], NULL );
-        }
-
-        device->p_vkDestroyPipeline( device->host.device, swapchain->pipeline, NULL );
-        device->p_vkDestroyPipeline( device->host.device, swapchain->rcas_pipeline, NULL );
-        device->p_vkDestroyPipelineLayout( device->host.device, swapchain->pipeline_layout, NULL );
-        device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
-        device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
-        device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-        device->p_vkFreeMemory( device->host.device, swapchain->user_image_memory, NULL );
-        free( swapchain->cmd_pools );
-        free( swapchain->fs_hack_images );
-    }
+    if (swapchain->fshack_dpi) destroy_fs_hack_images( device, swapchain );
 
 #ifdef __SWITCH__
     if (swapchain->nx_osk || swapchain->nx_cursor)
@@ -3387,7 +3841,7 @@ void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR client
     }
 #endif
     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     wine_nx_vk_swapchain_release();
 #endif
     instance->p_remove_object( instance, &swapchain->obj.obj );
@@ -3545,6 +3999,58 @@ static VkCommandBuffer create_hack_cmd( struct vulkan_queue *queue, struct swapc
     return cmd;
 }
 
+#ifdef __SWITCH2__
+/* The normal per-image submit waits for the game's semaphores and signals
+ * blit_finished. Reuse that ordering without allocating a compute pipeline. */
+static VkResult record_copy_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkImageMemoryBarrier barriers[2] = {{0}};
+    VkImageCopy copy = {0};
+    VkResult res;
+
+    begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    if ((res = device->p_vkBeginCommandBuffer( hack->cmd, &begin ))) return res;
+
+    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[0].srcQueueFamilyIndex = barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    barriers[0].subresourceRange.levelCount = barriers[0].subresourceRange.layerCount = 1;
+    barriers[1] = barriers[0];
+    barriers[0].image = hack->user_image;
+    barriers[0].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barriers[1].image = hack->swapchain_image;
+    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    0, 0, NULL, 0, NULL, 2, barriers );
+
+    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.srcSubresource.layerCount = 1;
+    copy.dstSubresource = copy.srcSubresource;
+    copy.extent.width = swapchain->extents.width;
+    copy.extent.height = swapchain->extents.height;
+    copy.extent.depth = 1;
+    device->p_vkCmdCopyImage( hack->cmd, hack->user_image, barriers[0].newLayout,
+                              hack->swapchain_image, barriers[1].newLayout, 1, &copy );
+
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        barriers[i].oldLayout = barriers[i].newLayout;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barriers[i].srcAccessMask = barriers[i].dstAccessMask;
+        barriers[i].dstAccessMask = 0;
+    }
+    device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                    0, 0, NULL, 0, NULL, 2, barriers );
+    return device->p_vkEndCommandBuffer( hack->cmd );
+}
+#endif
+
 static VkResult record_compute_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
 {
     VkResult res;
@@ -3557,7 +4063,7 @@ static VkResult record_compute_cmd( struct vulkan_device *device, struct swapcha
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
-    device->p_vkBeginCommandBuffer( hack->cmd, &beginInfo );
+    if ((res = device->p_vkBeginCommandBuffer( hack->cmd, &beginInfo ))) return res;
 
     /* for the cs we run... */
     /* transition user image from PRESENT_SRC to SHADER_READ */
@@ -3753,7 +4259,8 @@ static void nx_vk_note_present( const VkSwapchainKHR *client_swapchains, uint32_
         __atomic_add_fetch( &wine_nx_vk_successful_presents, 1, __ATOMIC_RELAXED );
         if (wine_nx_perf_frame) wine_nx_perf_frame();
     }
-    if (res == VK_SUCCESS && presents > 4 && presents % 1800) return;
+    /* Keep successful presentation free of periodic window queries. */
+    if (res == VK_SUCCESS && presents > 4) return;
     if (res != VK_SUCCESS && __atomic_add_fetch( &nx_present_logs, 1, __ATOMIC_RELAXED ) > 32) return;
     if (!count) return;
     swapchain = swapchain_from_handle( client_swapchains[0] );
@@ -3765,6 +4272,7 @@ static void nx_vk_note_present( const VkSwapchainKHR *client_swapchains, uint32_
                  is_iconic( hwnd ) ? " (minimized)" : "", NtUserGetForegroundWindow() );
 }
 
+#ifndef __SWITCH2__
 static LONG nx_scaled_presents;
 
 /* Submits the scaling blit. On a few presents it also copies the scaled screen
@@ -3883,6 +4391,7 @@ done:
     if (buffer) device->p_vkDestroyBuffer( device->host.device, buffer, NULL );
     if (memory) device->p_vkFreeMemory( device->host.device, memory, NULL );
 }
+#endif
 #endif
 
 #ifdef __SWITCH__
@@ -4352,41 +4861,61 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     struct mempool pool = {0};
     uint32_t blit_count = 0;
     VkSemaphore blit_sema;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
     struct swapchain *blit_swapchain = NULL;
     struct fs_hack_image *blit_hack = NULL;
 #endif
 
     TRACE( "queue %p, present_info %p\n", queue, present_info );
 
+#ifdef __SWITCH2__
+    nx_trim_image_block( device );
+#endif
     if (!(swapchains = mem_alloc( &pool, present_info->swapchainCount * sizeof(*swapchains) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!(blit_cmds = mem_alloc( &pool, present_info->swapchainCount * sizeof(blit_cmds) ))) goto failed;
 
     for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
     {
         struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
-        struct fs_hack_image *hack = &swapchain->fs_hack_images[present_info->pImageIndices[i]];
+        struct fs_hack_image *hack;
 
         if (!swapchain->fshack_dpi) continue;
+        if (present_info->pImageIndices[i] >= swapchain->n_images)
+        {
+            res = VK_ERROR_OUT_OF_DATE_KHR;
+            goto failed;
+        }
+        hack = &swapchain->fs_hack_images[present_info->pImageIndices[i]];
         blit_sema = hack->blit_finished;
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
         blit_swapchain = swapchain;
         blit_hack = hack;
 #endif
 
         if (!hack->cmd || hack->cmd_queue_idx != queue->info.queueFamilyIndex)
         {
-            if (hack->cmd) device->p_vkFreeCommandBuffers( queue->device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
-            if (!(queue->device->queue_props[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_COMPUTE_BIT)) goto failed; /* TODO */
-
-            if (!(hack->cmd = create_hack_cmd( queue, swapchain, queue->info.queueFamilyIndex )) || record_compute_cmd( queue->device, swapchain, hack ))
+            uint32_t family = queue->info.queueFamilyIndex;
+            VkQueueFlags allowed = VK_QUEUE_COMPUTE_BIT;
+            VkResult recorded;
+            if (family >= swapchain->cmd_pool_count) goto failed;
+            if (swapchain->copy_only) allowed |= VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT;
+            if (!(device->queue_props[family].queueFlags & allowed)) goto failed;
+            if (hack->cmd)
+                device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
+            hack->cmd_queue_idx = family;
+            if (!(hack->cmd = create_hack_cmd( queue, swapchain, family ))) goto failed;
+#ifdef __SWITCH2__
+            if (swapchain->copy_only) recorded = record_copy_cmd( device, swapchain, hack );
+            else
+#endif
+                recorded = record_compute_cmd( device, swapchain, hack );
+            if (recorded)
             {
-                device->p_vkFreeCommandBuffers( queue->device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
+                device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[family], 1, &hack->cmd );
                 hack->cmd = NULL;
+                res = recorded;
                 goto failed;
             }
-
-            hack->cmd_queue_idx = queue->info.queueFamilyIndex;
         }
 
         blit_cmds[blit_count++] = hack->cmd;
@@ -4431,7 +4960,17 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
         submit_info.pCommandBuffers = blit_cmds;
         submit_info.signalSemaphoreCount = 1;
         submit_info.pSignalSemaphores = &blit_sema;
-#ifdef __SWITCH__
+#ifdef __SWITCH2__
+        /* No diagnostic image copies or synchronous readback on the display
+         * queue. A failed submit cannot signal the semaphore for present. */
+        VkResult submit_result = device->p_vkQueueSubmit( queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
+        if (submit_result != VK_SUCCESS)
+        {
+            nx_vk_trace( "[NXVK] scaled submit failed: %d", submit_result );
+            res = submit_result;
+            goto failed;
+        }
+#elif defined(__SWITCH__)
         nx_submit_scaled( queue, &submit_info, blit_swapchain, blit_hack, &pool );
 #else
         device->p_vkQueueSubmit( queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
@@ -4446,7 +4985,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
     nx_cursor_present( queue, present_info, client_swapchains, &pool );
     nx_osk_present( queue, present_info, client_swapchains, &pool );
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     if (present_info->swapchainCount)
     {
         VkSwapchainPresentModeInfoKHR *modes;
@@ -4638,6 +5177,21 @@ failed:
     return VK_ERROR_UNKNOWN;
 }
 
+/* Binary semaphores without a timeline entry need zero placeholders when
+ * keyed mutexes introduce timeline values. Append at the original count. */
+static uint64_t *append_timeline_values( struct mempool *pool, uint32_t original, const uint64_t *values,
+                                         uint32_t value_count, const VkSemaphoreSubmitInfo *extra, uint32_t count )
+{
+    uint64_t *out;
+    if (count > UINT32_MAX - original || value_count > original ||
+        (size_t)original + count > SIZE_MAX / sizeof(*out)) return NULL;
+    if (!(out = mem_alloc( pool, ((size_t)original + count) * sizeof(*out) ))) return NULL;
+    if (value_count) memcpy( out, values, value_count * sizeof(*out) );
+    memset( out + value_count, 0, (original - value_count) * sizeof(*out) );
+    for (uint32_t i = 0; i < count; ++i) out[original + i] = extra[i].value;
+    return out;
+}
+
 static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, const VkSubmitInfo *submits, VkFence client_fence )
 {
     struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
@@ -4719,6 +5273,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
             }
         }
 
+        /* The keyed-mutex helpers can reset res to VK_SUCCESS. Any allocation
+         * failure below must still fail the submission. */
+        res = VK_ERROR_OUT_OF_HOST_MEMORY;
         if (wait_count) /* extra wait semaphores, need to update arrays and counts */
         {
             if (!(wait_semaphores = mem_alloc( &pool, (submit->waitSemaphoreCount + wait_count) * sizeof(*wait_semaphores) ))) goto failed;
@@ -4736,9 +5293,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
             }
             submit->waitSemaphoreCount += wait_count;
 
-            if (!(values = mem_alloc( &pool, (timeline->waitSemaphoreValueCount + wait_count) * sizeof(*values) ))) goto failed;
-            memcpy( values, timeline->pWaitSemaphoreValues, timeline->waitSemaphoreValueCount * sizeof(*values) );
-            for (uint32_t j = 0; j < wait_count; j++) values[submit->waitSemaphoreCount + j] = wait_infos[j].value;
+            if (!(values = append_timeline_values( &pool, submit->waitSemaphoreCount - wait_count,
+                                                 timeline->pWaitSemaphoreValues, timeline->waitSemaphoreValueCount,
+                                                 wait_infos, wait_count ))) goto failed;
             timeline->waitSemaphoreValueCount = submit->waitSemaphoreCount;
             timeline->pWaitSemaphoreValues = values;
 
@@ -4760,9 +5317,9 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
             submit->signalSemaphoreCount += signal_count;
             submit->pSignalSemaphores = signal_semaphores;
 
-            if (!(values = mem_alloc( &pool, submit->signalSemaphoreCount * sizeof(*values) ))) goto failed;
-            memcpy( values, timeline->pSignalSemaphoreValues, timeline->signalSemaphoreValueCount * sizeof(*values) );
-            for (uint32_t j = 0; j < signal_count; j++) values[submit->signalSemaphoreCount + j] = signal_infos[j].value;
+            if (!(values = append_timeline_values( &pool, submit->signalSemaphoreCount - signal_count,
+                                                 timeline->pSignalSemaphoreValues, timeline->signalSemaphoreValueCount,
+                                                 signal_infos, signal_count ))) goto failed;
             timeline->signalSemaphoreValueCount = submit->signalSemaphoreCount;
             timeline->pSignalSemaphoreValues = values;
 
@@ -4785,7 +5342,18 @@ static VkResult win32u_vkQueueSubmit( VkQueue client_queue, uint32_t count, cons
         }
     }
 
+#ifdef __SWITCH2__
+    extern unsigned long long horizon_interrupt_time(void);
+    extern void nx_vk_submit_done(uint64_t,int);
+    uint64_t nx_submit_start=horizon_interrupt_time();
+#endif
+#ifdef __SWITCH2__
+    wine_nx_vk_sync_cached( queue->device );
+#endif
     res = device->p_vkQueueSubmit( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
+#ifdef __SWITCH2__
+    nx_vk_submit_done(nx_submit_start,res);
+#endif
 
 failed:
     mem_free( &pool );
@@ -4848,7 +5416,26 @@ static VkResult queue_submit( struct vulkan_queue *queue, uint32_t count, const 
         }
     }
 
+#ifdef __SWITCH2__
+    extern unsigned long long horizon_interrupt_time(void);
+    extern void nx_vk_submit_done(uint64_t,int);
+    uint64_t nx_submit_start=horizon_interrupt_time();
+#endif
+#ifdef __SWITCH2__
+    wine_nx_vk_sync_cached( queue->device );
+#endif
     res = p_vkQueueSubmit2( queue->host.queue, count, submits, fence ? fence->host.fence : 0 );
+#ifdef __SWITCH2__
+    nx_vk_submit_done(nx_submit_start,res);
+    if (res == VK_SUCCESS)
+        for (uint32_t i = 0; i < count; ++i)
+            for (uint32_t j = 0; j < submits[i].signalSemaphoreInfoCount; ++j)
+            {
+                const VkSemaphoreSubmitInfo *signal = &submits[i].pSignalSemaphoreInfos[j];
+                if (signal->value)
+                    nx_gpu_timeline_submit( (uintptr_t)signal->semaphore, signal->value, queue->info.queueFamilyIndex );
+            }
+#endif
 
 failed:
     mem_free( &pool );
@@ -4984,6 +5571,11 @@ static VkResult win32u_vkCreateSemaphore( VkDevice client_device, const VkSemaph
 
     vulkan_object_init( &semaphore->obj.obj, host_semaphore );
     instance->p_insert_object( instance, &semaphore->obj.obj );
+#ifdef __SWITCH2__
+    const VkSemaphoreTypeCreateInfo *type = find_next_struct( create_info->pNext, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO );
+    if (type && type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE)
+        nx_gpu_timeline_create( (uintptr_t)host_semaphore );
+#endif
 
     *ret = semaphore->obj.client.semaphore;
     return res;
@@ -5006,6 +5598,9 @@ static void win32u_vkDestroySemaphore( VkDevice client_device, VkSemaphore clien
 
     if (!client_semaphore) return;
 
+#ifdef __SWITCH2__
+    nx_gpu_timeline_destroy( (uintptr_t)semaphore->obj.host.semaphore );
+#endif
     device->p_vkDestroySemaphore( device->host.device, semaphore->obj.host.semaphore, NULL /* allocator */ );
     instance->p_remove_object( instance, &semaphore->obj.obj );
 
@@ -5522,7 +6117,7 @@ static void vulkan_init_once(void)
     const char *env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
     fshack_enabled = !env || !atoi( env );
 
-#if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+#if defined(__SWITCH__) && defined(WINE_NX_VULKAN)
     {
         static int static_vulkan;
 

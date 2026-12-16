@@ -25,6 +25,16 @@ prefix = r'''
 static pthread_mutex_t positioned_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 '''
 test = r'''
+struct job { int fd, advance; };
+static void *read_many(void *arg) {
+    struct job *j=arg;
+    for (int i=0;i<2000;i++) {
+        char bytes[8];
+        ssize_t got = j->advance ? wine_nx_read_at(j->fd,bytes,8,0,1) : nx_pread(j->fd,bytes,8,64);
+        assert(got==8 && bytes[0]==(j->advance ? 'L' : 0));
+    }
+    return NULL;
+}
 int main(void) {
     char name[] = "/tmp/wine-nx-position-XXXXXX", data[128] = "LANG\xab\x09\xd1\x2a", buf[32];
     int fd = mkstemp(name);
@@ -42,6 +52,13 @@ int main(void) {
     assert(lseek(fd, 0, SEEK_CUR) == 37);
     assert(nx_pread(fd, buf, 8, -1) == -1 && errno == EINVAL);
     assert(lseek(fd, 0, SEEK_CUR) == 37);
+    assert(wine_nx_read_at(fd, buf, 8, 0, 1) == 8 && !memcmp(buf, data, 8));
+    assert(lseek(fd, 0, SEEK_CUR) == 8);
+    assert(wine_nx_read_at(fd, buf, 32, 120, 1) == 8);
+    assert(lseek(fd, 0, SEEK_CUR) == 128);
+    assert(wine_nx_read_at(fd, buf, 1, -1, 1) == -1);
+    assert(lseek(fd, 0, SEEK_CUR) == 128);
+    assert(lseek(fd, 37, SEEK_SET) == 37);
     assert(nx_pwrite(fd, "test", 4, 8) == 4);
     assert(lseek(fd, 0, SEEK_CUR) == 37);
     assert(nx_pread(fd, buf, 4, 8) == 4 && !memcmp(buf, "test", 4));
@@ -49,6 +66,11 @@ int main(void) {
     assert(ro >= 0 && lseek(ro, 19, SEEK_SET) == 19);
     assert(nx_pwrite(ro, "x", 1, 0) == -1 && errno == EBADF);
     assert(lseek(ro, 0, SEEK_CUR) == 19);
+    struct job jobs[]={{fd,1},{fd,0}};
+    pthread_t workers[2];
+    for (int i=0;i<2;i++) assert(!pthread_create(&workers[i],NULL,read_many,&jobs[i]));
+    for (int i=0;i<2;i++) assert(!pthread_join(workers[i],NULL));
+    assert(lseek(fd,0,SEEK_CUR)==8);
     close(ro); close(fd); unlink(name);
     puts("PASS: language header after probe, nonzero cursor, EOF, short/zero reads, positioned write, failures");
 }

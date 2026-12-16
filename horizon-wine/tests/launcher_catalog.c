@@ -67,6 +67,28 @@ static void check_address_space(void)
     write_pe( path, 1, 0x400000, 0, 0, 0 );
     assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_LOW );
 
+    /* Large DOS stubs put the PE header beyond the first kilobyte. */
+    {
+        unsigned char image[0x400];
+        unsigned long long preferred;
+        file = fopen( path, "rb" );
+        assert( file && fread( image, 1, sizeof(image), file ) == sizeof(image) );
+        fclose( file );
+        image[0x3c] = 0x70;
+        image[0x3d] = 0x0d;
+        file = fopen( path, "wb" );
+        assert( file && fwrite( image, 1, 64, file ) == 64 );
+        assert( !fseek( file, 0xd70, SEEK_SET ) );
+        assert( fwrite( image + 0x80, 1, 24 + 96, file ) == 24 + 96 );
+        fclose( file );
+        assert( launcher_program_address_space( path ) == LAUNCHER_ADDRESS_UNKNOWN );
+        file = fopen( path, "ab" );
+        assert( file && fwrite( image + 0x80 + 24 + 96, 1, 64, file ) == 64 );
+        fclose( file );
+        assert( launcher_program_address_info( path, &preferred ) == LAUNCHER_ADDRESS_LOW );
+        assert( preferred == 0x400000 );
+    }
+
     /* Not a program at all. */
     file = fopen( path, "wb" );
     assert( file );

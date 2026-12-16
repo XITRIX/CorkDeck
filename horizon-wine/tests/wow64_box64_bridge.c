@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "wow64_box64_bridge.h"
-#include "horizon_wow64.h"
 
 static const struct wine_nx_wow64_gates gates = {0x10000000, 0x10000010};
 struct fixture
@@ -163,44 +162,9 @@ static void test_gates(void)
     assert( !memcmp( &before, &f.context, sizeof(before) ) && !f.calls );
 }
 
-static void test_context(void)
-{
-    WOW64_CPURESERVED cpu = {0, IMAGE_FILE_MACHINE_I386};
-    I386_CONTEXT saved = initial().context, context = {0}, before;
-    context.ContextFlags = CONTEXT_I386_INTEGER;
-    context.Eax = 42; context.Eip = 0xdeadbeef;
-    assert( !horizon_transfer_i386_context( &cpu, &saved, &context, TRUE ) );
-    assert( saved.Eax == 42 && saved.Eip == gates.syscall && !cpu.Flags );
-    context.ContextFlags = CONTEXT_I386_CONTROL;
-    context.Eip = 0x1234; context.Esp = 0x5678;
-    assert( !horizon_transfer_i386_context( &cpu, &saved, &context, TRUE ) );
-    assert( saved.Eip == 0x1234 && saved.Esp == 0x5678 && saved.Eax == 42 );
-    assert( cpu.Flags & WOW64_CPURESERVED_FLAG_RESET_STATE );
-    memset( &context, 0, sizeof(context) );
-    context.ContextFlags = CONTEXT_I386_EXTENDED_REGISTERS | CONTEXT_I386_SEGMENTS;
-    assert( !horizon_transfer_i386_context( &cpu, &saved, &context, FALSE ) );
-    assert( context.SegFs == 0x53 && context.ExtendedRegisters[0] == 0xa5 && !context.Eip );
-    /* x86 RtlCaptureContext writes selectors with 16-bit moves into a stack
-     * CONTEXT: stale upper bits must not reach the saved state. */
-    memset( &context, 0xcc, sizeof(context) );
-    context.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_I386_SEGMENTS;
-    context.SegCs = 0xdead0023; context.SegSs = 0xbeef002b; context.SegDs = 0x1234002b;
-    context.SegEs = 0xffff002b; context.SegFs = 0x00010053; context.SegGs = 0x8000002b;
-    assert( !horizon_transfer_i386_context( &cpu, &saved, &context, TRUE ) );
-    assert( saved.SegCs == 0x23 && saved.SegSs == 0x2b && saved.SegDs == 0x2b );
-    assert( saved.SegEs == 0x2b && saved.SegFs == 0x53 && saved.SegGs == 0x2b );
-    before = saved; context.ContextFlags = CONTEXT_I386_XSTATE;
-    assert( horizon_transfer_i386_context( &cpu, &saved, &context, TRUE ) == STATUS_NOT_SUPPORTED );
-    assert( !memcmp( &before, &saved, sizeof(saved) ) );
-    assert( horizon_transfer_i386_context( NULL, &saved, &context, TRUE ) == STATUS_INVALID_PARAMETER );
-    cpu.Machine = IMAGE_FILE_MACHINE_ARMNT;
-    assert( horizon_transfer_i386_context( &cpu, &saved, &context, TRUE ) == STATUS_INVALID_PARAMETER );
-}
-
 int main(void)
 {
     test_gates();
-    test_context();
-    puts( "WoW64 bridge: gate ABI, callbacks, reentry, replaced contexts, faults, context groups and selectors passed" );
+    puts( "WoW64 bridge: gate ABI, callbacks, reentry, replaced contexts and faults passed" );
     return 0;
 }

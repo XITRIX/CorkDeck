@@ -298,7 +298,9 @@ BOOL simulate_writecopy __attribute__((weak)) = FALSE;
 static pthread_mutex_t positioned_io_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 ssize_t pread( int fd, void *buffer, size_t size, off_t offset ) __attribute__((weak));
-ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
+/* NtReadFile with a synchronous handle advances the cursor. Keep this
+ * update inside the same critical section as the seek and transfer. */
+ssize_t wine_nx_read_at( int fd, void *buffer, size_t size, off_t offset, int advance )
 {
     ssize_t total = 0;
     off_t saved;
@@ -329,12 +331,17 @@ ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
     }
 
     saved_errno = errno;
-    if (lseek( fd, saved, SEEK_SET ) == (off_t)-1)
+    if ((!advance || total < 0) && lseek( fd, saved, SEEK_SET ) == (off_t)-1)
         total = -1;
     else
         errno = saved_errno;
     pthread_mutex_unlock( &positioned_io_mutex );
     return total;
+}
+
+ssize_t pread( int fd, void *buffer, size_t size, off_t offset )
+{
+    return wine_nx_read_at( fd, buffer, size, offset, 0 );
 }
 
 ssize_t pwrite( int fd, const void *buffer, size_t size, off_t offset ) __attribute__((weak));

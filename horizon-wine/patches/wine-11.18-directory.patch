@@ -1,0 +1,26 @@
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1006,6 +1006,11 @@
+ #define WH_WINEVENT      (WH_MAXHOOK + 1)
+ #define NB_HOOKS         (WH_WINEVENT - WH_MINHOOK + 1)
+ 
++struct directory_file_entry
++{
++    data_size_t name_len;
++};
++
+ struct shared_cursor
+ {
+     int                  x;                /* cursor position */
+@@ -4340,3 +4345,11 @@
+ @REPLY
+     obj_handle_t        handle;         /* handle to the ALPC port */
+ @END
++
++@REQ(query_directory_file)
++    obj_handle_t   handle;
++    unsigned int   restart_scan;
++@REPLY
++    data_size_t    total_len;
++    VARARG(entries,bytes);
++@END

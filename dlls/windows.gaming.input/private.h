@@ -64,6 +64,8 @@ struct vector_iids
 };
 extern HRESULT vector_create( const struct vector_iids *iids, void **out );
 
+extern BOOL provider_nx_init( void );
+extern void provider_nx_refresh( void );
 extern void provider_create( const WCHAR *device_path );
 extern void provider_remove( const WCHAR *device_path );
 

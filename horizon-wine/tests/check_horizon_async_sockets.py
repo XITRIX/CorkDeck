@@ -10,6 +10,7 @@ I/O completion port: it ties each socket to the port, queues AcceptEx and
 WSARecv, and waits in GetQueuedCompletionStatus. Every case here is one where a
 missing or extra packet leaves it waiting for good."""
 from pathlib import Path
+from wine_protocol import declarations, wire_struct
 import re
 import subprocess
 import tempfile
@@ -34,11 +35,6 @@ def definition(name):
     raise SystemExit(f'{name} not found')
 
 
-def struct(name):
-    start = source.index(f'struct {name}\n{{')
-    return source[start:source.index('};', start) + 2]
-
-
 defines = '\n'.join(line for line in source.splitlines()
                     if re.match(r'#define HORIZON_(STATUS_\w+ |APC_|ASYNC_STALE|NT_ERROR|WS_AF_INET6?\b|'
                                 r'IOCTL_AFD_WINE_(GET_INFO|[GS]ET_IPV6_V6ONLY)\b)', line))
@@ -50,7 +46,7 @@ assert select.index('horizon_server_async_result_locked') < select.index('for (i
 assert select.index('horizon_server_async_apc_locked') < select.index('HORIZON_SELECT_ALERTABLE')
 assert select.index('horizon_server_signal_object_locked') < select.index('horizon_server_async_apc_locked')
 # Closing a socket cancels what waits on it; the ioctl handler tells what ends at once.
-assert 'horizon_async_cancel( &horizon_asyncs, handle' in definition('horizon_server_close_object_handle')
+assert 'horizon_async_cancel( &horizon_asyncs, handle' in definition('horizon_server_close_object_handle_locked')
 ioctl = definition('horizon_server_handle_ioctl')
 assert 'horizon_server_ioctl_start' in ioctl and 'horizon_server_ioctl_done' in ioctl
 for code in ('LISTEN', 'WINE_ACCEPT', 'WINE_ACCEPT_INTO', 'WINE_SET_SO_REUSEADDR', 'WINE_SET_TCP_NODELAY'):
@@ -73,6 +69,8 @@ functions = '\n\n'.join(definition(name) for name in (
 
 fixture = r'''
 #include <assert.h>
+#define grab_object(o) (++(o)->refs)
+#define release_object(o) do { if (!--(o)->refs) horizon_server_free_object(o); } while (0)
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -104,11 +102,12 @@ struct horizon_server_request_header { int req; unsigned int request_size; unsig
 
 struct horizon_server_object
 {
-    int type, refs, signaled, file_fd;
+    int type, refs, file_fd;
+    struct { int signaled; } event;
     unsigned int file_access, file_options;
     int sock_bound, sock_nonblocking;
     int sock_family, sock_type, sock_protocol, sock_v6only;
-    unsigned int sock_event_handle;
+    struct horizon_server_object *sock_event;
     int sock_event_mask, sock_pending_events;
     struct horizon_server_object *file_completion;
     unsigned long long file_completion_key;
@@ -139,7 +138,7 @@ static void horizon_report_async( const char *what, const struct horizon_async *
 { (void)what; (void)async; (void)status; }
 static unsigned long long horizon_async_now( void ) { return fake_now; }
 static void horizon_sock_poller_start( void ) {}
-static void horizon_sync_notify_object_locked(struct horizon_server_object *o, int satisfy) { (void)o; (void)satisfy; woken++; }
+static void horizon_signal_event_locked(struct horizon_server_object *o) { o->event.signaled = 1; woken++; }
 static void horizon_server_free_object( struct horizon_server_object *object ) { (void)object; freed++; }
 static void horizon_client_forget_fd( unsigned int handle ) { forgotten[nforgotten++] = handle; }
 
@@ -245,7 +244,7 @@ static int connect_to( const struct sockaddr_in *addr, unsigned int *local_port 
 static unsigned int connect_call( unsigned int handle, unsigned char *params, unsigned int size, int synchronous )
 {
     struct horizon_server_connection self = { 0x20 };
-    struct horizon_async_data data;
+    struct async_data data;
 
     memset( &data, 0, sizeof(data) );
     data.handle = handle; data.user = 0x71; data.apc_context = 0xc000;
@@ -256,7 +255,7 @@ static unsigned int connect_call( unsigned int handle, unsigned char *params, un
 /* What server_select sends after running an APC: the result, then the wait. */
 static void send_result( unsigned int apc, unsigned int status, unsigned int total )
 {
-    struct horizon_select_request request;
+    struct select_request request;
     unsigned char data[HORIZON_APC_RESULT_SIZE];
     unsigned int type = HORIZON_APC_ASYNC_IO;
 
@@ -287,7 +286,7 @@ int main( void )
     struct horizon_server_connection owner = { 0x20 }, other = { 0x30 };
     struct horizon_server_object owner_thread;
     struct horizon_server_object *port, *listener;
-    struct horizon_async_data data;
+    struct async_data data;
     struct horizon_async *async;
     struct sockaddr_in listen_addr;
     unsigned char call[64], out[16], buffer[16];
@@ -359,11 +358,15 @@ int main( void )
     entries[target_h].object->file_completion = port;
     entries[target_h].object->file_completion_key = 0x88;
     port->refs++;
-    entries[event_h].object->signaled = 1;
+    entries[event_h].object->event.signaled = 1;
     memset( &data, 0, sizeof(data) );
     data.handle = target_h; data.iosb = 0x3000; data.user = 0xb1; data.apc_context = 0x4000; data.event = event_h;
     async = horizon_server_async_create_locked( &owner, &data, HORIZON_ASYNC_READ, HORIZON_ASYNC_IO );
-    assert( async->id && async->state == HORIZON_ASYNC_DIRECT && !entries[event_h].object->signaled );
+    assert( async->id && async->state == HORIZON_ASYNC_DIRECT && !entries[event_h].object->event.signaled );
+    struct horizon_server_object recycled = { .type = HORIZON_SERVER_OBJECT_EVENT, .refs = 1 };
+    struct horizon_server_object *original = entries[event_h].object;
+    assert( original->refs == 2 );
+    entries[event_h].object = &recycled;
     async->state = HORIZON_ASYNC_QUEUED;   /* set_async_direct_result( STATUS_PENDING ) */
     async->pending = 1;
     assert( !horizon_sock_poll_asyncs_locked( target_h, entries[target_h].object ) );
@@ -378,7 +381,8 @@ int main( void )
     apc = horizon_server_async_apc_locked( &owner, call );
     send_result( apc, HORIZON_STATUS_SUCCESS, 5 );
     assert( nposts == 2 && posts[1].key == 0x88 && posts[1].value == 0x4000 && posts[1].info == 5 );
-    assert( entries[event_h].object->signaled );
+    assert( !recycled.event.signaled && original->event.signaled && original->refs == 1 );
+    entries[event_h].object = original;
     recv( entries[target_h].object->file_fd, buffer, sizeof(buffer), 0 );
 
     /* A ready operation whose thread never waits goes to one that does. */
@@ -465,10 +469,10 @@ int main( void )
         assert( entries[accepted].object->file_fd != -1 && entries[accepted].object->sock_bound );
         assert( entries[accepted].object->sock_event_mask == 0x10 );
     }
-    entries[event_h].object->signaled = 0;
+    entries[event_h].object->event.signaled = 0;
     apc = horizon_server_async_apc_locked( &owner, call );
     send_result( apc, HORIZON_STATUS_SUCCESS, 4 );
-    assert( entries[event_h].object->signaled );   /* what ws2_32's accept waits on */
+    assert( entries[event_h].object->event.signaled );   /* what ws2_32's accept waits on */
     close( client3 );
     client3 = connect_to( &listen_addr, &client_port );
     usleep( 20000 );
@@ -478,11 +482,11 @@ int main( void )
     /* ConnectEx that connects at once: its packet still goes to the port. */
     memset( &data, 0, sizeof(data) );
     data.handle = listener_h; data.apc_context = 0xa000; data.event = event_h;
-    entries[event_h].object->signaled = 1;
+    entries[event_h].object->event.signaled = 1;
     horizon_server_ioctl_start( &data );
-    assert( !entries[event_h].object->signaled );
+    assert( !entries[event_h].object->event.signaled );
     horizon_server_ioctl_done( owner.tid, &data, HORIZON_STATUS_SUCCESS, 0 );
-    assert( nposts == 6 && posts[5].value == 0xa000 && entries[event_h].object->signaled );
+    assert( nposts == 6 && posts[5].value == 0xa000 && entries[event_h].object->event.signaled );
     horizon_server_ioctl_done( owner.tid, &data, HORIZON_STATUS_DEVICE_NOT_READY, 0 );
     listener->file_completion_flags = HORIZON_FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
     horizon_server_ioctl_done( owner.tid, &data, HORIZON_STATUS_SUCCESS, 0 );
@@ -495,7 +499,7 @@ int main( void )
 
     /* A signal-and-wait is recognised with or without the APC result before it. */
     {
-        struct horizon_select_request request;
+        struct select_request request;
         unsigned char select_data[HORIZON_APC_RESULT_SIZE + 16];
         int op = HORIZON_SELECT_SIGNAL_AND_WAIT;
 
@@ -626,9 +630,9 @@ int main( void )
 '''
 
 fixture = (fixture.replace('@DEFINES@', defines)
-                  .replace('@HEADER@', header)
+                  .replace('@HEADER@', declarations() + wire_struct('async_data') + '\n' + header)
                   .replace('@SOCKADDR@', sockaddr_header)
-                  .replace('@SELECT@', struct('horizon_select_request') + '\n' + struct('horizon_select_signal_and_wait_op'))
+                  .replace('@SELECT@', wire_struct('select_request'))
                   .replace('@FUNCTIONS@', functions))
 
 with tempfile.TemporaryDirectory(prefix='wine-nx-async-sockets-') as tmp:
@@ -636,4 +640,4 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-async-sockets-') as tmp:
     (tmp / 'test.c').write_text(fixture, errors='surrogateescape')
     subprocess.run(['cc', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
                     str(tmp / 'test.c'), '-o', str(tmp / 'test')], check=True)
-    print(subprocess.run([str(tmp / 'test')], check=True, capture_output=True, text=True).stdout.strip())
+    subprocess.run([str(tmp / 'test')], check=True)

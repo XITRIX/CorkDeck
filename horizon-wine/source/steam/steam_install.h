@@ -1,6 +1,10 @@
 #ifndef AUTORUN_STEAM_INSTALL_H
 #define AUTORUN_STEAM_INSTALL_H
 #include "steam_backend.h"
+#define STEAM_UPDATE_GAME 0x40000000u
+#define STEAM_CHECK_MISSING 0x80000000u
+#define STEAM_UPDATE_INCOMPLETE 3114u
+#define STEAM_BUILD_MISMATCH 3113u
 enum steam_download_state { STEAM_DOWNLOAD_IDLE,STEAM_DOWNLOAD_PLANNING,STEAM_DOWNLOAD_MANIFESTS,STEAM_DOWNLOAD_FILES,
     STEAM_DOWNLOAD_VERIFYING,STEAM_DOWNLOAD_COMMITTING,STEAM_DOWNLOAD_COMPLETE,STEAM_DOWNLOAD_CANCELLED,STEAM_DOWNLOAD_ERROR,
     STEAM_DOWNLOAD_CLEANING,STEAM_DOWNLOAD_DISCARDED };
@@ -24,12 +28,19 @@ struct steam_download_view { enum steam_download_state state;uint32_t app_id;uns
      * failed requests retried without counting against the attempts. */
     unsigned int tls_connects,tls_errors,waited;unsigned int requests,connections,parallelism,peak_requests,diagnostic_error,cleanup_errno,batch_files,batch_peak_files;
     /* Set by the provider after a failure: attempts in a row that verified nothing new, and whether Continue is of no more use. */
+    uint64_t scan_bytes, scan_total, update_bytes, stage_bytes;
+    uint64_t cached_bytes;
+    unsigned int cached_files, report_saved;
+    unsigned int patch_files, completed_files, update_pending;
+    unsigned int missing_files, awaiting_confirmation, imported_depot, libraries_only, different_build;
     unsigned int attempts,stuck;int free_known;double bytes_per_second;char file[128],executable[512],language[32]; };
 struct steam_install_callbacks { void *context;int (*tick)(void *);void (*progress)(void *,const struct steam_download_view *);
     /* Set together with tick cancellation only for explicit user discard. */
-    int (*discard_requested)(void *); };
+    int (*discard_requested)(void *);
+    int (*confirm_missing)(void *,const struct steam_download_view *); };
 /* Interrupted transfers retain validated staging. Explicit discard removes all
  * AppID installation cache after network/SD workers have stopped. */
+int steam_install_repair_libraries(struct steam_backend *,const char *,uint32_t,const struct steam_install_callbacks *,unsigned);
 int steam_install_run(struct steam_backend *,const char *root,uint32_t,const struct steam_install_callbacks *);
 void steam_install_discard(const char *,struct steam_download_view *,const struct steam_install_callbacks *);
 int steam_install_present(const char *root,uint32_t app);

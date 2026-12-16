@@ -35,6 +35,7 @@ static void pe_fixture(const char *path, int arch, int delay, const char *dll) {
   b[68] = arch ? 0x64 : 0x4c;
   b[69] = arch ? 0x86 : 1;
   b[70] = 1;
+  b[87] = 0x20; /* DLL characteristic for provider fixtures */
   b[84] = arch ? 240 : 224;
   b[88] = arch ? 0xb : 0xb;
   b[89] = arch ? 2 : 1;
@@ -162,16 +163,6 @@ static void test_unpack(const char *dir) {
   /* A file with no cabinet of libraries in it is not a package. */
   write_file(file, package, 1000);
   assert(unpack_package(file, system, 0, &added, &kept) == STEAM_PREREQ_INTEGRITY);
-  /* Microsoft's own package, when the test is given one. */
-  if (getenv("CORKDECK_VC14_X86")) {
-    snprintf(system, sizeof(system), "%s/real", dir);
-    assert(!mkdir(system, 0700));
-    assert(!unpack_package(getenv("CORKDECK_VC14_X86"), system, 0, &added, &kept));
-    printf("Microsoft's package: %u libraries\n", added);
-    assert(added >= 20 && !kept);
-    snprintf(path, sizeof(path), "%s/mfc140u.dll", system);
-    assert(!access(path, F_OK));
-  }
 }
 /* One file out of a ZIP package: stored and deflated members, found by the
  * archive's directory whatever the case of the name; a file that is not the
@@ -247,7 +238,7 @@ static void test_zip(const char *dir) {
          !memcmp(back, two, sizeof(two)));
   /* Valve's package is the third of the catalogue, pinned like the others. */
   assert(steam_prereq_catalog(2) && steam_prereq_catalog(2)->size == 59544006 &&
-           steam_prereq_catalog(3) && steam_prereq_catalog(3)->size == 64658652 && !steam_prereq_catalog(4));
+           steam_prereq_catalog(3) && steam_prereq_catalog(3)->size == 64658652 && !steam_prereq_catalog(5));
   assert(steam_prereq_extract(dir, 2, "Steam.dll", target, 1, hex) == STEAM_PREREQ_PATH);
 }
 static void test_missing(const char *dir) {
@@ -275,7 +266,44 @@ static void test_missing(const char *dir) {
   assert(steam_prereq_missing(root, exe, &m) && m.count == 1);
   snprintf(p, sizeof(p), "%s/drive_c/windows/syswow64/MFC140U.dll", root);
   write_file(p, "x", 1);
+  assert(steam_prereq_missing(root, exe, &m) && m.vc14);
+  pe_fixture(p, 1, 0, "kernel32.dll");
+  assert(steam_prereq_missing(root, exe, &m) && m.vc14);
+  pe_fixture(p, 0, 0, "kernel32.dll");
   assert(steam_prereq_missing(root, exe, &m) && !m.count);
+  {
+    const char marker[] = "depot.228985=1\ndepot.228989=8123456789876543210\ndepot.228990=87\r\ndepot.229020=8\n";
+    snprintf(p, sizeof(p), "%s/autorun-steam-install.ini", dir);
+    write_file(p, marker, sizeof(marker)-1);
+    unsigned int needs = steam_prereq_depots(dir);
+    assert(needs == (STEAM_PREREQ_LEGACY_VC|STEAM_PREREQ_VC14|STEAM_PREREQ_DX_HELPERS|STEAM_PREREQ_OPENAL));
+    assert(steam_prereq_check(root, exe, needs, &m) && m.vc14 && m.count==2);
+    const char bad[] = "depot.228989=0\ndepot.228989=8x\ndepot.2289890=18\n";
+    write_file(p,bad,sizeof(bad)-1);
+    assert(!steam_prereq_depots(dir));
+    assert(!unlink(p));
+  }
+  for (int arch = 0; arch <= 1; ++arch) {
+    unsigned char image[1024];
+    unsigned int clr = 88 + (arch ? 112 : 96) + 14 * 8;
+    pe_fixture(exe, arch, 0, "mscoree.dll");
+    snprintf(p, sizeof(p), "%s/drive_c/windows/%s/mscoree.dll", root, arch ? "system32" : "syswow64");
+    write_file(p, "x", 1);
+    assert(steam_prereq_missing(root, exe, &m) && !m.managed && !m.count);
+    FILE *f = fopen(exe, "rb");
+    assert(f && fread(image, 1, sizeof(image), f) == sizeof(image));
+    fclose(f);
+    put32(image + clr, 0x1100);
+    put32(image + clr + 4, 72);
+    put32(image + 768, 72);
+    put32(image + 776, 0x1150);
+    put32(image + 780, 64);
+    write_file(exe, image, sizeof(image));
+    assert(steam_prereq_missing(root, exe, &m) && m.managed && !m.count && m.architecture == (unsigned)arch);
+    put32(image + clr, 0xfffffff0);
+    write_file(exe, image, sizeof(image));
+    assert(steam_prereq_missing(root, exe, &m) && !m.managed);
+  }
   /* A 64-bit one in the 64-bit folder; a library of no package is named and not called Visual C++. */
   pe_fixture(exe, 1, 0, "physx_loader.dll");
   assert(steam_prereq_missing(root, exe, &m) && m.count == 1 && !m.vc14 && m.architecture == 1);
@@ -285,9 +313,87 @@ static void test_missing(const char *dir) {
   /* The names Windows resolves by itself are not files to look for. */
   pe_fixture(exe, 1, 0, "api-ms-win-crt-runtime-l1-1-0.dll");
   assert(steam_prereq_missing(root, exe, &m) && !m.count);
-  /* One automatic attempt for each architecture is remembered. */
-  assert(!steam_prereq_tried(root, 0, 0) && steam_prereq_tried(root, 0, 1) && steam_prereq_tried(root, 0, 0));
-  assert(!steam_prereq_tried(root, 1, 0));
+#ifdef __SWITCH2__
+  snprintf(exe, sizeof(exe), "%s/%s", dir, "TestProject/Binaries/Win64/TestProject-Win64-Shipping.exe");
+  for (char *q = exe + strlen(dir) + 1; *q; ++q)
+    if (*q == '/') { *q=0; assert(!mkdir(exe,0700)); *q='/'; }
+  pe_fixture(exe, 1, 1, "libvorbisfile_64.dll");
+  assert(steam_prereq_missing(root,exe,&m) && !m.count && m.repair==4 && m.delayed==4);
+  pe_fixture(exe, 1, 0, "steam_api64.dll");
+  assert(steam_prereq_missing(root,exe,&m) && m.count==1 && m.repair==16 && !m.delayed);
+  snprintf(p,sizeof(p),"%s/%s/steam_api64.dll",dir,UE_STEAM_DIR "/Steamv153/Win64");
+  for (char *q = p + strlen(dir) + 1; *q; ++q)
+    if (*q == '/') { *q=0; assert(!mkdir(p,0700)); *q='/'; }
+  write_file(p,"fixture",7);
+  assert(steam_prereq_missing(root,exe,&m) && !m.count && !m.repair);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv153/Win64/steam_api64.dll")==UE_STEAM_INDEX);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv../Win64/steam_api64.dll")==-1);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv153/../Win64/steam_api64.dll")==-1);
+  snprintf(p,sizeof(p),"%s/" UE_STEAM_DIR "/Steamv160",dir);
+  assert(!mkdir(p,0700));
+  strcat(p,"/Win64");
+  assert(!mkdir(p,0700));
+  strcat(p,"/steam_api64.dll");
+  write_file(p,"fixture",7);
+  assert(!ue_library_present(dir,UE_STEAM_INDEX));
+#endif
+  /* A stale marker cannot suppress a repair. Keep unknown names visible
+   * without treating arbitrary prefix matches as redistributables. */
+  assert(path(root, "VC14-x86.added", p, 1));
+  write_file(p, "", 0);
+  pe_fixture(exe, 0, 0, "msvcp140_atomic_wait.dll");
+  assert(steam_prereq_missing(root, exe, &m) && m.vc14 && m.count == 1);
+  pe_fixture(exe, 0, 0, "vcruntime140_1.dll");
+  assert(steam_prereq_missing(root, exe, &m) && !m.vc14 && m.count == 1);
+  pe_fixture(exe, 1, 0, "vcruntime140_1.dll");
+  assert(steam_prereq_missing(root, exe, &m) && m.vc14 && m.count == 1);
+  pe_fixture(exe, 1, 0, "vcruntime140d.dll");
+  assert(steam_prereq_missing(root, exe, &m) && !m.vc14 && m.count == 1);
+  pe_fixture(exe, 0, 0, "msvcp140.dll.backup");
+  assert(steam_prereq_missing(root, exe, &m) && !m.vc14 && m.count == 1);
+}
+
+/* Optional real package test. curl is stubbed so both repairs must be offline. */
+static void test_cached_repair(const char *dir, unsigned arch, const char *package) {
+  char root[512], p[768], exe[768], system[768], dll[1024];
+  struct steam_prereq_missing m;
+  unsigned added, kept;
+  size_t common = sizeof(vc14_common) / sizeof(*vc14_common);
+  if (!package) return;
+  snprintf(root, sizeof(root), "%s/repair-%u", dir, arch);
+  assert(!mkdir(root, 0700));
+  snprintf(p, sizeof(p), "%s/drive_c", root);
+  assert(!mkdir(p, 0700));
+  strcat(p, "/windows");
+  assert(!mkdir(p, 0700));
+  snprintf(system, sizeof(system), "%s/drive_c/windows/%s", root, arch ? "system32" : "syswow64");
+  assert(!mkdir(system, 0700));
+  assert(path(root, catalog[arch].file, p, 1));
+  FILE *in = fopen(package, "rb"), *out = fopen(p, "wb");
+  unsigned char buffer[32768];
+  size_t n;
+  assert(in && out);
+  while ((n = fread(buffer, 1, sizeof(buffer), in))) assert(fwrite(buffer, 1, n, out) == n);
+  assert(!ferror(in) && !fclose(in) && !fclose(out));
+  assert(!steam_prereq_fetch(root, arch, NULL));
+  assert(!steam_prereq_unpack(root, arch, &added, &kept) && added == common + arch);
+  for (size_t i = 0; i < common; ++i) {
+    snprintf(dll, sizeof(dll), "%s/%s", system, vc14_common[i]);
+    assert(regular(dll));
+  }
+  snprintf(dll, sizeof(dll), "%s/vcruntime140_1.dll", system);
+  assert(regular(dll) == (int)arch);
+  snprintf(exe, sizeof(exe), "%s/example.exe", root);
+  pe_fixture(exe, arch, 0, "VCRUNTIME140.dll");
+  assert(steam_prereq_missing(root, exe, &m) && !m.count);
+  snprintf(dll, sizeof(dll), "%s/vcruntime140.dll", system);
+  assert(!unlink(dll));
+  assert(steam_prereq_missing(root, exe, &m) && m.vc14 && m.count == 1);
+  assert(!steam_prereq_fetch(root, arch, NULL));
+  assert(!steam_prereq_unpack(root, arch, &added, &kept) && added == 1);
+  assert(steam_prereq_missing(root, exe, &m) && !m.count);
+  printf("VC14 %s verified %zu files and offline repair of one missing DLL\n",
+         arch ? "x64" : "x86", common + arch);
 }
 int main(void) {
   char root[] = "/tmp/autorun-prerequisites-XXXXXX", game[512], p[512],
@@ -300,6 +406,8 @@ int main(void) {
     test_unpack(extra);
     test_zip(extra);
     test_missing(extra);
+    test_cached_repair(extra, 0, getenv("CORKDECK_VC14_X86"));
+    test_cached_repair(extra, 1, getenv("CORKDECK_VC14_X64"));
     snprintf(command, sizeof(command), "rm -rf %s", extra);
     assert(!system(command));
   }
@@ -348,7 +456,7 @@ int main(void) {
   write_file(exe, "MZ", 2);
   assert(!steam_prereq_inspect(game, exe, NULL, &v) && v.architecture == 2 &&
          !v.needs);
-  assert(!steam_prereq_catalog(4));
+  assert(steam_prereq_catalog(STEAM_PREREQ_MONO) && !steam_prereq_catalog(5));
   assert(!steam_prereq_cached(root, 0));
   assert(steam_prereq_prepare(root, 0, 0, out) == STEAM_PREREQ_INTEGRITY);
   struct steam_prereq_callbacks cb = {.cancel = yes};

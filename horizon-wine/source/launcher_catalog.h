@@ -41,6 +41,7 @@ enum launcher_address_space
 };
 
 /* Reads the program's own header and says which it is. */
+enum launcher_address_space launcher_program_address_info( const char *path, unsigned long long *preferred );
 enum launcher_address_space launcher_program_address_space( const char *path );
 
 enum launcher_catalog_result

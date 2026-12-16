@@ -5,7 +5,30 @@
 
 #include "../source/xinput_unix.c"
 
+struct WineGameControllerState
+{
+    UINT64 timestamp;
+    double axes[32];
+    BOOLEAN buttons[128];
+    int switches[4];
+};
+#include "../../dlls/windows.gaming.input/nx_gamepad.h"
+
 static int mock_connected;
+static HidVibrationValue rumble;
+void wine_nx_runtime_trace(const char *msg) { (void)msg; }
+int padIsHandheld(PadState *pad) { (void)pad; return 1; }
+u32 padGetStyleSet(PadState *pad) { (void)pad; return HidNpadStyleTag_NpadFullKey; }
+int hidInitializeVibrationDevices(HidVibrationDeviceHandle *handles, s32 n, HidNpadIdType id, HidNpadStyleTag style)
+{
+    assert(handles && n == 2 && id == HidNpadIdType_Handheld && style == HidNpadStyleTag_NpadHandheld);
+    return 0;
+}
+void hidSendVibrationValues(HidVibrationDeviceHandle *handles, HidVibrationValue *values, s32 n)
+{
+    assert(handles && n == 2);
+    rumble = values[0];
+}
 static u64 mock_buttons, mock_tick;
 static HidAnalogStickState mock_sticks[2];
 
@@ -19,9 +42,68 @@ u64 armGetSystemTick(void) { return mock_tick; }
 static int mock_keyboard;
 int wine_nx_osk_visible( void ) { return mock_keyboard; }
 
+static void test_wgi(void)
+{
+    static const u64 buttons[] = { NX_PAD_B, NX_PAD_A, NX_PAD_Y, NX_PAD_X, NX_PAD_L, NX_PAD_R,
+                                   NX_PAD_MINUS, NX_PAD_PLUS, NX_PAD_STICKL, NX_PAD_STICKR };
+    static const u64 hats[] = { 0, NX_PAD_UP, NX_PAD_UP | NX_PAD_RIGHT, NX_PAD_RIGHT, NX_PAD_DOWN | NX_PAD_RIGHT,
+                                NX_PAD_DOWN, NX_PAD_DOWN | NX_PAD_LEFT, NX_PAD_LEFT, NX_PAD_UP | NX_PAD_LEFT };
+    struct nx_xinput_state_params state = {0};
+    struct WineGameControllerState wgi;
+    unsigned int i, j;
+
+    mock_tick = 123;
+    for (i = 0; i < 4; i++)
+    {
+        mock_connected = i % 2;
+        wine_nx_xinput_wow64_unix_funcs[nx_pad_probe](&state);
+        assert(state.connected == (DWORD)mock_connected && !wine_nx_xinput_last_poll && !packet);
+    }
+    for (i = 0; i < ARRAY_SIZE(buttons); ++i)
+    {
+        mock_buttons = buttons[i];
+        wine_nx_xinput_unix_funcs[nx_wgi_get_state](&state);
+        nx_wgi_map(&state.state.Gamepad, &wgi, mock_tick);
+        assert(wgi.timestamp == mock_tick && wine_nx_xinput_last_poll == mock_tick);
+        for (j = 0; j < ARRAY_SIZE(wgi.buttons); ++j) assert(wgi.buttons[j] == (j == i));
+        for (j = 0; j < ARRAY_SIZE(wgi.axes); ++j) assert(wgi.axes[j] == (j < 4 ? .5 : 0));
+    }
+    /* The shared backend must apply the layout exactly once for both APIs. */
+    mock_buttons = NX_PAD_A | NX_PAD_X;
+    for (i = 0; i < 3; ++i)
+    {
+        WORD mask;
+        wine_nx_xinput_button_layout = i;
+        wine_nx_xinput_unix_funcs[nx_wgi_get_state](&state);
+        nx_wgi_map(&state.state.Gamepad, &wgi, mock_tick);
+        assert(wgi.buttons[0] == (i != 0) && wgi.buttons[1] == (i == 0));
+        assert(wgi.buttons[2] == (i == 1) && wgi.buttons[3] == (i != 1));
+        mask = state.state.Gamepad.wButtons;
+        wine_nx_xinput_wow64_unix_funcs[nx_xinput_get_state](&state);
+        assert(state.state.Gamepad.wButtons == mask);
+    }
+    wine_nx_xinput_button_layout = 0;
+    mock_sticks[0] = (HidAnalogStickState){32767, -32768};
+    mock_sticks[1] = (HidAnalogStickState){-16384, 0};
+    for (i = 0; i < ARRAY_SIZE(hats); ++i)
+    {
+        mock_buttons = hats[i] | NX_PAD_ZL | NX_PAD_ZR;
+        wine_nx_xinput_wow64_unix_funcs[nx_wgi_get_state](&state);
+        nx_wgi_map(&state.state.Gamepad, &wgi, mock_tick);
+        assert(wgi.switches[0] == (int)i && !wgi.switches[1]);
+        assert(wgi.axes[0] == 0 && wgi.axes[1] == 1 && wgi.axes[2] == .5 && wgi.axes[3] == .25);
+        assert(wgi.axes[4] == 1 && wgi.axes[5] == 1);
+    }
+    mock_connected = 0;
+    wine_nx_xinput_unix_funcs[nx_wgi_get_state](&state);
+    assert(!state.connected);
+}
+
 int main(void)
 {
     XINPUT_GAMEPAD gamepad;
+
+    test_wgi();
 
     /* Nothing held, sticks centred. */
     memset( &gamepad, 0xcc, sizeof(gamepad) );
@@ -85,7 +167,11 @@ int main(void)
         assert(state.connected && !state.state.Gamepad.wButtons && !state.state.Gamepad.bRightTrigger &&
                !state.state.Gamepad.sThumbLX);
         mock_keyboard = 0;
+        vibration.vibration.wLeftMotorSpeed = 65535;
         wine_nx_xinput_unix_funcs[nx_xinput_set_state](&vibration);
+        assert(rumble.amp_low == 1 && rumble.amp_high == 0);
+        wine_nx_xinput_stop_vibration();
+        assert(!rumble.amp_low && !rumble.amp_high);
         assert(vibration.connected);
         state.index = 1;
         state.connected = 1;
@@ -93,6 +179,6 @@ int main(void)
         assert(!state.connected);
     }
 
-    puts( "XInput Switch pad: mapping, native and WoW64 tables, 64-bit call pointer, layout and the floating keyboard passed" );
+    puts( "WGI and XInput Switch pad: discovery, mapping, vibration, native and WoW64 tables, 64-bit call pointer, layout and the floating keyboard passed" );
     return 0;
 }

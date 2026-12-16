@@ -85,6 +85,9 @@ static int location(const char *root, uint32_t app, char out[512],
   out[0] = 0;
   return 0;
 }
+int steam_storage_update_directory(const char *root,uint32_t app,char out[512]) {
+  return location(root,app,out,0) && dir(out,0);
+}
 int steam_storage_directory(const char *root, uint32_t app, char out[512]) {
   return location(root, app, out, 1);
 }

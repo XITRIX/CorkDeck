@@ -42,23 +42,10 @@ static HidNpadIdType vib_npad_id;
 static HidNpadStyleTag vib_style_tag;
 static int vib_active;
 
-static NTSTATUS nx_xinput_get_state_unix( void *args )
+extern void wine_nx_runtime_trace( const char *msg );
+
+static int pad_connected_locked( void )
 {
-    struct nx_xinput_state_params *params = args;
-    XINPUT_GAMEPAD gamepad;
-
-    params->connected = 0;
-    if (params->index) return STATUS_SUCCESS;  /* player 1 only */
-    {
-        /* Said once: whether a program reads the controller this way at all is
-         * the first thing to know when it does not answer to it. */
-        extern void wine_nx_runtime_trace( const char *msg );
-        static int announced;
-
-        if (!__atomic_exchange_n( &announced, 1, __ATOMIC_RELAXED ))
-            wine_nx_runtime_trace( "[XINPUT] the program reads the controller through XInput" );
-    }
-    pthread_mutex_lock( &pad_mutex );
     if (!pad_ready)
     {
         padConfigureInput( 1, HidNpadStyleSet_NpadStandard );
@@ -66,7 +53,35 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
         pad_ready = 1;
     }
     padUpdate( &pad );
-    if (padIsConnected( &pad ))
+    return padIsConnected( &pad );
+}
+
+/* The WinRT monitor runs even if the application never asks for a reading.
+ * Discovery must not suppress pointer input or consume a packet number. */
+static NTSTATUS nx_pad_probe_unix( void *args )
+{
+    struct nx_xinput_state_params *params = args;
+    static int previous = -1;
+    int changed;
+
+    pthread_mutex_lock( &pad_mutex );
+    params->connected = !params->index && pad_connected_locked();
+    changed = previous != (int)params->connected;
+    previous = params->connected;
+    pthread_mutex_unlock( &pad_mutex );
+    if (changed) wine_nx_runtime_trace( params->connected ? "[WGI] Switch pad connected" :
+                                                           "[WGI] Switch pad disconnected" );
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS read_pad( struct nx_xinput_state_params *params )
+{
+    XINPUT_GAMEPAD gamepad;
+
+    params->connected = 0;
+    if (params->index) return STATUS_SUCCESS;
+    pthread_mutex_lock( &pad_mutex );
+    if (pad_connected_locked())
     {
         HidAnalogStickState left = padGetStickPos( &pad, 0 ), right = padGetStickPos( &pad, 1 );
         u64 raw_buttons = padGetButtons( &pad );
@@ -95,10 +110,30 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
         params->connected = 1;
         params->state.dwPacketNumber = packet;
         params->state.Gamepad = gamepad;
-        wine_nx_xinput_last_poll = armGetSystemTick();
+        __atomic_store_n( &wine_nx_xinput_last_poll, armGetSystemTick(), __ATOMIC_RELAXED );
     }
     pthread_mutex_unlock( &pad_mutex );
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS nx_xinput_get_state_unix( void *args )
+{
+    static int announced;
+
+    if (!__atomic_exchange_n( &announced, 1, __ATOMIC_RELAXED ))
+        wine_nx_runtime_trace( "[XINPUT] the program reads the controller through XInput" );
+    return read_pad( args );
+}
+
+static NTSTATUS nx_wgi_get_state_unix( void *args )
+{
+    static unsigned int reads;
+    unsigned int count = __atomic_load_n( &reads, __ATOMIC_RELAXED );
+
+    /* Wine takes an initial sample when it constructs the Gamepad. */
+    if (count < 2 && __atomic_fetch_add( &reads, 1, __ATOMIC_RELAXED ) == 1)
+        wine_nx_runtime_trace( "[WGI] controller reads continued after initialization" );
+    return read_pad( args );
 }
 
 static void xinput_vibration_init_locked( void )
@@ -185,7 +220,7 @@ static NTSTATUS nx_xinput_set_state_unix( void *args )
     struct nx_xinput_vibration_params *params = args;
     struct nx_xinput_state_params state = { .index = params->index };
 
-    nx_xinput_get_state_unix( &state );
+    read_pad( &state );
     params->connected = state.connected;
     if (!state.connected) return STATUS_SUCCESS;
 
@@ -223,6 +258,8 @@ const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[] =
 {
     nx_xinput_get_state_unix,
     nx_xinput_set_state_unix,
+    nx_pad_probe_unix,
+    nx_wgi_get_state_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_xinput_wow64_unix_funcs) == nx_xinput_funcs_count );
 const unsigned int wine_nx_xinput_wow64_unix_count = ARRAY_SIZE(wine_nx_xinput_wow64_unix_funcs);
@@ -231,6 +268,8 @@ const unixlib_entry_t wine_nx_xinput_unix_funcs[] =
 {
     nx_xinput_get_state_unix,
     nx_xinput_set_state_unix,
+    nx_pad_probe_unix,
+    nx_wgi_get_state_unix,
 };
 C_ASSERT( ARRAY_SIZE(wine_nx_xinput_unix_funcs) == nx_xinput_funcs_count );
 const unsigned int wine_nx_xinput_unix_count = ARRAY_SIZE(wine_nx_xinput_unix_funcs);

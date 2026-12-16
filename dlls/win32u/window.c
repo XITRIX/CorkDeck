@@ -295,6 +295,49 @@ static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
 
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+/* Creating a drawable can re-enter GDI before use_window_client_surface
+ * publishes it. Keep stack-owned entries out of Wine's refcounted lists. */
+static struct list pending_vulkan_surfaces = LIST_INIT( pending_vulkan_surfaces );
+
+void wine_nx_pending_vulkan_surface( struct client_surface *pending, BOOL begin )
+{
+    pthread_mutex_lock( &surfaces_lock );
+    if (begin) list_add_tail( &pending_vulkan_surfaces, &pending->entry );
+    else list_remove( &pending->entry );
+    pthread_mutex_unlock( &surfaces_lock );
+}
+
+/* Called under the DIB lock. A client update may enter GDI, so never
+ * block in the opposite direction. A busy list means retry this paint. */
+int wine_nx_window_vulkan_client( HWND hwnd )
+{
+    struct client_surface *surface;
+    int found = 0;
+
+    if (!hwnd) return 0;
+    if (pthread_mutex_trylock( &surfaces_lock )) return -1;
+    LIST_FOR_EACH_ENTRY( surface, &client_surfaces, struct client_surface, entry )
+    {
+        /* Vulkan requests format zero. OpenGL uses its pixel format index.
+         * Cached surfaces go to unused_surfaces on the final release. */
+        if (surface->hwnd != hwnd || surface->format) continue;
+        found = 1;
+        break;
+    }
+    /* A failed creation still needs its deferred paint. */
+    if (!found)
+        LIST_FOR_EACH_ENTRY( surface, &pending_vulkan_surfaces, struct client_surface, entry )
+            if (surface->hwnd == hwnd)
+            {
+                found = -1;
+                break;
+            }
+    pthread_mutex_unlock( &surfaces_lock );
+    return found;
+}
+#endif
+
 static void client_surface_detach_locked( struct client_surface *surface )
 {
     if (!surface->hwnd) return;
@@ -4965,7 +5008,25 @@ static int nx_append_window_text( HWND hwnd, char *line, int at, int size )
     WCHAR text[256];
     int len, i;
 
-    if ((len = NtUserInternalGetWindowText( hwnd, text, ARRAY_SIZE(text) )) <= 0) return at;
+    len = NtUserInternalGetWindowText( hwnd, text, ARRAY_SIZE(text) );
+#ifdef __SWITCH2__
+    if (len <= 0 && is_current_thread_window( hwnd ))
+    {
+        /* Read-only edit controls keep their own text. Never query writable
+         * or password fields, or synchronously message another thread. */
+        DWORD style = get_window_long( hwnd, GWL_STYLE );
+        static const WCHAR edit[] = {'E','d','i','t'};
+        WCHAR name[32];
+        UNICODE_STRING cls = {0, sizeof(name), name};
+        if ((style & (WS_CHILD | ES_READONLY | ES_PASSWORD)) == (WS_CHILD | ES_READONLY) &&
+            NtUserGetClassName( hwnd, FALSE, &cls ) == 4 && !wcsnicmp( name, edit, 4 ))
+        {
+            LRESULT count = send_message( hwnd, WM_GETTEXT, ARRAY_SIZE(text), (LPARAM)text );
+            if (count > 0 && count < ARRAY_SIZE(text)) len = count;
+        }
+    }
+#endif
+    if (len <= 0) return at;
     if (at + 4 >= size) return at;
     if (at) at += snprintf( line + at, size - at, " | " );
     for (i = 0; i < len && at + 2 < size; i++)
@@ -4976,14 +5037,25 @@ static int nx_append_window_text( HWND hwnd, char *line, int at, int size )
 
 static void nx_trace_window_words( HWND hwnd )
 {
-    char line[440];
+    char line[440] = {0};
     HWND child;
     int at = 0, shown = 0;
 
     at = nx_append_window_text( hwnd, line, at, sizeof(line) );
-    for (child = get_window_relative( hwnd, GW_CHILD ); child && shown < 6;
+    for (child = get_window_relative( hwnd, GW_CHILD ); child && shown < 32;
          child = get_window_relative( child, GW_HWNDNEXT ), shown++)
         at = nx_append_window_text( child, line, at, sizeof(line) );
+#ifdef __SWITCH2__
+    /* Identify the actual failed launch window, never a line in a log. */
+    {
+        extern void wine_nx_note_load_dialog( HWND, const char *, int ) __attribute__((weak));
+        DWORD mask = WS_POPUP | WS_CAPTION;
+        if (shown && (get_window_long( hwnd, GWL_STYLE ) & mask) == mask)
+            nx_window_trace( "[NXWIN] popup process activation context %p", NtCurrentTeb()->Peb->ActivationContextData );
+        if (wine_nx_note_load_dialog)
+            wine_nx_note_load_dialog( hwnd, line, shown && (get_window_long( hwnd, GWL_STYLE ) & mask) == mask );
+    }
+#endif
     if (at) nx_window_trace( "[NXWIN] hwnd %p says %s", hwnd, line );
 }
 #endif

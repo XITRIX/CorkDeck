@@ -4573,6 +4573,7 @@ static BOOL ME_UpdateLinkAttribute(ME_TextEditor *editor, ME_Cursor *start, int 
   ME_Cursor startCur = *start;
 
   if (!editor->AutoURLDetect_bEnable) return FALSE;
+  NX_RICH_STEP("link scan");
 
   do
   {
@@ -4615,8 +4616,13 @@ static BOOL ME_UpdateLinkAttribute(ME_TextEditor *editor, ME_Cursor *start, int 
          * a split run. */
         while (candidateEnd.nOffset >= candidateEnd.run->len)
         {
-          candidateEnd.nOffset -= candidateEnd.run->len;
-          candidateEnd.run = run_next_all_paras( candidateEnd.run );
+          int remaining = candidateEnd.nOffset - candidateEnd.run->len;
+          if (!cursor_next_run( &candidateEnd, TRUE ))
+          {
+            candidateEnd.nOffset = candidateEnd.run->len;
+            break;
+          }
+          candidateEnd.nOffset = remaining;
         }
         modified = TRUE;
       }
@@ -4640,5 +4646,6 @@ static BOOL ME_UpdateLinkAttribute(ME_TextEditor *editor, ME_Cursor *start, int 
     }
     startCur = candidateEnd;
   } while (nChars > 0);
+  NX_RICH_STEP("links ready");
   return modified;
 }

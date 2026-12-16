@@ -55,14 +55,26 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       0, 2, 7, { "250", "500", "1000", "2500", "5000", "10000", "20000" },
       { "250", "500", "1000", "2500", "5000", "10000", "20000" } },
     { NX_FEX_SMC, "FEX_SMCCHECKS",
+#ifdef __SWITCH2__
+      "Automatic checks writable code for managed x86 and fixed-address x86 programs that need address translation. Full checks every instruction.",
+      0, 3, 4, { "none", "mtrack", "full", "auto" }, { "None", "MTrack", "Full", "Automatic" } },
+#else
       "Checks translated code for self-modification. MTrack is the normal page-tracking mode; Full validates every execution and is slow.",
       0, 0, 3, { "none", "mtrack", "full" }, { "None", "MTrack", "Full" } },
+#endif
     { NX_FEX_DISABLE_L2, "FEX_DISABLEL2CACHE",
       "Disables the JIT L2 lookup cache to save memory. Turning it off may reduce lookup stutter at a higher memory cost.",
       0, 1, 2, { "0", "1" }, { "0 - L2 enabled", "1 - L2 disabled" } },
     { NX_FEX_DYNAMIC_L1, "FEX_DYNAMICL1CACHE",
-      "Dynamically sizes each thread's JIT L1 cache to reduce memory use.",
-      0, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
+      "Dynamically sizes each thread's JIT L1 lookup table.",
+#ifdef __SWITCH2__
+      /* The staged backend commits the entire table with L2 disabled.
+       * Use it from startup without resizing or timing shared-cache hits. */
+      0, 0, 2,
+#else
+      0, 1, 2,
+#endif
+      { "0", "1" }, { "0 - Off", "1 - On" } },
     { NX_FEX_X87_REDUCED, "FEX_X87REDUCEDPRECISION",
       "Uses 64-bit x87 precision for speed. This may cause numerical or rendering differences in software that expects extended precision.",
       0, 1, 2, { "0", "1" }, { "0 - Full precision", "1 - Reduced" } },
@@ -117,6 +129,45 @@ static inline int nx_fex_option_choice( const struct nx_fex_option *option, cons
 static inline const char *nx_fex_option_default( const struct nx_fex_option *option )
 {
     return option->values[option->default_choice];
+}
+
+/* FEX's environment parser is case sensitive. Resolve the launcher-only
+ * automatic choice after mapping the image, before starting the CPU DLL. */
+static inline const char *nx_fex_runtime_value( const struct nx_fex_option *option,
+                                               const char *configured, int writable_code )
+{
+    int choice = nx_fex_option_choice( option, configured );
+    if (choice < 0) choice = option->default_choice;
+#ifdef __SWITCH2__
+    if (option->id == NX_FEX_SMC && choice == option->default_choice)
+        return writable_code ? "mtrack" : "none";
+#else
+    (void)writable_code;
+#endif
+    return option->values[choice];
+}
+
+static inline const char *nx_fex_program_value( const struct nx_fex_option *option,
+                                               const char *configured, int aliased, int managed_x86 )
+{
+#ifdef __SWITCH2__
+    /* DroidDeck 31e606c5, droiddeck-game-env DOTNET_FEX. Use the CLR
+     * header to select it and retain explicit program settings. Horizon
+     * validates writable code independently of Mono backpatch detection. */
+    if (managed_x86 && nx_fex_option_choice( option, configured ) < 0)
+    {
+        switch (option->id)
+        {
+        case NX_FEX_TSO:
+        case NX_FEX_VECTOR_TSO:
+        case NX_FEX_MEMCPY_TSO:
+        case NX_FEX_HALF_BARRIER: return "1";
+        case NX_FEX_X87_REDUCED: return "0";
+        default: break;
+        }
+    }
+#endif
+    return nx_fex_runtime_value( option, configured, aliased || managed_x86 );
 }
 
 #endif

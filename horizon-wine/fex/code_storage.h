@@ -5,6 +5,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#ifdef FEX_NX_GUEST_IMAGE
+#include "guest_image.h"
+#endif
 
 namespace WineNX::FEX {
 class CodeStorage {
@@ -53,6 +56,12 @@ public:
     if (Minimum < MinChunk) Minimum = MinChunk;
     if (Minimum > ByteLimit - Bytes) return {};
     size_t Capacity = Chunks[Index].Size * 2;
+#ifdef FEX_NX_GUEST_IMAGE
+    // Managed code arrives incrementally from several compiler threads.
+    // Grow one 16 MiB object at a time, keeping the full generation budget
+    // and allowing a larger single block through the Minimum check below.
+    if (nx_managed_x86) Capacity = MinChunk;
+#endif
     if (Capacity < Minimum) Capacity = Minimum;
     if (Capacity > MaxChunk) Capacity = MaxChunk;
     if (Capacity > ByteLimit - Bytes) Capacity = ByteLimit - Bytes;

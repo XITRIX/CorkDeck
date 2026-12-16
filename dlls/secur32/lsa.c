@@ -176,9 +176,18 @@ static BOOL start_samss(void)
     return ret;
 }
 
+/* The single-process Horizon host has neither services.exe nor SamSs.
+ * Avoid raising an RPC exception from DllMain just to discover that. */
+static BOOL local_lsass_unavailable(void)
+{
+    WCHAR disabled[2];
+    return GetEnvironmentVariableW(L"WINE_NX_NO_LOCAL_SCM", disabled, 2) == 1 && disabled[0] == '1';
+}
+
 #define LSASS_CALL_START \
     for (;;) { \
         DWORD err = 0; \
+        if (local_lsass_unavailable()) { status = SEC_E_INTERNAL_ERROR; break; } \
         __TRY {
 
 #define LSASS_CALL_END \
@@ -1018,6 +1027,12 @@ void load_auth_packages(void)
     package_info *packages;
     ULONG i, count;
     NTSTATUS status = SEC_E_INTERNAL_ERROR;
+
+    if (local_lsass_unavailable())
+    {
+        TRACE("Local SamSs is unavailable on this host\n");
+        return;
+    }
 
     LSASS_CALL_START
     packages = NULL;

@@ -343,6 +343,10 @@ extern void client_surface_update( struct client_surface *surface );
 extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
 extern void use_window_client_surface( struct client_surface *surface, BOOL use );
 extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+extern void wine_nx_pending_vulkan_surface( struct client_surface *pending, BOOL begin );
+extern int wine_nx_window_vulkan_client( HWND hwnd );
+#endif
 extern HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret );
 #ifdef __SWITCH__
 /* ntdll/unix/env.c also exports init_startup_info; rename win32u's to avoid a

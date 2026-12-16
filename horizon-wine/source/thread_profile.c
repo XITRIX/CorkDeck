@@ -20,6 +20,8 @@
  * While a thread is paused the sampler allocates nothing and takes no lock, so
  * the paused thread cannot hold up its own resumption.
  */
+#include "performance.h"
+#include "game_trace.h"
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -74,12 +76,13 @@ int wine_nx_balance_enabled = 1;
 int wine_nx_stall_snapshots_enabled = 1;
 static int four_cores_enabled;
 static int worker_policy;
+static int shared_app_cores;
 unsigned int wine_nx_application_core_mask = 7;
 extern Result __real_svcSetThreadCoreMask( Handle handle, s32 core, u32 mask );
 
 int wine_nx_thread_distributed_hints( void )
 {
-    return worker_policy == 4;
+    return worker_policy == 4 || shared_app_cores;
 }
 
 /* Separate from the Wine registry: Mesa workers must not be paused, woken or
@@ -126,6 +129,12 @@ static void request_trace_report(void)
                  (long long)r->timeout, r->words[0], r->words[1], r->words[2], r->words[3], r->words[4],
                  (unsigned long long)r->caller, (unsigned long long)dropped);
         wine_nx_runtime_trace(line);
+#ifdef __SWITCH2__
+        if (r->role == 'c') {
+            extern void horizon_describe_pending_wait(unsigned int, unsigned int, const unsigned int *);
+            horizon_describe_pending_wait(r->tid, r->code, r->words);
+        }
+#endif
     }
 }
 static struct nx_pending_wait { Handle handle; u64 address, started; int expected, kind, active; }
@@ -136,6 +145,10 @@ void wine_nx_wait_configure(int enabled) { __atomic_store_n(&wait_diagnostics, e
 void wine_nx_wait_begin(const void *address, int expected, int kind)
 {
     unsigned int i;
+#ifdef __SWITCH2__
+    if (nx_game_owner) __atomic_store_n(&nx_game.low_wait, ((uint64_t)kind << 56) |
+                                         ((uintptr_t)address & GT_VALUE_MASK), __ATOMIC_RELAXED);
+#endif
     if (!__atomic_load_n(&wait_diagnostics, __ATOMIC_RELAXED)) return;
     if (!pending_current)
     {
@@ -154,15 +167,18 @@ void wine_nx_wait_begin(const void *address, int expected, int kind)
 }
 void wine_nx_wait_end(void)
 {
+#ifdef __SWITCH2__
+    if (nx_game_owner) __atomic_store_n(&nx_game.low_wait, 0, __ATOMIC_RELAXED);
+#endif
     if(pending_current) __atomic_store_n(&pending_current->active,0,__ATOMIC_RELEASE);
 }
-static void pending_wait_report(void)
+void wine_nx_pending_wait_report(void)
 {
     request_trace_report();
     char lines[16][160]; unsigned int i,count=0;
     u64 now=armGetSystemTick();
     pthread_mutex_lock(&wait_mutex);
-    for(i=0;i<NX_PROF_MAX_THREADS && count<16;i++)
+    for(i=0;i<NX_PROF_MAX_THREADS;i++)
     {
         struct nx_pending_wait *wait=&pending_waits[i];
         u64 started,address; int expected,kind;
@@ -177,6 +193,14 @@ static void pending_wait_report(void)
         snprintf(lines[count++],sizeof(lines[0]),"[WAIT-PENDING] handle=%x kind=%s address=%llx expected=%d age_ms=%llu",
                  wait->handle,kind==1 ? "futex" : "server-pipe",(unsigned long long)address,
                  expected,(unsigned long long)(armTicksToNs(now-started)/1000000));
+        /* Report later workers too, without growing the monitor stack. */
+        if(count == sizeof(lines)/sizeof(lines[0]))
+        {
+            pthread_mutex_unlock(&wait_mutex);
+            for(unsigned int j=0;j<count;j++) wine_nx_runtime_trace(lines[j]);
+            count=0;
+            pthread_mutex_lock(&wait_mutex);
+        }
     }
     pthread_mutex_unlock(&wait_mutex);
     for(i=0;i<count;i++) wine_nx_runtime_trace(lines[i]);
@@ -323,6 +347,11 @@ static struct nx_prof_thread registry[NX_PROF_MAX_THREADS];
 static pthread_mutex_t profile_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct nx_prof_target targets[NX_PROF_TARGETS];
 static int profiling;
+#ifdef __SWITCH2__
+#include <stdatomic.h>
+static atomic_int hot_active;
+static uint64_t hot_prev[NX_PROF_TARGETS];
+#endif
 /* The runtime's image: __start__ is an absolute 0, so the base comes from the
  * kernel's view of the code mapping. */
 static uintptr_t runtime_base, runtime_end;
@@ -330,20 +359,39 @@ static uintptr_t runtime_base, runtime_end;
 /* libnx gives new pthreads every permitted core. Only graphics opt into core 3. */
 Result __wrap_svcSetThreadCoreMask( Handle handle, s32 core, u32 mask )
 {
-    if (core == 3 && !(wine_nx_application_core_mask & 8)) core = -1;
+    if (core >= 0 && core < 32 && !(wine_nx_application_core_mask & (1u << core))) core = -1;
     return __real_svcSetThreadCoreMask( handle, core, mask & wine_nx_application_core_mask );
+}
+
+/* Allow migration among application cores without opting helpers into
+ * core 3 or changing their priority. Called before guest thread startup. */
+int wine_nx_thread_share_app_cores( void )
+{
+    shared_app_cores = !four_cores_enabled;
+    return shared_app_cores;
 }
 
 void wine_nx_thread_configure_policy( int policy )
 {
     char line[160];
     u64 mask = 0;
+    shared_app_cores = 0;
     worker_policy = policy >= 0 && policy <= 4 && four_cores_enabled ? policy : 0;
     wine_nx_application_core_mask = 7;
     if (nx_thread_kernel_policy(worker_policy) && R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
         wine_nx_application_core_mask = (unsigned int)mask & 15;
-    snprintf(line, sizeof(line), "[SCHED] requested=%d effective=%d app_mask=%x helper_mask=%x helper_priority=63",
-             policy, worker_policy, wine_nx_application_core_mask, worker_policy == 2 || worker_policy == 4 ? 15 : 8);
+#ifdef __SWITCH2__
+    /* Ounce grants application cores independently of the OG helper priority.
+     * Preserve the existing policy for restricted processes and explicit modes. */
+    if (policy == 4 && R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) &&
+        (mask & 0x3f) == 0x3f)
+    {
+        wine_nx_application_core_mask = 0x3f;
+        shared_app_cores = 1;
+    }
+#endif
+    snprintf(line, sizeof(line), "[SCHED] requested=%d effective=%d app_mask=%x shared=%d helper_mask=%x helper_priority=63",
+             policy, worker_policy, wine_nx_application_core_mask, shared_app_cores, worker_policy == 2 || worker_policy == 4 ? 15 : 8);
     wine_nx_runtime_trace(line);
 }
 
@@ -356,12 +404,34 @@ int wine_nx_four_cores_available( void )
            nx_thread_helper_available( cores, priorities );
 }
 
+#ifdef __SWITCH2__
+u64 wine_nx_process_cores;
+Result wine_nx_process_cores_rc;
+#endif
+
 void wine_nx_thread_configure_cores( int enabled )
 {
+#ifdef __SWITCH2__
+    char line[256];
+    u64 mask = 0, priority = 0, affinity = 0;
+    s32 preferred = -1;
+    Result rc = svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    Result prc = svcGetInfo(&priority, InfoType_PriorityMask, CUR_PROCESS_HANDLE, 0);
+    Result trc = svcGetThreadCoreMask(&preferred, &affinity, CUR_THREAD_HANDLE);
+    wine_nx_process_cores_rc = rc;
+    wine_nx_process_cores = R_SUCCEEDED(rc) ? mask : 0;
+    four_cores_enabled = enabled && R_SUCCEEDED(rc) && R_SUCCEEDED(prc) &&
+                         nx_thread_helper_available(mask, priority);
+    snprintf(line, sizeof(line), "[CORES] process_mask=%#llx allowed=%d rc=%#x main_mask=%#llx preferred=%d thread_rc=%#x priority63=%d priority_rc=%#x helper_enabled=%d",
+             (unsigned long long)wine_nx_process_cores, R_SUCCEEDED(rc) ? __builtin_popcountll(mask) : -1,
+             rc, (unsigned long long)affinity, preferred, trc, !!(priority >> 63), prc, four_cores_enabled);
+    wine_nx_runtime_trace(line);
+#else
     four_cores_enabled = enabled && wine_nx_four_cores_available();
     wine_nx_runtime_trace( four_cores_enabled ? "[CORES] graphics workers may use core 3 at priority 63" :
                            enabled ? "[CORES] core 3 unavailable; reinstall the Autorun forwarder and restart" :
                                      "[CORES] application cores 0-2" );
+#endif
 }
 
 static int offload_thread_locked( struct nx_prof_thread *thread )
@@ -409,7 +479,7 @@ unsigned int wine_nx_thread_pipeline_begin( void )
         if (thread->handle != handle || thread->kind != 'w') continue;
         if (thread->fixed || thread->helper || thread->pipeline) break;
         if (R_FAILED( svcGetInfo( &mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ) ||
-            !(mask &= wine_nx_application_core_mask & 7) ||
+            !(mask &= shared_app_cores ? wine_nx_application_core_mask : 7) ||
             R_FAILED( svcGetThreadCoreMask( &thread->pipeline_core, &thread->pipeline_mask, handle ) )) break;
         if (thread->pipeline_mask == mask) break;  /* it may run anywhere already */
         if (R_FAILED( svcSetThreadCoreMask( handle, -1, (u32)mask ) )) break;
@@ -540,7 +610,58 @@ void wine_nx_thread_register( char kind, unsigned int tid, void *teb )
         }
     }
     pthread_mutex_unlock( &registry_mutex );
+#ifdef __SWITCH2__
+    if (atomic_load(&hot_active) && kind=='w') {
+        pthread_mutex_lock(&profile_mutex);
+        for (i=0;i<NX_PROF_TARGETS;i++) {
+            if (targets[i].handle==handle) break;
+            if (!targets[i].handle) {
+                targets[i].handle=handle;
+                targets[i].tid=tid;
+                hot_prev[i]=0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&profile_mutex);
+    }
+#endif
 }
+
+#ifdef __SWITCH2__
+/* New JIT workers can fall below the CPU cutoff for an entire sampling
+ * period. Reuse an existing slot without blocking the compiler. */
+void nx_hot_watch_current_worker(void)
+{
+    Handle handle = threadGetCurHandle();
+    unsigned int i, slot = NX_PROF_TARGETS;
+    const struct nx_prof_thread *thread = NULL;
+
+    if (!handle || !atomic_load(&hot_active) || handle == nx_game.handle ||
+        pthread_mutex_trylock(&registry_mutex)) return;
+    for (i = 0; i < NX_PROF_MAX_THREADS; i++)
+        if (registry[i].handle == handle) { thread = &registry[i]; break; }
+    if (thread && thread->kind == 'w' && thread->tid && !pthread_mutex_trylock(&profile_mutex))
+    {
+        for (i = 0; i < NX_PROF_TARGETS; i++)
+        {
+            if (targets[i].handle == handle) break;
+            if (targets[i].handle && targets[i].handle == nx_game.handle) continue;
+            /* Prefer a free slot, otherwise replace the lowest-ranked worker. */
+            if (slot == NX_PROF_TARGETS || targets[slot].handle) slot = i;
+        }
+        if (i == NX_PROF_TARGETS && slot != NX_PROF_TARGETS)
+        {
+            targets[slot].handle = handle;
+            targets[slot].tid = thread->tid;
+            targets[slot].kind = thread->kind;
+            targets[slot].teb = thread->teb;
+            hot_prev[slot] = 0;
+        }
+        pthread_mutex_unlock(&profile_mutex);
+    }
+    pthread_mutex_unlock(&registry_mutex);
+}
+#endif
 
 unsigned int wine_nx_threads_wake( void )
 {
@@ -566,7 +687,27 @@ void wine_nx_thread_parked( int parked )
     unsigned int i;
 
     for (i = 0; i < NX_PROF_MAX_THREADS; i++)
-        if (registry[i].handle == handle) registry[i].parked = parked;
+        if (registry[i].handle == handle) __atomic_store_n( &registry[i].parked, parked, __ATOMIC_RELEASE );
+}
+
+/* Count both sides of the quit barrier from the same registry snapshot.
+ * An unregistered helper or compositor must never stand in for a live
+ * program worker. A busy registry is not evidence that everybody parked. */
+int wine_nx_threads_parked( unsigned int *total )
+{
+    Handle self = threadGetCurHandle();
+    int parked = 0;
+    unsigned int count = 0;
+    if (pthread_mutex_trylock( &registry_mutex )) return -1;
+    for (unsigned int i = 0; i < NX_PROF_MAX_THREADS; ++i)
+    {
+        if (!registry[i].handle || registry[i].handle == self || registry[i].kind == 'c') continue;
+        ++count;
+        if (__atomic_load_n( &registry[i].parked, __ATOMIC_ACQUIRE )) ++parked;
+    }
+    pthread_mutex_unlock( &registry_mutex );
+    *total = count;
+    return parked;
 }
 
 unsigned int wine_nx_threads_program( void )
@@ -729,6 +870,9 @@ static void record( struct nx_prof_target *target, const ThreadContext *ctx, int
 
 extern volatile int wine_nx_quit_requested __attribute__((weak));
 
+#ifdef __SWITCH2__
+#include "diagnostics/hot_profile.inc"
+#endif
 static void sampler( void *arg )
 {
     uint64_t callers[NX_PROF_DEPTH];
@@ -738,6 +882,9 @@ static void sampler( void *arg )
     int translated;
 
     (void)arg;
+#ifdef __SWITCH2__
+    if (atomic_load(&hot_active)) { hot_sampler(); return; }
+#endif
     for (;;)
     {
         svcSleepThread( NX_PROF_PERIOD_NS );
@@ -805,13 +952,22 @@ void wine_nx_profile_start( void )
     }
     runtime_base = info.addr;
     runtime_end = (uintptr_t)__end__;
+    unsigned stack_size=0x4000, period_ms=NX_PROF_PERIOD_NS / 1000000;
+#ifdef __SWITCH2__
+    int mode=hot_init();
+    if (mode<0) return;
+    if (mode) { stack_size=0x10000; period_ms=5; }
+#endif
     /* Above every program thread (priority 59) and the audio feeder (56). */
-    rc = threadCreate( thread, sampler, NULL, NULL, 0x4000, 0x24, 2 );
-    if (R_FAILED( rc )) rc = threadCreate( thread, sampler, NULL, NULL, 0x4000, 0x24, -2 );
+    rc = threadCreate( thread, sampler, NULL, NULL, stack_size, 0x24, 2 );
+    if (R_FAILED( rc )) rc = threadCreate( thread, sampler, NULL, NULL, stack_size, 0x24, -2 );
     if (R_SUCCEEDED( rc ) && R_FAILED( rc = threadStart( thread ) )) threadClose( thread );
     profiling = R_SUCCEEDED( rc );
+#ifdef __SWITCH2__
+    if (!profiling) atomic_store(&hot_active,0);
+#endif
     snprintf( line, sizeof(line), "[PROF] sampler %s (rc=%#x): every %u ms, the %u busiest threads; runtime %#lx-%#lx",
-              profiling ? "started" : "not started", (unsigned int)rc, NX_PROF_PERIOD_NS / 1000000, NX_PROF_TARGETS,
+              profiling ? "started" : "not started", (unsigned int)rc, period_ms, NX_PROF_TARGETS,
               (unsigned long)runtime_base, (unsigned long)runtime_end );
     wine_nx_runtime_trace( line );
 }
@@ -823,6 +979,9 @@ void wine_nx_profile_stop( void )
 {
     if (!profiling) return;
     profiling = 0;
+#ifdef __SWITCH2__
+    atomic_store(&hot_active,0);
+#endif
     /* Bounded, and closed only once it really has exited: threadClose takes the
      * stack away from underneath a thread that is still running on it. */
     if (R_FAILED( waitSingle( waiterForThread( &sampler_thread ), 3000000000ULL ) ))
@@ -884,7 +1043,7 @@ void wine_nx_threads_report_stalled( void )
     if (!wine_nx_stall_snapshots_enabled)
     {
         wine_nx_runtime_trace("[STALL] paused snapshots disabled; reporting passive waits only");
-        pending_wait_report();
+        wine_nx_pending_wait_report();
         return;
     }
     Handle self = threadGetCurHandle();
@@ -1080,16 +1239,30 @@ static void profile_report( const struct nx_prof_row *rows, unsigned int count )
             wine_nx_runtime_trace( line );
         }
     }
-    /* The next interval samples the threads busiest in this one. */
+    /* A worker can retire between the CPU snapshot and this report.
+     * Revalidate under registry -> profile locks so a stale row cannot
+     * put a closed handle back into the suspend/resume list. */
+    pthread_mutex_unlock( &profile_mutex );
+    pthread_mutex_lock( &registry_mutex );
+    pthread_mutex_lock( &profile_mutex );
     memset( targets, 0, sizeof(targets) );
-    for (i = j = 0; i < count && j < NX_PROF_TARGETS && rows[i].permille >= NX_PROF_MIN_PERMILLE; i++, j++)
+#ifdef __SWITCH2__
+    memset(hot_prev,0,sizeof(hot_prev));
+#endif
+    for (i = j = 0; i < count && j < NX_PROF_TARGETS && rows[i].permille >= NX_PROF_MIN_PERMILLE; i++)
     {
+        for (k = 0; k < NX_PROF_MAX_THREADS; k++)
+            if (registry[k].handle == rows[i].handle && registry[k].tid == rows[i].tid &&
+                registry[k].teb == rows[i].teb && registry[k].kind == rows[i].kind) break;
+        if (k == NX_PROF_MAX_THREADS) continue;
         targets[j].handle = rows[i].handle;
         targets[j].tid = rows[i].tid;
         targets[j].kind = rows[i].kind;
         targets[j].teb = rows[i].teb;
+        j++;
     }
     pthread_mutex_unlock( &profile_mutex );
+    pthread_mutex_unlock( &registry_mutex );
 }
 
 /* The server requests that took the most time since the last report, with
@@ -1169,7 +1342,7 @@ void wine_nx_thread_report( void )
     if (!interval) return;
 
     mesa_worker_report(interval);
-    pending_wait_report();
+    wine_nx_pending_wait_report();
     {
         struct nx_shader_cache_stats hot = wine_nx_shader_ram_stats();
         snprintf(line, sizeof(line), "[SHADER-RAM] bytes=%zu budget=%zu hits=%llu misses=%llu puts=%llu evictions=%llu",
@@ -1178,7 +1351,7 @@ void wine_nx_thread_report( void )
         if (hot.budget) wine_nx_runtime_trace(line);
     }
     {
-        static u64 idle_last[4];
+        static u64 idle_last[NX_BALANCE_MAX_CORES];
         unsigned int core;
         s32 own_core = -1;
         u64 own_mask = 0;
@@ -1188,7 +1361,7 @@ void wine_nx_thread_report( void )
          * was reported, and core 3 never. */
         int visit = R_SUCCEEDED( svcGetThreadCoreMask( &own_core, &own_mask, CUR_THREAD_HANDLE ) ) && own_mask;
 
-        for (core = 0; core < 4; core++)
+        for (core = 0; core < NX_BALANCE_MAX_CORES; core++)
         {
             u64 idle = 0;
             Result rc = MAKERESULT( Module_Kernel, KernelError_InvalidCombination );
@@ -1217,6 +1390,11 @@ void wine_nx_thread_report( void )
                        rows[i].name[0] ? ":" : "", rows[i].name, (int)rows[i].core,
                        rows[i].permille / 10, rows[i].permille % 10 );
     wine_nx_runtime_trace( line );
+    for (i = 0; i < count; ++i)
+        if (rows[i].kind == 'w' && (!strcmp(rows[i].name, "GameThread") ||
+            !strncmp(rows[i].name, "RenderThread", 12) || !strncmp(rows[i].name, "dxvk-", 5)) &&
+            wine_nx_wait_totals(rows[i].tid, line, sizeof(line)) > 0)
+            wine_nx_runtime_trace(line);
     if (profiling) server_report();
     if (profiling) profile_report( rows, count );
     /* Bounded placement evidence. @core above is preferred, not residency. */
@@ -1245,7 +1423,7 @@ void wine_nx_threads_report_unparked( void )
     for (i = 0; i < NX_PROF_MAX_THREADS && len < 200; i++)
     {
         if (!registry[i].handle || registry[i].handle == self || registry[i].kind == 'c') continue;
-        if (registry[i].parked) continue;
+        if (__atomic_load_n( &registry[i].parked, __ATOMIC_ACQUIRE )) continue;
         len = appendf( line, len, " %u%c", registry[i].tid, registry[i].kind );
     }
     wine_nx_runtime_trace( line );
@@ -1281,13 +1459,13 @@ void wine_nx_thread_balance( void )
     /* With the cores shared (policy 4) a thread keeps its wide mask and only
      * the core it prefers is chosen here: the kernel moves a thread to a core
      * that falls idle, but never spreads busy threads that prefer the same one. */
-    const int hints = worker_policy == 4;
+    const int hints = wine_nx_thread_distributed_hints();
 
     last = now;
     if ((nx_thread_kernel_policy(worker_policy) && !hints) || !wine_nx_balance_enabled ||
         R_FAILED( svcGetInfo( &process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 ) ))
         return;
-    process_mask &= 7;
+    process_mask &= shared_app_cores ? wine_nx_application_core_mask : 7;
     for (i = 0; i < 64 && cores < NX_BALANCE_MAX_CORES; i++)
         if (process_mask & (1ull << i)) core_ids[cores++] = i;
 

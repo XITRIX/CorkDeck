@@ -14,6 +14,7 @@
 #include "steam/isteamuser008.h"
 #include "steam/isteamfriends004.h"
 #include "steam/isteamclient007.h"
+#include "steam/isteaminput001.h"
 
 /* Calls a function that returns a CSteamID as a game built with Visual C++ does:
  * the address to write it to goes first, and comes back. The probe itself is
@@ -73,6 +74,20 @@ int main(int argc,char**argv){
     fputs("[autorun]\napp_id=480\nsteam_id=76561198000000000\nlanguage=russian\nui_language=german\n",f);fclose(f);
     CHECK(running()); // A game may ask this first and never call Init on "no".
     CHECK(init());CHECK(running());CHECK(!lookup("UnknownInterface999"));
+    auto *input = (ISteamInput *)lookup(STEAMINPUT_INTERFACE_VERSION);
+    auto *input_v1 = (ISteamInput001 *)lookup("SteamInput001");
+    auto input_factory = symbol<ISteamInput *(*)()>(h, "SteamAPI_SteamInput_v007");
+    auto input_init = symbol<steam_bool (*)(ISteamInput *, bool)>(h, "SteamAPI_ISteamInput_Init");
+    auto input_shutdown = symbol<steam_bool (*)(ISteamInput *)>(h, "SteamAPI_ISteamInput_Shutdown");
+    InputHandle_t controllers[STEAM_INPUT_MAX_COUNT] = {};
+    CHECK(input && input_v1 && input_factory && input_factory() == input && input_init && input_shutdown);
+    CHECK(input_v1->Init() && input_v1->Shutdown());
+    CHECK(input_init(input, false));
+    input->RunFrame();
+    CHECK(input->GetConnectedControllers(controllers) == 0);
+    CHECK(input->GetControllerForGamepadIndex(0) == 0);
+    CHECK(input->GetGamepadIndexForController(0) == -1);
+    CHECK(input_shutdown(input) && input->Init(true) && input->Shutdown());
     auto *language_apps=(ISteamApps*)lookup(STEAMAPPS_INTERFACE_VERSION);CHECK(language_apps);
     auto *language_utils=(ISteamUtils*)lookup(STEAMUTILS_INTERFACE_VERSION);CHECK(language_utils);
     CHECK(!strcmp(language_apps->GetCurrentGameLanguage(),"russian"));

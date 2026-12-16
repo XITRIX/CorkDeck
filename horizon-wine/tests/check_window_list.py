@@ -23,7 +23,7 @@ fixture = r'''
 #include <stdlib.h>
 #include <string.h>
 struct horizon_user_window { unsigned int handle, parent, owner, tid, id; struct horizon_user_window *next; };
-struct horizon_get_window_tree_reply {
+struct get_window_tree_reply {
     struct { unsigned int error, reply_size; } header;
     unsigned int parent, owner, next_sibling, prev_sibling, first_sibling, last_sibling, first_child, last_child;
 };
@@ -53,9 +53,9 @@ static struct horizon_user_window *find(unsigned int handle)
     return NULL;
 }
 
-static struct horizon_get_window_tree_reply tree(unsigned int handle)
+static struct get_window_tree_reply tree(unsigned int handle)
 {
-    struct horizon_get_window_tree_reply reply;
+    struct get_window_tree_reply reply;
     memset(&reply, 0, sizeof(reply));
     horizon_server_window_tree_locked(find(handle), &reply);
     return reply;
@@ -111,7 +111,7 @@ int main(void)
     assert(!i);
     for (i = 0; i < count; i++)
     {
-        struct horizon_get_window_tree_reply reply = tree(list[i]);
+        struct get_window_tree_reply reply = tree(list[i]);
         assert(reply.parent == dialog && reply.first_sibling == list[0] && reply.last_sibling == list[count - 1]);
     }
 

@@ -29,3 +29,4 @@
 
 # Private handshake for the native Horizon bootstrap; does not change defaults.
 @ extern -private -arch=aarch64 __wine_switch_cpu_dll
+@ extern -private -arch=aarch64 __wine_nx_guest_image_v1

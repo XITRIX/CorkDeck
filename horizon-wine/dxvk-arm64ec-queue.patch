@@ -1,0 +1,384 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 303eacd..025ec96 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1074,8 +1074,17 @@ namespace dxvk {
+     uint64_t chunkId = GetCurrentSequenceNumber();
+     uint64_t submissionId = m_submissionFence->value();
+ 
+-    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
++    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost)) {
++      // Extend a small batch by at most one optional hint per submission.
++      if (FlushType == GpuFlushType::ImplicitWeakHint
++       && m_flushTracker.getPendingType() == GpuFlushType::ImplicitWeakHint
++       && m_submissionId >= submissionId + 3 && m_lastDeferredSubmission != m_submissionId
++       && m_estimatedCost < GpuCostEstimate::MaxCostPerSubmission && m_device->deferWeakHint()) {
++        m_lastDeferredSubmission = m_submissionId;
++        return;
++      }
+       ExecuteFlush(FlushType, nullptr, false);
++    }
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 15286b2..dbfb075 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -126,6 +126,7 @@ namespace dxvk {
+ 
+     Rc<sync::CallbackFence> m_submissionFence;
+     uint64_t                m_submissionId = 0ull;
++    uint64_t                m_lastDeferredSubmission = ~uint64_t(0);
+ 
+     uint64_t                m_flushSeqNum = 0ull;
+     GpuFlushTracker         m_flushTracker;
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 1a5b3ad..bae8e86 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -59,7 +59,8 @@ namespace dxvk {
+ 
+   VkResult DxvkCommandSubmission::submit(
+           DxvkDevice*           device,
+-          VkQueue               queue) {
++          VkQueue               queue,
++    const VkSemaphoreSubmitInfo* trailingSignal) {
+     auto vk = device->vkd();
+ 
+     VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+@@ -81,8 +82,15 @@ namespace dxvk {
+ 
+     VkResult vr = VK_SUCCESS;
+ 
+-    if (!this->isEmpty())
++    if (trailingSignal) {
++      // Preserve two separate batches and the ordering of their signals.
++      VkSubmitInfo2 batches[2] = { submitInfo, { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 } };
++      batches[1].signalSemaphoreInfoCount = 1;
++      batches[1].pSignalSemaphoreInfos = trailingSignal;
++      vr = vk->vkQueueSubmit2(queue, 2, batches, VK_NULL_HANDLE);
++    } else if (!this->isEmpty()) {
+       vr = vk->vkQueueSubmit2(queue, 1, &submitInfo, VK_NULL_HANDLE);
++    }
+ 
+     this->reset();
+     return vr;
+@@ -231,6 +239,15 @@ namespace dxvk {
+ 
+     m_graphicsPool = new DxvkCommandPool(device, graphicsQueue.queueFamily);
+ 
++    m_gpuBits = graphicsQueue.properties.core.queueFamilyProperties.timestampValidBits;
++    if (m_gpuBits && m_gpuBits <= 64 && m_device->properties().core.properties.limits.timestampPeriod > 0) {
++      VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      info.queryCount = 2;
++      if (m_vkd->vkCreateQueryPool(m_vkd->device(), &info, nullptr, &m_gpuPool) != VK_SUCCESS)
++        m_gpuPool = VK_NULL_HANDLE;
++    }
++
+     if (transferQueue.queueFamily != graphicsQueue.queueFamily)
+       m_transferPool = new DxvkCommandPool(device, transferQueue.queueFamily);
+     else
+@@ -242,6 +259,32 @@ namespace dxvk {
+   
+   DxvkCommandList::~DxvkCommandList() {
+     this->reset();
++    if (m_gpuPool)
++      m_vkd->vkDestroyQueryPool(m_vkd->device(), m_gpuPool, nullptr);
++  }
++
++  void DxvkCommandList::closeGpuSample() {
++    if (m_gpuSampling && m_cmd.execCommands) {
++      m_vkd->vkCmdWriteTimestamp2(m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)],
++        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, m_gpuPool, 1);
++      m_gpuRecorded = true;
++    }
++    m_gpuSampling = false;
++  }
++
++  VkResult DxvkCommandList::readGpuTime(uint64_t& ns) const {
++    uint64_t ticks[2] = { };
++    VkResult result = m_vkd->vkGetQueryPoolResults(m_vkd->device(), m_gpuPool, 0, 2,
++      sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++    if (result != VK_SUCCESS)
++      return result;
++    uint64_t mask = ~uint64_t(0) >> (64 - m_gpuBits);
++    double elapsed = double((ticks[1] - ticks[0]) & mask)
++      * m_device->properties().core.properties.limits.timestampPeriod;
++    if (!(elapsed >= 0 && elapsed <= 1.0e10))
++      return VK_ERROR_UNKNOWN;
++    ns = uint64_t(elapsed);
++    return VK_SUCCESS;
+   }
+   
+   
+@@ -350,20 +393,18 @@ namespace dxvk {
+       m_commandSubmission.signalSemaphore(semaphores.graphics,
+         ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+-      // Finally, submit all graphics commands of the current submission
+-      if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
+-        return status;
+-
+-      // If there are WSI semaphores involved, do another submit only
+-      // containing a timeline semaphore signal so that we can be sure
+-      // that they are safe to use afterwards.
+-      if ((m_wsiSemaphores.present || m_wsiSemaphores.acquire) && isLast) {
+-        m_commandSubmission.signalSemaphore(semaphores.graphics,
+-          ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+-
+-        if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
+-          return status;
++      // The WSI reuse signal remains a separate batch. Avoid another
++      // Wine transition and driver entry for the same graphics queue.
++      VkSemaphoreSubmitInfo trailing = { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO };
++      if (isLast && (m_wsiSemaphores.present || m_wsiSemaphores.acquire)) {
++        trailing.semaphore = semaphores.graphics;
++        trailing.value = ++timelines.graphics;
++        trailing.stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+       }
++      status = m_commandSubmission.submit(m_device, graphics.queueHandle,
++        trailing.semaphore ? &trailing : nullptr);
++      if (status != VK_SUCCESS)
++        return status;
+ 
+       // Finally, submit semaphore wait on the transfer queue. If this
+       // is not the final iteration, fold the wait into the next one.
+@@ -386,6 +427,15 @@ namespace dxvk {
+     // during command recording.
+     m_cmd = DxvkCommandSubmissionInfo();
+     m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = allocateCommandBuffer(DxvkCmdBuffer::ExecBuffer);
++    // Sample the first graphics segment only. Never force an empty buffer to submit.
++    static std::atomic<uint32_t> sequence { 0 };
++    m_gpuRecorded = false;
++    m_gpuSampling = m_gpuPool && !(sequence.fetch_add(1, std::memory_order_relaxed) % 7);
++    if (m_gpuSampling) {
++      auto cmd = m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)];
++      m_vkd->vkCmdResetQueryPool(cmd, m_gpuPool, 0, 2);
++      m_vkd->vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, m_gpuPool, 0);
++    }
+   }
+   
+   
+@@ -402,6 +452,7 @@ namespace dxvk {
+       m_descriptorPool->updateStats(m_statCounters);
+     }
+ 
++    closeGpuSample();
+     // Commit current set of command buffers
+     m_cmdSubmissions.push_back(m_cmd);
+ 
+@@ -440,6 +491,8 @@ namespace dxvk {
+     if (!push)
+       return;
+ 
++    closeGpuSample();
++
+     for (uint32_t i = 0; i < m_cmd.cmdBuffers.size(); i++) {
+       if (m_cmd.cmdBuffers[i])
+         endCommandBuffer(m_cmd.cmdBuffers[i]);
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 585d1c1..3811d7f 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -131,7 +131,8 @@ namespace dxvk {
+      */
+     VkResult submit(
+             DxvkDevice*           device,
+-            VkQueue               queue);
++            VkQueue               queue,
++      const VkSemaphoreSubmitInfo* trailingSignal = nullptr);
+ 
+     /**
+      * \brief Resets object
+@@ -246,6 +247,9 @@ namespace dxvk {
+     
+     DxvkCommandList(DxvkDevice* device);
+     ~DxvkCommandList();
++
++    bool hasGpuSample() const { return m_gpuRecorded; }
++    VkResult readGpuTime(uint64_t& ns) const;
+     
+     /**
+      * \brief Submits command list
+@@ -1359,6 +1363,12 @@ namespace dxvk {
+     Rc<DxvkCommandPool>       m_graphicsPool;
+     Rc<DxvkCommandPool>       m_transferPool;
+ 
++    void closeGpuSample();
++    VkQueryPool m_gpuPool = VK_NULL_HANDLE;
++    uint32_t m_gpuBits = 0;
++    bool m_gpuSampling = false;
++    bool m_gpuRecorded = false;
++
+     DxvkCommandSubmissionInfo m_cmd;
+     VkCommandBuffer           m_execBuffer = VK_NULL_HANDLE;
+ 
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index a394c83..9845db0 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -263,6 +263,10 @@ namespace dxvk {
+       return m_submissionQueue.getLastError();
+     }
+ 
++    bool deferWeakHint() {
++      return m_submissionQueue.deferWeakHint();
++    }
++
+     /**
+      * \brief Queries mapped image subresource layout
+      *
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index dbbdbec..b3ac75d 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -127,6 +127,7 @@ namespace dxvk {
+ 
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
++    uint32_t reports = 0, slow = 0, maximum = 0, gpuDepth = 0, peakUs = 0;
+ 
+     while (!m_stopped.load()) {
+       DxvkSubmitEntry entry;
+@@ -146,6 +147,7 @@ namespace dxvk {
+       // Submit command buffer to device. Don't submit anything after
+       // device loss so that drivers get a chance to recover
+       VkResult status = m_lastError;
++      uint32_t submitUs = 0;
+ 
+       if (status != VK_ERROR_DEVICE_LOST) {
+         std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
+@@ -154,8 +156,11 @@ namespace dxvk {
+           m_callback(true);
+ 
+         if (entry.submit.cmdList != nullptr) {
++          auto start = dxvk::high_resolution_clock::now();
+           status = entry.submit.cmdList->submit(
+             m_semaphores, m_timelines);
++          submitUs = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
++            dxvk::high_resolution_clock::now() - start).count());
+           entry.timelines = m_timelines;
+         } else if (entry.present.presenter != nullptr) {
+           status = entry.present.presenter->presentImage(entry.present.frameId,
+@@ -176,6 +181,26 @@ namespace dxvk {
+       // On success, pass it on to the queue thread
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
++        if (entry.submit.cmdList) {
++          uint32_t depth = uint32_t(m_submitQueue.size() + m_finishQueue.size());
++          maximum = std::max(maximum, depth);
++          gpuDepth = std::max(gpuDepth, uint32_t(m_finishQueue.size()));
++          peakUs = std::max(peakUs, submitUs);
++          slow += submitUs >= 1000;
++          if (depth < 3)
++            m_pressure = 0;
++          else if (submitUs >= 1000)
++            m_pressure = std::min(8u, m_pressure + 2);
++          else if (m_pressure)
++            --m_pressure;
++          m_batchHints.store(m_pressure >= 3, std::memory_order_relaxed);
++          if (++reports == 512) {
++            Logger::info(str::format("[EC-QUEUE] lists=512 peak=", maximum, " finishing=", gpuDepth,
++              " slow=", slow, " peak_us=", peakUs, " deferred=", m_deferred.exchange(0)));
++            reports = slow = maximum = gpuDepth = peakUs = 0;
++          }
++        }
++
+         bool doForward = (status == VK_SUCCESS) ||
+           (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
+ 
+@@ -201,6 +226,11 @@ namespace dxvk {
+   
+   
+   void DxvkSubmissionQueue::finishCmdLists() {
++    uint64_t totalNs = 0, maxNs = 0, waitUs = 0;
++    uint32_t lists = 0, samples = 0, missing = 0, errors = 0, slow = 0;
++    Logger::info(str::format("[EC-GPU] stride=7 bits=",
++      m_device->queues().graphics.properties.core.queueFamilyProperties.timestampValidBits,
++      " period_ns=", m_device->properties().core.properties.limits.timestampPeriod));
+     env::setThreadName("dxvk-queue");
+ 
+     auto vk = m_device->vkd();
+@@ -240,7 +270,10 @@ namespace dxvk {
+ 
+           // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
+           // DEVICE_LOST from the driver for some reason.
++          auto start = dxvk::high_resolution_clock::now();
+           status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
++          waitUs += std::chrono::duration_cast<std::chrono::microseconds>(
++            dxvk::high_resolution_clock::now() - start).count();
+ 
+           if (status == VK_TIMEOUT) {
+             Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
+@@ -248,6 +281,28 @@ namespace dxvk {
+           }
+         }
+ 
++        if (status == VK_SUCCESS && entry.submit.cmdList->hasGpuSample()) {
++          uint64_t ns = 0;
++          VkResult result = entry.submit.cmdList->readGpuTime(ns);
++          if (result == VK_SUCCESS) {
++            samples++;
++            totalNs += ns;
++            maxNs = std::max(maxNs, ns);
++            slow += ns >= 5000000;
++          } else if (result == VK_NOT_READY) {
++            missing++;
++          } else {
++            errors++;
++          }
++        }
++        if (++lists == 512) {
++          Logger::info(str::format("[EC-GPU] lists=512 samples=", samples, " not_ready=", missing,
++            " errors=", errors, " gpu_us=", totalNs / 1000, " max_us=", maxNs / 1000,
++            " ge5ms=", slow, " wait_us=", waitUs));
++          totalNs = maxNs = waitUs = 0;
++          lists = samples = missing = errors = slow = 0;
++        }
++
+         if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+           m_checkpoints->printHangInfo();
+ 
+@@ -273,6 +328,10 @@ namespace dxvk {
+ 
+       lock.lock();
+       m_finishQueue.pop();
++      if (m_finishQueue.size() + m_submitQueue.size() < 3) {
++        m_pressure = 0;
++        m_batchHints.store(false, std::memory_order_relaxed);
++      }
+       m_finishCond.notify_all();
+       lock.unlock();
+ 
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index 817009c..03de272 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -87,6 +87,13 @@ namespace dxvk {
+     VkResult getLastError() const {
+       return m_lastError.load();
+     }
++
++    bool deferWeakHint() {
++      if (!m_batchHints.load(std::memory_order_relaxed))
++        return false;
++      m_deferred.fetch_add(1, std::memory_order_relaxed);
++      return true;
++    }
+     
+     /**
+      * \brief Submits a command list asynchronously
+@@ -203,6 +210,11 @@ namespace dxvk {
+ 
+     uint64_t                    m_submissionTimeout = 5'000'000'000ull;
+ 
++    // Protected by m_mutex. Only pace a deep queue after repeated slow submits.
++    uint32_t m_pressure = 0;
++    std::atomic<bool> m_batchHints { false };
++    std::atomic<uint32_t> m_deferred { 0 };
++
+     void submitCmdLists();
+ 
+     void finishCmdLists();

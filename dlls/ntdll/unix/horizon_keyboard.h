@@ -70,7 +70,7 @@ struct horizon_key_event
 /* One key event. keystate is the desktop's key state before the event;
  * alt_pressed is wineserver's desktop->alt_pressed, telling WM_SYSKEYUP from
  * WM_KEYUP when Alt is released. */
-static inline void horizon_keyboard_event( const unsigned char *keystate, int *alt_pressed,
+static inline void horizon_keyboard_event( const volatile unsigned char *keystate, int *alt_pressed,
                                            unsigned short input_vkey, unsigned short scan,
                                            unsigned int flags, unsigned int info,
                                            struct horizon_key_event *event )
@@ -158,7 +158,7 @@ static inline void horizon_keyboard_event( const unsigned char *keystate, int *a
     event->raw.extra_information = info;
 }
 
-static inline void horizon_keyboard_set( unsigned char *keystate, unsigned char key, unsigned char down )
+static inline void horizon_keyboard_set( volatile unsigned char *keystate, unsigned char key, unsigned char down )
 {
     if (down)
     {
@@ -170,7 +170,7 @@ static inline void horizon_keyboard_set( unsigned char *keystate, unsigned char 
 
 /* The key state after a key message: down is 0xc0 for the desktop's
  * (asynchronous) state and 0x80 for a thread's. */
-static inline void horizon_keyboard_update_state( unsigned char *keystate, unsigned int message,
+static inline void horizon_keyboard_update_state( volatile unsigned char *keystate, unsigned int message,
                                                   unsigned int vkey, unsigned char down )
 {
     unsigned char key = (unsigned char)vkey;

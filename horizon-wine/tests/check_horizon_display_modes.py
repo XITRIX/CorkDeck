@@ -1,6 +1,7 @@
 """Execute the actual virtual mode generator; no game or graphics driver."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 root=Path(__file__).resolve().parents[2]
@@ -49,5 +50,6 @@ int main(void){
 with tempfile.TemporaryDirectory(prefix='horizon-display-') as folder:
     p=Path(folder);(p/'display.c').write_text(fixture)
     subprocess.run(['clang','-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',
-        '-no-pie','-D__SWITCH__','-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(p/'display.c'),'-o',str(p/'display')],check=True)
+        *([] if sys.platform == 'darwin' else ['-no-pie']),
+        '-D__SWITCH__','-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(p/'display.c'),'-o',str(p/'display')],check=True)
     subprocess.run([str(p/'display')],check=True)

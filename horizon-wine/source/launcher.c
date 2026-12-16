@@ -28,6 +28,7 @@
 
 #include "launcher.h"
 #include "app_update.h"
+#include "launcher_shipping.h"
 #ifdef WINE_NX_HAS_EMBEDDED_LOGO
 #include "forwarder.h"
 #endif
@@ -1146,6 +1147,9 @@ static void save_look( struct launcher *l );
 
 static void quick_setup( struct launcher *l )
 {
+#ifdef __SWITCH2__
+    launcher_dlls_open( l->dlls );
+#else
     int result = launcher_setup_run( &l->ui, l->options, l->logo, l->dlls );
     launcher_kv_set( &l->look, "setup-offered", "1" );
     if (result) launcher_kv_set( &l->look, "setup-complete", "1" );
@@ -1155,10 +1159,12 @@ static void quick_setup( struct launcher *l )
         l->options->reboot_requested = 1;
         l->ui.running = 0;
     }
+#endif
 }
 
 static void offer_quick_setup( struct launcher *l )
 {
+#ifndef __SWITCH2__
     const struct setup_boot_manifest *manifest;
     char bundle_id[40], prompted[40] = "";
     if (!l->options->install_forwarder) return;
@@ -1178,6 +1184,7 @@ static void offer_quick_setup( struct launcher *l )
     launcher_kv_set( &l->look, "setup-boot-prompted", bundle_id );
     save_look( l );
     quick_setup( l );
+#endif
 }
 
 static int confirm_forwarder( struct launcher *l )
@@ -1307,6 +1314,15 @@ static void download_artwork( struct launcher *l, struct program *p )
 
 static int address_space_fits( struct launcher *l, struct program *p )
 {
+#ifdef __SWITCH2__
+    if (l->options->address_space_bits == 39 && !l->options->low_window &&
+        p->machine == 0x014c && p->settings.fex)
+    {
+        char flag[768];
+        int n = snprintf( flag, sizeof(flag), "%s/disable-guest-image.txt", l->options->runtime_dir );
+        if (n > 0 && n < sizeof(flag) && !file_exists( flag )) return 1;
+    }
+#endif
     return l->options->address_space_bits == 39 &&
            (l->options->low_window || launcher_program_address_space( p->path ) != LAUNCHER_ADDRESS_LOW);
 }
@@ -1329,12 +1345,25 @@ static int prepare_program_graphics( struct launcher *l, struct program *p )
 /* Set by the shell: draws the screen a program starts behind. */
 static void (*launcher_start_screen)( struct launcher *l, struct program *p );
 
-static int start_program( struct launcher *l, struct program *p, char *target, size_t size )
+static int sh_dependencies( struct launcher *l, struct program *p, unsigned app );
+
+/* A null app pointer is reserved for the launcher's own prerequisite tools. */
+static int start_program( struct launcher *l, struct program *p, char *target, size_t size, const unsigned *app )
 {
     struct ui *ui = &l->ui;
     char path[512];
 
     launcher_log( "[SHELL] Play: %s", p->path );
+#ifdef __SWITCH2__
+    if (l->options->guest_memory_error && l->options->retry_guest_memory)
+        l->options->guest_memory_error = l->options->retry_guest_memory();
+#endif
+    if (l->options->guest_memory_error)
+    {
+        launcher_log( "[SHELL] Play stopped: %s", l->options->guest_memory_error );
+        ui_message( ui, "Windows launch unavailable", l->options->guest_memory_error );
+        return 0;
+    }
     if (!file_exists( p->path ) || l->options->machine_of( p->path, &p->machine ))
     {
         struct stat st;
@@ -1348,9 +1377,23 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
     }
     if (!address_space_fits( l, p ))
     {
+#ifdef __SWITCH2__
+        unsigned long long preferred = 0;
+        char message[256];
+        launcher_program_address_info( p->path, &preferred );
+        if (l->options->address_space_bits != 39)
+            snprintf( message, sizeof(message), "This program needs a 39-bit address space." );
+        else
+            snprintf( message, sizeof(message),
+                      "This executable requires address 0x%08llX and cannot be relocated. "
+                      "The current kaiHEN session lacks the required low-address memory window.", preferred );
+        launcher_log( "[SHELL] Play stopped: %s", message );
+        ui_message( ui, "Address space unavailable", message );
+#else
         ui_message( ui, "Address space unavailable", l->options->address_space_bits != 39
                     ? "Start Autorun from its 39-bit forwarder. You can install it in Settings > System."
                     : "This game requires the Atmosphere low-address patch. Restart with the patched loader and Mesosphere." );
+#endif
         return 0;
     }
     /* Autorun ships no Windows DLLs: a card without them is offered them here. */
@@ -1359,6 +1402,8 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
         launcher_log( "[SHELL] Play stopped: the Windows DLLs are not there" );
         return 0;
     }
+    if (app && sh_dependencies( l, p, *app )) return 0;
+    if (!launcher_is_local_game( l->options->runtime_dir, p->path ))
     {
         struct launcher_kv kv;
         char path[768], language[32] = "";
@@ -1370,7 +1415,9 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
             !game_language_find( language ))
             language[0] = 0;
         steam_local_game_language( language );
-        result = steam_local_prepare( l->options->runtime_dir, p->path, p->machine );
+        char shipping[512];
+        const char *exe = launcher_shipping_target( p->path, shipping, sizeof(shipping), l->options->machine_of );
+        result = steam_local_prepare( l->options->runtime_dir, exe, p->machine );
         if (result == STEAM_LOCAL_PAYLOAD_MISSING)
             launcher_log( "[STEAM LOCAL] optional component not installed; keeping original SDK" );
         else if (result > STEAM_LOCAL_READY)
@@ -1380,6 +1427,16 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
         }
     }
     if (p->settings.d3d != LAUNCHER_D3D_WINE && !prepare_program_graphics( l, p )) return 0;
+#ifdef __SWITCH2__
+    {
+        char shipping[512];
+        const char *exe = launcher_shipping_target( p->path, shipping, sizeof(shipping), l->options->machine_of );
+        int engine = launcher_steam_engine_choice( l->options->runtime_dir, p->path );
+        if ((engine > 0 || (engine < 0 && steam_engine_program( exe ))) &&
+            steam_engine_ready_for( l->options->runtime_dir, p->machine == 0x8664 ) &&
+            !steam_ui_engine_preflight( ui, l->options->runtime_dir, exe, l->options->unlock_engine )) return 0;
+    }
+#endif
     p->missing = 0;
     p->launched_order = l->catalog.next_order++;
     save_library( l );
@@ -2244,7 +2301,7 @@ static int file_browser_storage( struct launcher *l, char *dir, size_t size, con
     }
 }
 
-static int file_browser_pick_kind( struct launcher *l, char *target, size_t size, int images )
+static int file_browser_pick_kind( struct launcher *l, char *target, size_t size, int images, int local )
 {
     struct ui *ui = &l->ui;
     char dir[512], came_from[256] = "", dos[512], path[512];
@@ -2253,11 +2310,12 @@ static int file_browser_pick_kind( struct launcher *l, char *target, size_t size
     {
         int choose_storage = 0;
 
-        if (!file_browser_storage( l, dir, sizeof(dir), images ? "Choose icon" : "Add Game" ))
+        if (!file_browser_storage( l, dir, sizeof(dir), images ? "Choose icon" : local ? "Add local game" : "Add Game" ))
         {
             save_look( l );
             return 0;
         }
+        if (local && path_below( dir, "sdmc:/" )) strcpy( dir, "sdmc:/" );
         came_from[0] = 0;
         while (!choose_storage)
         {
@@ -2311,11 +2369,14 @@ static int file_browser_pick_kind( struct launcher *l, char *target, size_t size
             }
             /* A folder opens on its first entry; going up returns to the folder left. */
             if (!came_from[0] && has_up && rows > 1) list.selection = 1;
+            if (local && !came_from[0])
+                for (i = 0; i < count; ++i)
+                    if (!files[i].is_dir && files[i].supported) { list.selection = i + has_up; break; }
             came_from[0] = 0;
 
             while (!reload)
             {
-                enum ui_action action = ui_list_run( ui, &list, images ? "Choose icon" : "Files", dos, file_rows, rows, 0 );
+                enum ui_action action = ui_list_run( ui, &list, images ? "Choose icon" : local ? "Choose the game executable" : "Files", dos, file_rows, rows, 0 );
                 int index = list.selection - has_up;
 
                 if (action == UI_ACTION_QUIT) return 0;
@@ -2354,7 +2415,7 @@ static int file_browser_pick_kind( struct launcher *l, char *target, size_t size
 
 static int file_browser_pick( struct launcher *l, char *target, size_t size )
 {
-    return file_browser_pick_kind( l, target, size, 0 );
+    return file_browser_pick_kind( l, target, size, 0, 0 );
 }
 
 static int pick_forwarder_icon( void *opaque, char *target, size_t size )
@@ -2363,7 +2424,7 @@ static int pick_forwarder_icon( void *opaque, char *target, size_t size )
     char previous[sizeof(l->browse_dir)];
     int result;
     strcpy( previous, l->browse_dir );
-    result = file_browser_pick_kind( l, target, size, 1 );
+    result = file_browser_pick_kind( l, target, size, 1, 0 );
     strcpy( l->browse_dir, previous );
     save_look( l );
     return result;
@@ -2442,13 +2503,13 @@ static int steam_unregister_directory( void *context, const char *directory )
     { for (i = 0; i < l->program_count; ++i) if (changed[i]) l->programs[i].removed = 0; return 0; }
     rebuild_visible(l,-1);rebuild_history(l,-1);return 1;
 }
-static int add_game( struct launcher *l )
+static int add_game( struct launcher *l, int local )
 {
     struct program program;
     char path[512], message[800];
     int index;
 
-    if (!file_browser_pick( l, path, sizeof(path) )) return -1;
+    if (!file_browser_pick_kind( l, path, sizeof(path), 0, local )) return -1;
     launcher_log( "[LAUNCHER] Add Game selected %s", path );
     if ((index = find_program( l, path )) >= 0)
     {
@@ -2466,7 +2527,8 @@ static int add_game( struct launcher *l )
         char name[128];
         int answer;
 
-        snprintf( message, sizeof(message), "%s\n\n%s\n\nAdd this game to your library?",
+        snprintf( message, sizeof(message), local ? "%s\n\n%s\n\nLaunch in place without Steam? The game files stay in this folder." :
+                  "%s\n\n%s\n\nAdd this game to your library?",
                   program.title, program.dos );
         answer = ui_ask( &l->ui, "Review Game", message, hints, 3 );
         if (answer == UI_A) break;
@@ -2482,7 +2544,7 @@ static int add_game( struct launcher *l )
         {
             snprintf( program.settings.title, sizeof(program.settings.title), "%s", name );
             snprintf( program.title, sizeof(program.title), "%s", name );
-            save_program_settings( l, &program );
+            if (!local) save_program_settings( l, &program );
         }
         ui_start_screen( &l->ui );
     }
@@ -2490,6 +2552,21 @@ static int add_game( struct launcher *l )
     {
         ui_message( &l->ui, "Add Game", "The library is full." );
         return -1;
+    }
+    char profile[768] = "";
+    int created = 0;
+    if (local)
+    {
+        struct launcher_kv kv;
+        if (!launcher_profile_path( l->options->runtime_dir, path, 1, profile, sizeof(profile) )) return -1;
+        created = !file_exists( profile );
+        if (!launcher_kv_load( &kv, profile ) || !launcher_kv_set( &kv, "title", program.title ) ||
+            !launcher_kv_set( &kv, "steam-engine", "off" ) || !launcher_kv_save( &kv, profile ))
+        {
+            ui_message( &l->ui, "Add local game", "Could not save the local game profile." );
+            return -1;
+        }
+        load_program_settings( l, &program );
     }
     index = l->program_count;
     l->programs[index] = program;
@@ -2499,6 +2576,7 @@ static int add_game( struct launcher *l )
     l->program_count++;
     if (!save_library( l ))
     {
+        if (created) remove( profile );
         l->program_count--;
         return -1;
     }
@@ -2585,6 +2663,10 @@ static void background_tick( void *data )
     launcher_dlls_tick( l->dlls );
     steam_ui_tick( &l->ui, l->options->runtime_dir );
 }
+
+#ifdef __SWITCH2__
+#include "switch2_clock_probe.h"
+#endif
 
 int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target, size_t target_size )
 {
@@ -2721,13 +2803,16 @@ int wine_nx_launcher_run( struct wine_nx_launcher_options *options, char *target
         steam_ui_prepare( options->runtime_dir );
     }
     offer_quick_setup( l );
+#ifdef __SWITCH2__
+    launcher_clock_probe(&l->ui, options->runtime_dir);
+#endif
     if (options->launch_error) ui_message( &l->ui, "Game unavailable", options->launch_error );
-#ifdef __SWITCH__
+#ifdef CORKDECK_BUILTIN_UPDATER
     SDL_Thread *updater = options->check_updates && l->ui.running ?
         SDL_CreateThreadWithStackSize( corkdeck_check_update, "CorkDeck update", 512 * 1024, NULL ) : NULL;
 #endif
     ret = l->ui.running ? shell_run( l, target, target_size ) : 0;
-#ifdef __SWITCH__
+#ifdef CORKDECK_BUILTIN_UPDATER
     if (updater)
     {
         corkdeck_stop_update();

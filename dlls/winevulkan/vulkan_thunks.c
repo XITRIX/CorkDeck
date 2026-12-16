@@ -50747,13 +50747,17 @@ static const VkResourceDescriptorInfoEXT *convert_VkResourceDescriptorInfoEXT_ar
 static NTSTATUS thunk64_vkAcquireNextImage2KHR(void *args)
 {
     struct vkAcquireNextImage2KHR_params *params = args;
-
     NX_VK_PERF_BEGIN(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_BEGIN(vkAcquireNextImage2KHR);
 
     TRACE("%p, %p, %p\n", params->device, params->pAcquireInfo, params->pImageIndex);
 
+    NX_GPU_BEGIN(vkAcquireNextImage2KHR, params->pAcquireInfo->timeout);
     params->result = vk_funcs->p_vkAcquireNextImage2KHR(params->device, params->pAcquireInfo, params->pImageIndex);
+    NX_GPU_END(vkAcquireNextImage2KHR, params->result);
     NX_VK_PERF_END(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_END(vkAcquireNextImage2KHR, params->result);
+    NX_GPU_COMPLETE(vkAcquireNextImage2KHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -50768,14 +50772,15 @@ static NTSTATUS thunk32_vkAcquireNextImage2KHR(void *args)
         VkResult result;
     } *params = args;
     VkAcquireNextImageInfoKHR pAcquireInfo_host;
-
     NX_VK_PERF_BEGIN(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_BEGIN(vkAcquireNextImage2KHR);
 
     TRACE("%#x, %#x, %#x\n", params->device, params->pAcquireInfo, params->pImageIndex);
 
     convert_VkAcquireNextImageInfoKHR_win32_to_unwrapped_host((const VkAcquireNextImageInfoKHR32 *)UlongToPtr(params->pAcquireInfo), &pAcquireInfo_host);
     params->result = vk_funcs->p_vkAcquireNextImage2KHR((VkDevice)UlongToPtr(params->device), &pAcquireInfo_host, (uint32_t *)UlongToPtr(params->pImageIndex));
     NX_VK_PERF_END(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_END(vkAcquireNextImage2KHR, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -50783,13 +50788,17 @@ static NTSTATUS thunk32_vkAcquireNextImage2KHR(void *args)
 static NTSTATUS thunk64_vkAcquireNextImageKHR(void *args)
 {
     struct vkAcquireNextImageKHR_params *params = args;
-
     NX_VK_PERF_BEGIN(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_BEGIN(vkAcquireNextImageKHR);
 
     TRACE("%p, 0x%s, 0x%s, 0x%s, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->timeout), wine_dbgstr_longlong(params->semaphore), wine_dbgstr_longlong(params->fence), params->pImageIndex);
 
+    NX_GPU_BEGIN(vkAcquireNextImageKHR, params->timeout);
     params->result = vk_funcs->p_vkAcquireNextImageKHR(params->device, params->swapchain, params->timeout, params->semaphore, params->fence, params->pImageIndex);
+    NX_GPU_END(vkAcquireNextImageKHR, params->result);
     NX_VK_PERF_END(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_END(vkAcquireNextImageKHR, params->result);
+    NX_GPU_COMPLETE(vkAcquireNextImageKHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -50806,13 +50815,17 @@ static NTSTATUS thunk32_vkAcquireNextImageKHR(void *args)
         PTR32 pImageIndex;
         VkResult result;
     } *params = args;
-
     NX_VK_PERF_BEGIN(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_BEGIN(vkAcquireNextImageKHR);
 
     TRACE("%#x, 0x%s, 0x%s, 0x%s, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->timeout), wine_dbgstr_longlong(params->semaphore), wine_dbgstr_longlong(params->fence), params->pImageIndex);
 
+    NX_GPU_BEGIN(vkAcquireNextImageKHR, params->timeout);
     params->result = vk_funcs->p_vkAcquireNextImageKHR((VkDevice)UlongToPtr(params->device), params->swapchain, params->timeout, params->semaphore, params->fence, (uint32_t *)UlongToPtr(params->pImageIndex));
+    NX_GPU_END(vkAcquireNextImageKHR, params->result);
     NX_VK_PERF_END(NX_PERF_ACQUIRE);
+    NX_VK_BOOT_END(vkAcquireNextImageKHR, params->result);
+    NX_GPU_COMPLETE(vkAcquireNextImageKHR);
     return STATUS_SUCCESS;
 }
 
@@ -50957,8 +50970,11 @@ static NTSTATUS thunk64_vkAllocateMemory(void *args)
 
     init_conversion_context(ctx);
     convert_VkMemoryAllocateInfo_win64_to_host(ctx, params->pAllocateInfo, &pAllocateInfo_host);
+    NX_GPU_BEGIN(vkAllocateMemory, params->pAllocateInfo->allocationSize);
     params->result = vk_funcs->p_vkAllocateMemory(params->device, &pAllocateInfo_host, params->pAllocator, params->pMemory);
+    NX_GPU_END(vkAllocateMemory, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkAllocateMemory);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51104,7 +51120,10 @@ static NTSTATUS thunk64_vkBindBufferMemory(void *args)
 
     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->buffer), wine_dbgstr_longlong(params->memory), wine_dbgstr_longlong(params->memoryOffset));
 
+    NX_GPU_BEGIN(vkBindBufferMemory, params->memoryOffset);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindBufferMemory(vulkan_device_from_handle(params->device)->host.device, params->buffer, vulkan_device_memory_from_handle(params->memory)->host.device_memory, params->memoryOffset);
+    NX_GPU_END(vkBindBufferMemory, params->result);
+    NX_GPU_COMPLETE(vkBindBufferMemory);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51138,8 +51157,11 @@ static NTSTATUS thunk64_vkBindBufferMemory2(void *args)
 
     init_conversion_context(ctx);
     pBindInfos_host = convert_VkBindBufferMemoryInfo_array_win64_to_host(ctx, params->pBindInfos, params->bindInfoCount);
+    NX_GPU_BEGIN(vkBindBufferMemory2, params->bindInfoCount);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindBufferMemory2(vulkan_device_from_handle(params->device)->host.device, params->bindInfoCount, pBindInfos_host);
+    NX_GPU_END(vkBindBufferMemory2, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkBindBufferMemory2);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51178,8 +51200,11 @@ static NTSTATUS thunk64_vkBindBufferMemory2KHR(void *args)
 
     init_conversion_context(ctx);
     pBindInfos_host = convert_VkBindBufferMemoryInfo_array_win64_to_host(ctx, params->pBindInfos, params->bindInfoCount);
+    NX_GPU_BEGIN(vkBindBufferMemory2KHR, params->bindInfoCount);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindBufferMemory2KHR(vulkan_device_from_handle(params->device)->host.device, params->bindInfoCount, pBindInfos_host);
+    NX_GPU_END(vkBindBufferMemory2KHR, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkBindBufferMemory2KHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51253,7 +51278,10 @@ static NTSTATUS thunk64_vkBindImageMemory(void *args)
 
     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->image), wine_dbgstr_longlong(params->memory), wine_dbgstr_longlong(params->memoryOffset));
 
+    NX_GPU_BEGIN(vkBindImageMemory, params->memoryOffset);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindImageMemory(vulkan_device_from_handle(params->device)->host.device, params->image, vulkan_device_memory_from_handle(params->memory)->host.device_memory, params->memoryOffset);
+    NX_GPU_END(vkBindImageMemory, params->result);
+    NX_GPU_COMPLETE(vkBindImageMemory);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51287,8 +51315,11 @@ static NTSTATUS thunk64_vkBindImageMemory2(void *args)
 
     init_conversion_context(ctx);
     pBindInfos_host = convert_VkBindImageMemoryInfo_array_win64_to_host(ctx, params->pBindInfos, params->bindInfoCount);
+    NX_GPU_BEGIN(vkBindImageMemory2, params->bindInfoCount);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindImageMemory2(vulkan_device_from_handle(params->device)->host.device, params->bindInfoCount, pBindInfos_host);
+    NX_GPU_END(vkBindImageMemory2, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkBindImageMemory2);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -51327,8 +51358,11 @@ static NTSTATUS thunk64_vkBindImageMemory2KHR(void *args)
 
     init_conversion_context(ctx);
     pBindInfos_host = convert_VkBindImageMemoryInfo_array_win64_to_host(ctx, params->pBindInfos, params->bindInfoCount);
+    NX_GPU_BEGIN(vkBindImageMemory2KHR, params->bindInfoCount);
     params->result = vulkan_device_from_handle(params->device)->p_vkBindImageMemory2KHR(vulkan_device_from_handle(params->device)->host.device, params->bindInfoCount, pBindInfos_host);
+    NX_GPU_END(vkBindImageMemory2KHR, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkBindImageMemory2KHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -59465,8 +59499,11 @@ static NTSTATUS thunk64_vkCreateBuffer(void *args)
 
     init_conversion_context(ctx);
     convert_VkBufferCreateInfo_win64_to_host(ctx, params->pCreateInfo, &pCreateInfo_host);
+    NX_GPU_BEGIN(vkCreateBuffer, params->pCreateInfo->size);
     params->result = vk_funcs->p_vkCreateBuffer(params->device, &pCreateInfo_host, params->pAllocator, params->pBuffer);
+    NX_GPU_END(vkCreateBuffer, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkCreateBuffer);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -59568,13 +59605,23 @@ static NTSTATUS thunk32_vkCreateCommandPool(void *args)
 static NTSTATUS thunk64_vkCreateComputePipelines(void *args)
 {
     struct vkCreateComputePipelines_params *params = args;
-
     NX_VK_PERF_BEGIN(NX_PERF_PIPELINE);
+    NX_VK_BOOT_BEGIN(vkCreateComputePipelines);
 
     TRACE("%p, 0x%s, %u, %p, %p, %p\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
-    params->result = vulkan_device_from_handle(params->device)->p_vkCreateComputePipelines(vulkan_device_from_handle(params->device)->host.device, params->pipelineCache, params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    NX_GPU_BEGIN(vkCreateComputePipelines, params->createInfoCount);
+#ifdef __SWITCH2__
+    if (!wine_nx_vk_compile_native(nx_vk_native_compute, params))
+#endif
+    {
+        params->result = vulkan_device_from_handle(params->device)->p_vkCreateComputePipelines(vulkan_device_from_handle(params->device)->host.device, NX_PIPELINE_CACHE(params), params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    }
+    NX_GPU_END(vkCreateComputePipelines, params->result);
+    NX_VK_PIPELINE_DETAILS(1, NX_PIPELINE_CACHE(params));
     NX_VK_PERF_END(NX_PERF_PIPELINE);
+    NX_VK_BOOT_END(vkCreateComputePipelines, params->result);
+    NX_GPU_COMPLETE(vkCreateComputePipelines);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -59594,8 +59641,8 @@ static NTSTATUS thunk32_vkCreateComputePipelines(void *args)
     const VkComputePipelineCreateInfo *pCreateInfos_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_PIPELINE);
+    NX_VK_BOOT_BEGIN(vkCreateComputePipelines);
 
     TRACE("%#x, 0x%s, %u, %#x, %#x, %#x\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
@@ -59604,7 +59651,9 @@ static NTSTATUS thunk32_vkCreateComputePipelines(void *args)
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkCreateComputePipelines(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, params->pipelineCache, params->createInfoCount, pCreateInfos_host, NULL, (VkPipeline *)UlongToPtr(params->pPipelines));
     convert_VkComputePipelineCreateInfo_array_host_to_win32(pCreateInfos_host, (VkComputePipelineCreateInfo32 *)UlongToPtr(params->pCreateInfos), params->createInfoCount);
     free_conversion_context(ctx);
+    NX_VK_PIPELINE_DETAILS(1, params->pipelineCache);
     NX_VK_PERF_END(NX_PERF_PIPELINE);
+    NX_VK_BOOT_END(vkCreateComputePipelines, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -60168,13 +60217,24 @@ static NTSTATUS thunk32_vkCreateGpaSessionAMD(void *args)
 static NTSTATUS thunk64_vkCreateGraphicsPipelines(void *args)
 {
     struct vkCreateGraphicsPipelines_params *params = args;
-
     NX_VK_PERF_BEGIN(NX_PERF_PIPELINE);
+    NX_VK_BOOT_BEGIN(vkCreateGraphicsPipelines);
 
     TRACE("%p, 0x%s, %u, %p, %p, %p\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
-    params->result = vulkan_device_from_handle(params->device)->p_vkCreateGraphicsPipelines(vulkan_device_from_handle(params->device)->host.device, params->pipelineCache, params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    NX_GPU_BEGIN(vkCreateGraphicsPipelines, params->createInfoCount);
+    NX_GPU_GRAPHICS_INFO(params->createInfoCount, params->pCreateInfos);
+#ifdef __SWITCH2__
+    if (!wine_nx_vk_compile_native(nx_vk_native_graphics, params))
+#endif
+    {
+        params->result = vulkan_device_from_handle(params->device)->p_vkCreateGraphicsPipelines(vulkan_device_from_handle(params->device)->host.device, NX_PIPELINE_CACHE(params), params->createInfoCount, params->pCreateInfos, NULL, params->pPipelines);
+    }
+    NX_GPU_END(vkCreateGraphicsPipelines, params->result);
+    NX_VK_PIPELINE_DETAILS(0, NX_PIPELINE_CACHE(params));
     NX_VK_PERF_END(NX_PERF_PIPELINE);
+    NX_VK_BOOT_END(vkCreateGraphicsPipelines, params->result);
+    NX_GPU_COMPLETE(vkCreateGraphicsPipelines);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -60194,8 +60254,8 @@ static NTSTATUS thunk32_vkCreateGraphicsPipelines(void *args)
     const VkGraphicsPipelineCreateInfo *pCreateInfos_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_PIPELINE);
+    NX_VK_BOOT_BEGIN(vkCreateGraphicsPipelines);
 
     TRACE("%#x, 0x%s, %u, %#x, %#x, %#x\n", params->device, wine_dbgstr_longlong(params->pipelineCache), params->createInfoCount, params->pCreateInfos, params->pAllocator, params->pPipelines);
 
@@ -60204,7 +60264,9 @@ static NTSTATUS thunk32_vkCreateGraphicsPipelines(void *args)
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkCreateGraphicsPipelines(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, params->pipelineCache, params->createInfoCount, pCreateInfos_host, NULL, (VkPipeline *)UlongToPtr(params->pPipelines));
     convert_VkGraphicsPipelineCreateInfo_array_host_to_win32(pCreateInfos_host, (VkGraphicsPipelineCreateInfo32 *)UlongToPtr(params->pCreateInfos), params->createInfoCount);
     free_conversion_context(ctx);
+    NX_VK_PIPELINE_DETAILS(0, params->pipelineCache);
     NX_VK_PERF_END(NX_PERF_PIPELINE);
+    NX_VK_BOOT_END(vkCreateGraphicsPipelines, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -60220,8 +60282,11 @@ static NTSTATUS thunk64_vkCreateImage(void *args)
 
     init_conversion_context(ctx);
     convert_VkImageCreateInfo_win64_to_host(ctx, params->pCreateInfo, &pCreateInfo_host);
+    NX_GPU_BEGIN(vkCreateImage, params->pCreateInfo->format);
     params->result = vk_funcs->p_vkCreateImage(params->device, &pCreateInfo_host, params->pAllocator, params->pImage);
+    NX_GPU_END(vkCreateImage, params->result);
     free_conversion_context(ctx);
+    NX_GPU_COMPLETE(vkCreateImage);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -60543,7 +60608,10 @@ static NTSTATUS thunk64_vkCreatePipelineCache(void *args)
 
     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pPipelineCache);
 
+    NX_GPU_BEGIN(vkCreatePipelineCache, params->pCreateInfo->initialDataSize);
     params->result = vulkan_device_from_handle(params->device)->p_vkCreatePipelineCache(vulkan_device_from_handle(params->device)->host.device, params->pCreateInfo, NULL, params->pPipelineCache);
+    NX_GPU_END(vkCreatePipelineCache, params->result);
+    NX_GPU_COMPLETE(vkCreatePipelineCache);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -61065,7 +61133,10 @@ static NTSTATUS thunk64_vkCreateShaderModule(void *args)
 
     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pShaderModule);
 
+    NX_GPU_BEGIN(vkCreateShaderModule, params->pCreateInfo->codeSize);
     params->result = vulkan_device_from_handle(params->device)->p_vkCreateShaderModule(vulkan_device_from_handle(params->device)->host.device, params->pCreateInfo, NULL, params->pShaderModule);
+    NX_GPU_END(vkCreateShaderModule, params->result);
+    NX_GPU_COMPLETE(vkCreateShaderModule);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -61133,10 +61204,12 @@ static NTSTATUS thunk32_vkCreateShadersEXT(void *args)
 static NTSTATUS thunk64_vkCreateSwapchainKHR(void *args)
 {
     struct vkCreateSwapchainKHR_params *params = args;
+    NX_VK_BOOT_BEGIN(vkCreateSwapchainKHR);
 
     TRACE("%p, %p, %p, %p\n", params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
 
     params->result = vk_funcs->p_vkCreateSwapchainKHR(params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
+    NX_VK_BOOT_END(vkCreateSwapchainKHR, params->result);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -61154,6 +61227,7 @@ static NTSTATUS thunk32_vkCreateSwapchainKHR(void *args)
     VkSwapchainCreateInfoKHR pCreateInfo_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
+    NX_VK_BOOT_BEGIN(vkCreateSwapchainKHR);
 
     TRACE("%#x, %#x, %#x, %#x\n", params->device, params->pCreateInfo, params->pAllocator, params->pSwapchain);
 
@@ -61161,6 +61235,7 @@ static NTSTATUS thunk32_vkCreateSwapchainKHR(void *args)
     convert_VkSwapchainCreateInfoKHR_win32_to_unwrapped_host(ctx, (const VkSwapchainCreateInfoKHR32 *)UlongToPtr(params->pCreateInfo), &pCreateInfo_host);
     params->result = vk_funcs->p_vkCreateSwapchainKHR((VkDevice)UlongToPtr(params->device), &pCreateInfo_host, (const VkAllocationCallbacks *)UlongToPtr(params->pAllocator), (VkSwapchainKHR *)UlongToPtr(params->pSwapchain));
     free_conversion_context(ctx);
+    NX_VK_BOOT_END(vkCreateSwapchainKHR, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -62854,7 +62929,10 @@ static NTSTATUS thunk64_vkDeviceWaitIdle(void *args)
 
     TRACE("%p\n", params->device);
 
+    NX_GPU_BEGIN(vkDeviceWaitIdle, 0);
     params->result = vulkan_device_from_handle(params->device)->p_vkDeviceWaitIdle(vulkan_device_from_handle(params->device)->host.device);
+    NX_GPU_END(vkDeviceWaitIdle, params->result);
+    NX_GPU_COMPLETE(vkDeviceWaitIdle);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -62870,6 +62948,7 @@ static NTSTATUS thunk32_vkDeviceWaitIdle(void *args)
     TRACE("%#x\n", params->device);
 
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkDeviceWaitIdle(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device);
+    NX_VK_SYNC_DEVICE(params);
     return STATUS_SUCCESS;
 }
 
@@ -62880,7 +62959,10 @@ static NTSTATUS thunk64_vkEndCommandBuffer(void *args)
 
     TRACE("%p\n", params->commandBuffer);
 
+    NX_GPU_BEGIN(vkEndCommandBuffer, 0);
     params->result = vulkan_command_buffer_from_handle(params->commandBuffer)->device->p_vkEndCommandBuffer(vulkan_command_buffer_from_handle(params->commandBuffer)->host.command_buffer);
+    NX_GPU_END(vkEndCommandBuffer, params->result);
+    NX_GPU_COMPLETE(vkEndCommandBuffer);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -65334,6 +65416,7 @@ static NTSTATUS thunk32_vkGetFenceStatus(void *args)
     TRACE("%#x, 0x%s\n", params->device, wine_dbgstr_longlong(params->fence));
 
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkGetFenceStatus(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_fence_from_handle(params->fence)->host.fence);
+    NX_VK_SYNC_DEVICE(params);
     return STATUS_SUCCESS;
 }
 
@@ -69110,6 +69193,7 @@ static NTSTATUS thunk32_vkGetSemaphoreCounterValue(void *args)
     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->semaphore), params->pValue);
 
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkGetSemaphoreCounterValue(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_semaphore_from_handle(params->semaphore)->host.semaphore, (uint64_t *)UlongToPtr(params->pValue));
+    NX_VK_SYNC_DEVICE(params);
     return STATUS_SUCCESS;
 }
 
@@ -69138,6 +69222,7 @@ static NTSTATUS thunk32_vkGetSemaphoreCounterValueKHR(void *args)
     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->semaphore), params->pValue);
 
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkGetSemaphoreCounterValueKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_semaphore_from_handle(params->semaphore)->host.semaphore, (uint64_t *)UlongToPtr(params->pValue));
+    NX_VK_SYNC_DEVICE(params);
     return STATUS_SUCCESS;
 }
 
@@ -69848,7 +69933,10 @@ static NTSTATUS thunk64_vkMapMemory(void *args)
 
     TRACE("%p, 0x%s, 0x%s, 0x%s, %#x, %p\n", params->device, wine_dbgstr_longlong(params->memory), wine_dbgstr_longlong(params->offset), wine_dbgstr_longlong(params->size), params->flags, params->ppData);
 
+    NX_GPU_BEGIN(vkMapMemory, params->size);
     params->result = vk_funcs->p_vkMapMemory(params->device, params->memory, params->offset, params->size, params->flags, params->ppData);
+    NX_GPU_END(vkMapMemory, params->result);
+    NX_GPU_COMPLETE(vkMapMemory);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -69870,8 +69958,11 @@ static NTSTATUS thunk32_vkMapMemory(void *args)
     TRACE("%#x, 0x%s, 0x%s, 0x%s, %#x, %#x\n", params->device, wine_dbgstr_longlong(params->memory), wine_dbgstr_longlong(params->offset), wine_dbgstr_longlong(params->size), params->flags, params->ppData);
 
     ppData_host = UlongToPtr(*(PTR32 *)UlongToPtr(params->ppData));
+    NX_GPU_BEGIN(vkMapMemory, params->size);
     params->result = vk_funcs->p_vkMapMemory((VkDevice)UlongToPtr(params->device), params->memory, params->offset, params->size, params->flags, &ppData_host);
+    NX_GPU_END(vkMapMemory, params->result);
     *(PTR32 *)UlongToPtr(params->ppData) = PtrToUlong(ppData_host);
+    NX_GPU_COMPLETE(vkMapMemory);
     return STATUS_SUCCESS;
 }
 
@@ -69884,7 +69975,10 @@ static NTSTATUS thunk64_vkMapMemory2(void *args)
     TRACE("%p, %p, %p\n", params->device, params->pMemoryMapInfo, params->ppData);
 
     convert_VkMemoryMapInfo_win64_to_host(params->pMemoryMapInfo, &pMemoryMapInfo_host);
+    NX_GPU_BEGIN(vkMapMemory2, params->pMemoryMapInfo->size);
     params->result = vulkan_device_from_handle(params->device)->p_vkMapMemory2(vulkan_device_from_handle(params->device)->host.device, &pMemoryMapInfo_host, params->ppData);
+    NX_GPU_END(vkMapMemory2, params->result);
+    NX_GPU_COMPLETE(vkMapMemory2);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -69917,7 +70011,10 @@ static NTSTATUS thunk64_vkMapMemory2KHR(void *args)
 
     TRACE("%p, %p, %p\n", params->device, params->pMemoryMapInfo, params->ppData);
 
+    NX_GPU_BEGIN(vkMapMemory2KHR, params->pMemoryMapInfo->size);
     params->result = vk_funcs->p_vkMapMemory2KHR(params->device, params->pMemoryMapInfo, params->ppData);
+    NX_GPU_END(vkMapMemory2KHR, params->result);
+    NX_GPU_COMPLETE(vkMapMemory2KHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70184,16 +70281,20 @@ static NTSTATUS thunk64_vkQueuePresentKHR(void *args)
     VkPresentInfoKHR pPresentInfo_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_PRESENT);
+    NX_VK_BOOT_BEGIN(vkQueuePresentKHR);
 
     TRACE("%p, %p\n", params->queue, params->pPresentInfo);
 
     init_conversion_context(ctx);
     convert_VkPresentInfoKHR_win64_to_unwrapped_host(ctx, params->pPresentInfo, &pPresentInfo_host);
+    NX_GPU_BEGIN(vkQueuePresentKHR, params->pPresentInfo->swapchainCount);
     params->result = vk_funcs->p_vkQueuePresentKHR(params->queue, &pPresentInfo_host);
+    NX_GPU_END(vkQueuePresentKHR, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_PRESENT);
+    NX_VK_BOOT_END(vkQueuePresentKHR, params->result);
+    NX_GPU_COMPLETE(vkQueuePresentKHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70209,16 +70310,20 @@ static NTSTATUS thunk32_vkQueuePresentKHR(void *args)
     VkPresentInfoKHR pPresentInfo_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_PRESENT);
+    NX_VK_BOOT_BEGIN(vkQueuePresentKHR);
 
     TRACE("%#x, %#x\n", params->queue, params->pPresentInfo);
 
     init_conversion_context(ctx);
     convert_VkPresentInfoKHR_win32_to_unwrapped_host(ctx, (const VkPresentInfoKHR32 *)UlongToPtr(params->pPresentInfo), &pPresentInfo_host);
+    NX_GPU_BEGIN(vkQueuePresentKHR, 0);
     params->result = vk_funcs->p_vkQueuePresentKHR((VkQueue)UlongToPtr(params->queue), &pPresentInfo_host);
+    NX_GPU_END(vkQueuePresentKHR, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_PRESENT);
+    NX_VK_BOOT_END(vkQueuePresentKHR, params->result);
+    NX_GPU_COMPLETE(vkQueuePresentKHR);
     return STATUS_SUCCESS;
 }
 
@@ -70285,16 +70390,20 @@ static NTSTATUS thunk64_vkQueueSubmit(void *args)
     const VkSubmitInfo *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit);
 
     TRACE("%p, %u, %p, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo_array_win64_to_unwrapped_host(ctx, params->pSubmits, params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit(params->queue, params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70312,16 +70421,20 @@ static NTSTATUS thunk32_vkQueueSubmit(void *args)
     const VkSubmitInfo *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit);
 
     TRACE("%#x, %u, %#x, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo_array_win32_to_unwrapped_host(ctx, (const VkSubmitInfo32 *)UlongToPtr(params->pSubmits), params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit((VkQueue)UlongToPtr(params->queue), params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit);
     return STATUS_SUCCESS;
 }
 
@@ -70332,16 +70445,20 @@ static NTSTATUS thunk64_vkQueueSubmit2(void *args)
     const VkSubmitInfo2 *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit2);
 
     TRACE("%p, %u, %p, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo2_array_win64_to_unwrapped_host(ctx, params->pSubmits, params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit2, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit2(params->queue, params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit2, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit2, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit2);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70359,16 +70476,20 @@ static NTSTATUS thunk32_vkQueueSubmit2(void *args)
     const VkSubmitInfo2 *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit2);
 
     TRACE("%#x, %u, %#x, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo2_array_win32_to_unwrapped_host(ctx, (const VkSubmitInfo232 *)UlongToPtr(params->pSubmits), params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit2, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit2((VkQueue)UlongToPtr(params->queue), params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit2, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit2, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit2);
     return STATUS_SUCCESS;
 }
 
@@ -70379,16 +70500,20 @@ static NTSTATUS thunk64_vkQueueSubmit2KHR(void *args)
     const VkSubmitInfo2 *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit2KHR);
 
     TRACE("%p, %u, %p, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo2_array_win64_to_unwrapped_host(ctx, params->pSubmits, params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit2KHR, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit2KHR(params->queue, params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit2KHR, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit2KHR, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit2KHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70406,16 +70531,20 @@ static NTSTATUS thunk32_vkQueueSubmit2KHR(void *args)
     const VkSubmitInfo2 *pSubmits_host;
     struct conversion_context local_ctx;
     struct conversion_context *ctx = &local_ctx;
-
     NX_VK_PERF_BEGIN(NX_PERF_SUBMIT);
+    NX_VK_BOOT_BEGIN(vkQueueSubmit2KHR);
 
     TRACE("%#x, %u, %#x, 0x%s\n", params->queue, params->submitCount, params->pSubmits, wine_dbgstr_longlong(params->fence));
 
     init_conversion_context(ctx);
     pSubmits_host = convert_VkSubmitInfo2_array_win32_to_unwrapped_host(ctx, (const VkSubmitInfo232 *)UlongToPtr(params->pSubmits), params->submitCount);
+    NX_GPU_BEGIN(vkQueueSubmit2KHR, params->submitCount);
     params->result = vk_funcs->p_vkQueueSubmit2KHR((VkQueue)UlongToPtr(params->queue), params->submitCount, pSubmits_host, params->fence);
+    NX_GPU_END(vkQueueSubmit2KHR, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_SUBMIT);
+    NX_VK_BOOT_END(vkQueueSubmit2KHR, params->result);
+    NX_GPU_COMPLETE(vkQueueSubmit2KHR);
     return STATUS_SUCCESS;
 }
 
@@ -70426,7 +70555,10 @@ static NTSTATUS thunk64_vkQueueWaitIdle(void *args)
 
     TRACE("%p\n", params->queue);
 
+    NX_GPU_BEGIN(vkQueueWaitIdle, 0);
     params->result = vulkan_queue_from_handle(params->queue)->device->p_vkQueueWaitIdle(vulkan_queue_from_handle(params->queue)->host.queue);
+    NX_GPU_END(vkQueueWaitIdle, params->result);
+    NX_GPU_COMPLETE(vkQueueWaitIdle);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -70442,6 +70574,7 @@ static NTSTATUS thunk32_vkQueueWaitIdle(void *args)
     TRACE("%#x\n", params->queue);
 
     params->result = vulkan_queue_from_handle((VkQueue)UlongToPtr(params->queue))->device->p_vkQueueWaitIdle(vulkan_queue_from_handle((VkQueue)UlongToPtr(params->queue))->host.queue);
+    NX_VK_SYNC_QUEUE(params);
     return STATUS_SUCCESS;
 }
 
@@ -71826,9 +71959,12 @@ static NTSTATUS thunk64_vkWaitForFences(void *args)
 
     init_conversion_context(ctx);
     pFences_host = convert_VkFence_array_win64_to_host(ctx, params->pFences, params->fenceCount);
+    NX_GPU_BEGIN(vkWaitForFences, params->timeout);
     params->result = vulkan_device_from_handle(params->device)->p_vkWaitForFences(vulkan_device_from_handle(params->device)->host.device, params->fenceCount, pFences_host, params->waitAll, params->timeout);
+    NX_GPU_END(vkWaitForFences, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_GPU_COMPLETE(vkWaitForFences);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -71854,9 +71990,13 @@ static NTSTATUS thunk32_vkWaitForFences(void *args)
 
     init_conversion_context(ctx);
     pFences_host = convert_VkFence_array_win32_to_host(ctx, (const VkFence *)UlongToPtr(params->pFences), params->fenceCount);
+    NX_GPU_BEGIN(vkWaitForFences, params->timeout);
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForFences(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, params->fenceCount, pFences_host, params->waitAll, params->timeout);
+    NX_GPU_END(vkWaitForFences, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_VK_SYNC_DEVICE(params);
+    NX_GPU_COMPLETE(vkWaitForFences);
     return STATUS_SUCCESS;
 }
 
@@ -71864,10 +72004,12 @@ static NTSTATUS thunk32_vkWaitForFences(void *args)
 static NTSTATUS thunk64_vkWaitForPresent2KHR(void *args)
 {
     struct vkWaitForPresent2KHR_params *params = args;
+    NX_VK_BOOT_BEGIN(vkWaitForPresent2KHR);
 
     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
 
     params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresent2KHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->pPresentWait2Info);
+    NX_VK_BOOT_END(vkWaitForPresent2KHR, params->result);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -71882,11 +72024,13 @@ static NTSTATUS thunk32_vkWaitForPresent2KHR(void *args)
         VkResult result;
     } *params = args;
     VkPresentWait2InfoKHR pPresentWait2Info_host;
+    NX_VK_BOOT_BEGIN(vkWaitForPresent2KHR);
 
     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
 
     convert_VkPresentWait2InfoKHR_win32_to_host((const VkPresentWait2InfoKHR32 *)UlongToPtr(params->pPresentWait2Info), &pPresentWait2Info_host);
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresent2KHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &pPresentWait2Info_host);
+    NX_VK_BOOT_END(vkWaitForPresent2KHR, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -71894,10 +72038,12 @@ static NTSTATUS thunk32_vkWaitForPresent2KHR(void *args)
 static NTSTATUS thunk64_vkWaitForPresentKHR(void *args)
 {
     struct vkWaitForPresentKHR_params *params = args;
+    NX_VK_BOOT_BEGIN(vkWaitForPresentKHR);
 
     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
 
     params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresentKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
+    NX_VK_BOOT_END(vkWaitForPresentKHR, params->result);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -71912,10 +72058,12 @@ static NTSTATUS thunk32_vkWaitForPresentKHR(void *args)
         uint64_t DECLSPEC_ALIGN(8) timeout;
         VkResult result;
     } *params = args;
+    NX_VK_BOOT_BEGIN(vkWaitForPresentKHR);
 
     TRACE("%#x, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
 
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresentKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
+    NX_VK_BOOT_END(vkWaitForPresentKHR, params->result);
     return STATUS_SUCCESS;
 }
 
@@ -71933,9 +72081,13 @@ static NTSTATUS thunk64_vkWaitSemaphores(void *args)
 
     init_conversion_context(ctx);
     convert_VkSemaphoreWaitInfo_win64_to_host(ctx, params->pWaitInfo, &pWaitInfo_host);
+    NX_GPU_BEGIN(vkWaitSemaphores, params->timeout);
     params->result = vulkan_device_from_handle(params->device)->p_vkWaitSemaphores(vulkan_device_from_handle(params->device)->host.device, &pWaitInfo_host, params->timeout);
+    NX_GPU_END(vkWaitSemaphores, params->result);
+    NX_GPU_WAITED(pWaitInfo_host, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_GPU_COMPLETE(vkWaitSemaphores);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -71959,9 +72111,14 @@ static NTSTATUS thunk32_vkWaitSemaphores(void *args)
 
     init_conversion_context(ctx);
     convert_VkSemaphoreWaitInfo_win32_to_host(ctx, (const VkSemaphoreWaitInfo32 *)UlongToPtr(params->pWaitInfo), &pWaitInfo_host);
+    NX_GPU_BEGIN(vkWaitSemaphores, params->timeout);
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitSemaphores(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pWaitInfo_host, params->timeout);
+    NX_GPU_END(vkWaitSemaphores, params->result);
+    NX_GPU_WAITED(pWaitInfo_host, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_VK_SYNC_DEVICE(params);
+    NX_GPU_COMPLETE(vkWaitSemaphores);
     return STATUS_SUCCESS;
 }
 
@@ -71979,9 +72136,13 @@ static NTSTATUS thunk64_vkWaitSemaphoresKHR(void *args)
 
     init_conversion_context(ctx);
     convert_VkSemaphoreWaitInfo_win64_to_host(ctx, params->pWaitInfo, &pWaitInfo_host);
+    NX_GPU_BEGIN(vkWaitSemaphoresKHR, params->timeout);
     params->result = vulkan_device_from_handle(params->device)->p_vkWaitSemaphoresKHR(vulkan_device_from_handle(params->device)->host.device, &pWaitInfo_host, params->timeout);
+    NX_GPU_END(vkWaitSemaphoresKHR, params->result);
+    NX_GPU_WAITED(pWaitInfo_host, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_GPU_COMPLETE(vkWaitSemaphoresKHR);
     return STATUS_SUCCESS;
 }
 #endif /* _WIN64 */
@@ -72005,9 +72166,14 @@ static NTSTATUS thunk32_vkWaitSemaphoresKHR(void *args)
 
     init_conversion_context(ctx);
     convert_VkSemaphoreWaitInfo_win32_to_host(ctx, (const VkSemaphoreWaitInfo32 *)UlongToPtr(params->pWaitInfo), &pWaitInfo_host);
+    NX_GPU_BEGIN(vkWaitSemaphoresKHR, params->timeout);
     params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitSemaphoresKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pWaitInfo_host, params->timeout);
+    NX_GPU_END(vkWaitSemaphoresKHR, params->result);
+    NX_GPU_WAITED(pWaitInfo_host, params->result);
     free_conversion_context(ctx);
     NX_VK_PERF_END(NX_PERF_FENCE);
+    NX_VK_SYNC_DEVICE(params);
+    NX_GPU_COMPLETE(vkWaitSemaphoresKHR);
     return STATUS_SUCCESS;
 }
 

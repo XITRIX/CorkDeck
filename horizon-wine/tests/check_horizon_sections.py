@@ -48,6 +48,7 @@ fixture = r'''
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 typedef int BOOL;
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define TRUE 1
 #define FALSE 0
 typedef unsigned long ULONG_PTR;

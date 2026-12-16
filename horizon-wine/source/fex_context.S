@@ -3,7 +3,13 @@
 .global wine_nx_fex_continue_context
 .type wine_nx_fex_continue_context, %function
 wine_nx_fex_continue_context:
+#ifdef __SWITCH2__
+    /* A debugger breakpoint need not reach the user exception entry.
+     * The wrapper recognizes this exact PC and restores all registers. */
+    .inst 0x0000fec0 // udf #0xfec0
+#else
     brk #0xfec0
+#endif
     b .
 .size wine_nx_fex_continue_context, . - wine_nx_fex_continue_context
 
@@ -77,6 +83,8 @@ __wrap___libnx_exception_entry:
 
 .Lcapture:
     ldr x4, [x3, #16]
+    /* The heap allocation need not have AArch64 call-stack alignment. */
+    and x4, x4, #-16
     ldr x3, [x3, #8]
     ldr x5, [x1, #80]
     cmp x5, x3

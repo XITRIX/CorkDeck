@@ -476,10 +476,18 @@ struct steam_engine_file *steam_engine_open(struct steam_engine *e,
                                             const unsigned char sha[20],
                                             const unsigned char key[32],
                                             unsigned int chunks, int existing) {
+  return steam_engine_open_at(e,e->stage,relative,size,sha,key,chunks,existing);
+}
+
+struct steam_engine_file *steam_engine_open_at(struct steam_engine *e, const char *directory,
+                                            const char *relative, uint64_t size,
+                                            const unsigned char sha[20],
+                                            const unsigned char key[32],
+                                            unsigned int chunks, int existing) {
   struct steam_engine_file *f = calloc(1, sizeof(*f));
   struct node *n = NULL;
   if (!f || strlen(relative) >= sizeof(f->relative) ||
-      snprintf(f->path, sizeof(f->path), "%s/%s", e->stage, relative) >=
+      snprintf(f->path, sizeof(f->path), "%s/%s", directory, relative) >=
           (int)sizeof(f->path) ||
       (!chunks && !(n = calloc(1, sizeof(*n))))) {
     free(f);

@@ -4,6 +4,10 @@
 #include <strings.h>
 #include <wchar.h>
 
+/* The PE CRT declares this for rtlstr.c. No loader path uses its message
+ * formatter. Keep the reference unresolved so any new caller fails to link. */
+extern int _snwprintf_s( wchar_t *, size_t, size_t, const wchar_t *, ... );
+
 #define _stricmp strcasecmp
 #define _wcsicmp wine_nx_wcsicmp
 #define wcsicmp wine_nx_wcsicmp
@@ -14,7 +18,7 @@
  * but Wine compiles with -fshort-wchar which makes wchar_t 2 bytes.
  * All libc wcs* functions silently break under this mismatch — they stride
  * 4 bytes per character through 2-byte data, producing garbage.
- * We must override every wcs* function used in loader.c.
+ * Override the wcs* functions used by the bootstrap loader and its RTL.
  */
 #define wcslen   wine_nx_wcslen
 #define wcsrchr  wine_nx_wcsrchr

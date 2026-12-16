@@ -359,6 +359,7 @@ static inline unsigned int wait_reply( int reply_fd, struct __server_request_inf
 #ifdef __SWITCH__
 /* Request counts and latency for the runtime's [SERVER] report. */
 int horizon_server_profile_enabled;
+unsigned int wine_nx_select_direct, wine_nx_select_pipe;
 unsigned int wine_nx_server_request_count = REQ_NB_REQUESTS;
 unsigned int wine_nx_server_calls[REQ_NB_REQUESTS];
 unsigned long long wine_nx_server_ticks[REQ_NB_REQUESTS];
@@ -368,17 +369,39 @@ static int horizon_sync_call( struct __server_request_info *req )
 {
     extern volatile int wine_nx_quit_requested __attribute__((weak));
     extern void wine_nx_quit_point(void) __attribute__((weak));
-    union { unsigned long long align; unsigned char bytes[1024]; } data;
-    unsigned int size = 0;
+    /* ARM64 supplies native and optional guest suspension snapshots even
+     * for ordinary waits. Bound the fixed part independently of the tail. */
+    union { unsigned long long align; unsigned char bytes[1024 + 2 * sizeof(struct context_data)]; } data;
+    unsigned int size = 0, limit = 1024, borrowed_size = 0;
+    const void *borrowed = NULL;
 
     if (!horizon_fast_sync_enabled) return 0;
     if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
     switch (req->u.req.request_header.req)
     {
     case REQ_select:
-        if (req->u.req.request_header.request_size != sizeof(union apc_result) + req->u.req.select_request.size)
-            return 0;
+    {
+        unsigned int op = req->u.req.select_request.size;
+        unsigned int total = req->u.req.request_header.request_size;
+        if (op > limit - sizeof(union apc_result) || total < sizeof(union apc_result) + op) return 0;
+        unsigned int tail = total - sizeof(union apc_result) - op;
+        if (tail)
+        {
+            if (tail != sizeof(struct context_data) && tail != 2 * sizeof(struct context_data)) return 0;
+            if (!req->reply_data || req->u.req.request_header.reply_size < sizeof(union apc_call) + tail) return 0;
+            /* A synchronous direct call cannot outlive this wait. Borrow a
+             * complete trailing snapshot until suspension actually needs it.
+             * Fragmented requests retain the contiguous copy path. */
+            if (req->data_count && req->data[req->data_count - 1].size == tail)
+            {
+                borrowed = req->data[req->data_count - 1].ptr;
+                if (!borrowed) return 0;
+                borrowed_size = tail;
+            }
+            limit += tail;
+        }
         break;
+    }
     case REQ_event_op:
     case REQ_query_event:
     case REQ_release_mutex:
@@ -389,16 +412,16 @@ static int horizon_sync_call( struct __server_request_info *req )
     default:
         return 0;
     }
-    if (req->u.req.request_header.request_size > sizeof(data.bytes)) return 0;
-    for (unsigned int i = 0; i < req->data_count; i++)
+    if (req->u.req.request_header.request_size > limit) return 0;
+    for (unsigned int i = 0; i < req->data_count - (borrowed != NULL); i++)
     {
-        if (req->data[i].size > sizeof(data.bytes) - size) return 0;
+        if (req->data[i].size > limit - size) return 0;
         if (req->data[i].size) memcpy( data.bytes + size, req->data[i].ptr, req->data[i].size );
         size += req->data[i].size;
     }
-    if (size != req->u.req.request_header.request_size) return 0;
+    if (size + borrowed_size != req->u.req.request_header.request_size) return 0;
     return horizon_server_sync_call( get_thread_data()->tid,
-                                     &req->u.req, data.bytes, size, &req->u.reply, req->reply_data );
+                                     &req->u.req, data.bytes, size, &req->u.reply, req->reply_data, borrowed );
 }
 #endif
 
@@ -431,7 +454,10 @@ unsigned int server_call_unlocked( void *req_ptr )
 #endif
 
 #ifdef __SWITCH__
-    if (horizon_sync_call( req )) ret = req->u.reply.reply_header.error;
+    int direct = horizon_sync_call( req );
+    if (code == REQ_select)
+        __atomic_add_fetch( direct ? &wine_nx_select_direct : &wine_nx_select_pipe, 1, __ATOMIC_RELAXED );
+    if (direct) ret = req->u.reply.reply_header.error;
     else
 #endif
     if (!(ret = send_request( data->request_fd, req )))
@@ -444,6 +470,19 @@ unsigned int server_call_unlocked( void *req_ptr )
         __atomic_add_fetch( &wine_nx_server_calls[code], 1, __ATOMIC_RELAXED );
         __atomic_add_fetch( &wine_nx_server_ticks[code], armGetSystemTick() - start, __ATOMIC_RELAXED );
     }
+#ifdef __SWITCH2__
+    /* A direct wait cancelled by process exit has now dropped the object
+     * mutex and unpublished its stack and request trace. */
+    if (direct && code == REQ_select && ret == STATUS_PROCESS_IS_TERMINATING)
+    {
+        extern void wine_nx_quit_point(void) __attribute__((weak));
+        extern void wine_nx_runtime_trace(const char *) __attribute__((weak));
+        extern BOOL wine_nx_in_uninterrupted_section(void);
+        if (wine_nx_runtime_trace && !wine_nx_in_uninterrupted_section())
+            wine_nx_runtime_trace( "[QUIT] direct wait released on process exit" );
+        if (wine_nx_quit_point) wine_nx_quit_point();
+    }
+#endif
 #endif
     return ret;
 }
@@ -887,7 +926,8 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
  *              server_select
  */
 static unsigned int server_select_context( const union select_op *select_op, data_size_t size, UINT flags,
-                            timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc )
+                            timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc,
+                            BOOL *context_returned )
 {
     unsigned int ret;
     int cookie;
@@ -938,6 +978,9 @@ static unsigned int server_select_context( const union select_op *select_op, dat
 #ifdef __SWITCH__
             if (reply_size > sizeof(reply_data.call) && context)
             {
+                /* Keep this set across kernel APC retries. A later plain
+                 * reply must not discard an earlier suspend update. */
+                if (context_returned) *context_returned = TRUE;
                 memcpy( context, reply_data.context, reply_size - sizeof(reply_data.call) );
                 context[0].flags &= ~SERVER_CTX_EXEC_SPACE;
                 context[1].flags &= ~SERVER_CTX_EXEC_SPACE;
@@ -956,17 +999,24 @@ static unsigned int server_select_context( const union select_op *select_op, dat
         wine_pthread_sigmask( SIG_SETMASK, &old_set, NULL );
         if (signaled) break;
 
+#ifdef __SWITCH2__
+        /* A malformed/error reply cannot have a deferred wakeup here. */
+        if (data->wait_fd[0] == -1) return ret ? ret : (unsigned int)STATUS_UNSUCCESSFUL;
+#endif
         ret = wait_select_reply( data->wait_fd, &cookie );
     }
     while (ret == STATUS_USER_APC || ret == STATUS_KERNEL_APC);
 
     if (ret == STATUS_USER_APC) *user_apc = reply_data.call.user;
+#ifndef __SWITCH__
     if (reply_size > sizeof(reply_data.call))
     {
+        if (context_returned) *context_returned = TRUE;
         memcpy( context, reply_data.context, reply_size - sizeof(reply_data.call) );
         context[0].flags &= ~SERVER_CTX_EXEC_SPACE;
         context[1].flags &= ~SERVER_CTX_EXEC_SPACE;
     }
+#endif
     return ret;
 }
 
@@ -974,7 +1024,8 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
                             timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc )
 {
 #if defined(__SWITCH__) && defined(__aarch64__)
-    CONTEXT native, original;
+    CONTEXT native;
+    BOOL context_returned = FALSE;
     struct context_data snapshots[2];
     volatile unsigned int status = STATUS_UNSUCCESSFUL;
 
@@ -985,9 +1036,12 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
          * CPU area. Otherwise the server parks a thread with zero contexts. */
         memset( &native, 0, sizeof(native) );
         if (horizon_capture_context( &native )) return status;
-        original = native;
         horizon_wait_context_to_server( snapshots, &native );
-        status = server_select_context( select_op, size, flags, abs_timeout, snapshots, user_apc );
+        status = server_select_context( select_op, size, flags, abs_timeout, snapshots, user_apc, &context_returned );
+        /* Ordinary wait replies carry only status or an APC. The captured
+         * native state is still intact, so avoid a full register round trip. */
+        if (!context_returned) return status;
+        CONTEXT original = native;
         horizon_wait_context_from_server( &native, snapshots );
         /* Guest changes are written back to the CPU area by the converter.
          * Native register changes require an actual context continuation. */
@@ -995,7 +1049,7 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
         return status;
     }
 #endif
-    return server_select_context( select_op, size, flags, abs_timeout, context, user_apc );
+    return server_select_context( select_op, size, flags, abs_timeout, context, user_apc, NULL );
 }
 
 
@@ -1005,6 +1059,9 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
 unsigned int server_wait( const union select_op *select_op, data_size_t size, UINT flags,
                           const LARGE_INTEGER *timeout )
 {
+#ifdef __SWITCH2__
+    unsigned before_sleep = nx_wait_sleeps;
+#endif
     timeout_t abs_timeout = timeout ? timeout->QuadPart : TIMEOUT_INFINITE;
     unsigned int ret;
     struct user_apc apc;
@@ -1023,7 +1080,16 @@ unsigned int server_wait( const union select_op *select_op, data_size_t size, UI
     /* A test on Windows 2000 shows that Windows always yields during
        a wait, but a wait that is hit by an event gets a priority
        boost as well.  This seems to model that behavior the closest.  */
-    if (ret == STATUS_TIMEOUT) NtYieldExecution();
+    if (ret == STATUS_TIMEOUT)
+    {
+#ifdef __SWITCH2__
+        /* A direct timed wait already relinquished its core. Avoid another
+         * migration on return. Polls and unqueued waits still yield. */
+        if (abs_timeout && nx_wait_sleeps != before_sleep) nx_wait_skipped++;
+        else
+#endif
+        NtYieldExecution();
+    }
     return ret;
 }
 
@@ -1062,13 +1128,28 @@ NTSTATUS WINAPI NtContinueEx( CONTEXT *context, KCONTINUE_ARGUMENT *args )
     BOOL alertable;
 
 #ifdef __SWITCH__
-    if (horizon_suspend_pending && context &&
-        (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL && is_arm64ec() &&
-        !NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation &&
-        !NtCurrentTeb()->ChpeV2CpuAreaInfo->InSyscallCallback)
+    if (context && (context->ContextFlags & CONTEXT_ARM64_FULL) == CONTEXT_ARM64_FULL)
     {
-        horizon_suspend_pending = 0;
-        wait_suspend( context );
+        TEB *current_teb = NtCurrentTeb();
+        BOOL wow = current_teb && current_teb->WowTebOffset;
+        CHPE_V2_CPU_AREA_INFO *area = current_teb && (wow || horizon_suspend_pending) ?
+                                     current_teb->ChpeV2CpuAreaInfo : NULL;
+
+        /* WoW64 FEX publishes the i386 registers and calls NtContinue
+         * from UnlockJITContext when the server rings its doorbell. This
+         * can happen on a syscall boundary without a preceding UDF trap.
+         * The server owns the doorbell until the final resume. */
+        if (area && !area->InSimulation && !area->InSyscallCallback &&
+            ((horizon_suspend_pending && is_arm64ec()) ||
+             (wow && area->SuspendDoorbell &&
+              __atomic_load_n( area->SuspendDoorbell, __ATOMIC_ACQUIRE ) && get_wow_context( context ))))
+        {
+            extern void nx_crash_wow64_suspend( int resumed ) __attribute__((weak));
+            horizon_suspend_pending = 0;
+            if (wow && nx_crash_wow64_suspend) nx_crash_wow64_suspend( 0 );
+            wait_suspend( context );
+            if (wow && nx_crash_wow64_suspend) nx_crash_wow64_suspend( 1 );
+        }
     }
 #endif
     if ((UINT_PTR)args > 0xff)
@@ -1830,9 +1911,16 @@ static int init_thread_pipe( struct thread_data *data )
 #endif
 
     if (server_pipe( reply_pipe ) == -1) server_protocol_perror( "pipe" );
+#ifdef __SWITCH2__
+    /* Both Horizon select paths return the wakeup in the request reply
+     * (reply.signaled = 1). No asynchronous wakeup writer exists. Omit
+     * the two client ends and the server duplicate from the fd table. */
+    data->wait_fd[0] = data->wait_fd[1] = -1;
+#else
     if (server_pipe( data->wait_fd ) == -1) server_protocol_perror( "pipe" );
+#endif
     wine_server_send_fd( reply_pipe[1] );
-    wine_server_send_fd( data->wait_fd[1] );
+    if (data->wait_fd[1] != -1) wine_server_send_fd( data->wait_fd[1] );
     data->reply_fd = reply_pipe[0];
     return reply_pipe[1];
 }
@@ -2070,6 +2158,23 @@ void server_init_thread( struct thread_data *data )
 
     data->pthread_id = pthread_self();
     pthread_setspecific( thread_data_key, data );
+
+#ifdef __SWITCH2__
+    /* The worker is already executing on libnx's stack. Publish it before
+     * the server can expose the TEB or the WoW64 startup callback runs. */
+    if (data->teb && get_wow_teb( data->teb ) && !is_arm64ec())
+        horizon_bind_native_stack( data->teb );
+
+    /* Give each FEX worker a private exception context before the first
+     * server request and PE loader callbacks. ThreadInit checks attachment
+     * again and propagates allocation failures through its normal path. */
+    {
+        extern int wine_nx_fex_active __attribute__((weak));
+        extern int wine_nx_fex_exception_attach(void) __attribute__((weak));
+        if (data->teb && &wine_nx_fex_active && wine_nx_fex_active && wine_nx_fex_exception_attach)
+            wine_nx_fex_exception_attach();
+    }
+#endif
 
     reply_pipe = init_thread_pipe( data );
     SERVER_START_REQ( init_thread )

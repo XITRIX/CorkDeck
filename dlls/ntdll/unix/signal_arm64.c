@@ -65,6 +65,13 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
             context->Pc >= 0x8000000000ULL)
             return STATUS_INVALID_ADDRESS;
         if (!peb->EcCodeBitMap) return STATUS_INVALID_PARAMETER;
+#ifdef __SWITCH2__
+        {
+            extern void nx_crash_wine_continue( uintptr_t, uintptr_t, unsigned int ) __attribute__((weak));
+            if (nx_crash_wine_continue && context->Pc != (ULONG_PTR)pRtlUserThreadStart)
+                nx_crash_wine_continue( context->Pc, context->Sp, context->ContextFlags );
+        }
+#endif
         if (!is_ec_code( context->Pc ))
         {
             CONTEXT *guest;
@@ -159,55 +166,6 @@ static NTSTATUS check_thread_context_access( HANDLE handle, ACCESS_MASK access, 
             horizon_trace( "[WOW64 CONTEXT] remote target=%p access=%08x\n", handle, access );
     }
     return STATUS_SUCCESS;
-}
-
-NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
-{
-    WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
-    NTSTATUS status;
-    BOOL self;
-
-    if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if (!ctx) return STATUS_INVALID_PARAMETER;
-    if (((const I386_CONTEXT *)ctx)->ContextFlags & (CONTEXT_I386_XSTATE & ~CONTEXT_i386))
-        return STATUS_NOT_SUPPORTED;
-    if ((status = check_thread_context_access( handle, THREAD_SET_CONTEXT, &self ))) return status;
-    if (!self)
-    {
-        status = set_thread_context( handle, ctx, &self, IMAGE_FILE_MACHINE_I386 );
-        if (status) horizon_trace( "[WOW64 CONTEXT] set target=%p flags=%08x status=%08x\n",
-                                   handle, ((const I386_CONTEXT *)ctx)->ContextFlags, status );
-        if (status || !self) return status;
-    }
-    if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ),
-                                          (I386_CONTEXT *)ctx, TRUE );
-}
-
-NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
-{
-    WOW64_CPURESERVED *cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
-    NTSTATUS status;
-    BOOL self;
-
-    if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
-    if (!ctx) return STATUS_INVALID_PARAMETER;
-    if (((const I386_CONTEXT *)ctx)->ContextFlags & (CONTEXT_I386_XSTATE & ~CONTEXT_i386))
-        return STATUS_NOT_SUPPORTED;
-    if ((status = check_thread_context_access( handle, THREAD_GET_CONTEXT, &self ))) return status;
-    if (!self)
-    {
-        /* The server owns the suspended target's native/guest snapshots.
-         * Never return the caller's CPU area for a different thread. */
-        status = get_thread_context( handle, ctx, &self, IMAGE_FILE_MACHINE_I386 );
-        if (status) horizon_trace( "[WOW64 CONTEXT] get target=%p flags=%08x status=%08x\n",
-                                   handle, ((I386_CONTEXT *)ctx)->ContextFlags, status );
-        if (status || !self) return status;
-    }
-    if (!cpu) return STATUS_INVALID_PARAMETER;
-    return horizon_transfer_i386_context( cpu,
-                                          get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 ), ctx, FALSE );
 }
 
 extern void wine_nx_call_pe_apc( PNTAPCFUNC func, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
@@ -596,6 +554,184 @@ unsigned int wine_nx_syscalls;
 /* Calls per system call id (table << 12 | function), for the runtime's [PROGRESS] line. */
 unsigned int wine_nx_syscall_counts[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
+#ifdef __SWITCH2__
+__thread unsigned int wine_nx_loader_calls;
+__thread unsigned int horizon_name_resume_pending;
+extern unsigned int nx_fex_sampling __attribute__((weak));
+/* A short thread-local history keeps the last startup failures visible
+ * even if the caller exits between periodic samples. No call arguments. */
+struct nx_sys_result { unsigned id, status, repeats; };
+static __thread struct nx_sys_result nx_recent[16];
+static __thread unsigned nx_result_count;
+
+/* Manual quit skips NtTerminateProcess and may run on a different thread.
+ * Count NT errors across threads during the existing FEX startup window.
+ * Retain numeric classes and aggregate access flags, never object contents. */
+enum { NX_STARTUP_ERRORS = 48 };
+static struct { unsigned long long key; unsigned count; } nx_startup_errors[NX_STARTUP_ERRORS];
+static unsigned nx_untracked_errors;
+static unsigned nx_event_opens, nx_mutex_opens, nx_token_denied_access;
+static unsigned nx_adjust_opens, nx_adjust_ok, nx_adjust_missing;
+/* Separate missing NtProtectVirtualMemory arguments from an actual failure
+ * to change a mapping. Never read or retain guest addresses here. */
+enum nx_protect_result { NX_PROTECT_OK, NX_PROTECT_NO_ADDR, NX_PROTECT_NO_SIZE,
+                         NX_PROTECT_NO_OLD, NX_PROTECT_FAILED, NX_PROTECT_COUNT };
+static unsigned nx_protect_counts[NX_PROTECT_COUNT];
+
+static void nx_note_protect( unsigned status, int has_addr, int has_size, int has_old )
+{
+    unsigned slot = !status ? NX_PROTECT_OK : !has_addr ? NX_PROTECT_NO_ADDR :
+                    !has_size ? NX_PROTECT_NO_SIZE : !has_old ? NX_PROTECT_NO_OLD : NX_PROTECT_FAILED;
+    __atomic_add_fetch( &nx_protect_counts[slot], 1, __ATOMIC_RELAXED );
+}
+
+/* Confirm which previously unsupported calls completed, even when the
+ * caller exits after an unrelated failure. No buffers or results retained. */
+static struct { unsigned id, cls, count; } nx_query_successes[] = {
+    {0x10, 3, 0}, {0x19, 7, 0}, {0x19, 31, 0}, {0x21, 3, 0}, {0x36, 16, 0}
+};
+
+static unsigned nx_query_class( unsigned id, unsigned x0, unsigned x1, unsigned x2 )
+{
+    unsigned cls;
+    switch (id) /* dlls/ntdll/ntsyscalls.h */
+    {
+    case 0x10: /* NtQueryObject */
+    case 0x19: /* NtQueryInformationProcess */
+    case 0x21: /* NtQueryInformationToken */
+        cls = x1;
+        break;
+    case 0x23: cls = x2; break; /* NtQueryVirtualMemory */
+    case 0x36: cls = x0; break; /* NtQuerySystemInformation */
+    default: return 0;
+    }
+    return cls < 0xffff ? cls + 1 : 0; /* distinguish class zero from no class */
+}
+
+static void nx_count_startup_error( unsigned id, unsigned status, unsigned query_class )
+{
+    unsigned long long key = ((unsigned long long)query_class << 48) | ((unsigned long long)id << 32) | status;
+    for (unsigned i = 0; i < NX_STARTUP_ERRORS; ++i)
+    {
+        unsigned long long seen = __atomic_load_n( &nx_startup_errors[i].key, __ATOMIC_RELAXED );
+        if (!seen && __atomic_compare_exchange_n( &nx_startup_errors[i].key, &seen, key, 0,
+                                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED )) seen = key;
+        if (seen != key) continue;
+        __atomic_add_fetch( &nx_startup_errors[i].count, 1, __ATOMIC_RELAXED );
+        return;
+    }
+    __atomic_add_fetch( &nx_untracked_errors, 1, __ATOMIC_RELAXED );
+}
+
+void wine_nx_report_startup_errors(void)
+{
+    char line[144];
+    unsigned protect[NX_PROTECT_COUNT];
+    unsigned dropped = __atomic_load_n( &nx_untracked_errors, __ATOMIC_RELAXED );
+    unsigned events = __atomic_load_n( &nx_event_opens, __ATOMIC_RELAXED );
+    unsigned mutexes = __atomic_load_n( &nx_mutex_opens, __ATOMIC_RELAXED );
+    unsigned denied = __atomic_load_n( &nx_token_denied_access, __ATOMIC_RELAXED );
+    unsigned opened = __atomic_load_n( &nx_adjust_opens, __ATOMIC_RELAXED );
+    unsigned adjusted = __atomic_load_n( &nx_adjust_ok, __ATOMIC_RELAXED );
+    unsigned missing = __atomic_load_n( &nx_adjust_missing, __ATOMIC_RELAXED );
+    if (events || mutexes || denied || opened)
+    {
+        snprintf( line, sizeof(line), "[NT-OPEN] event_ok=%u mutex_ok=%u denied_token_access_union=%08x",
+                  events, mutexes, denied );
+        wine_nx_runtime_trace( line );
+    }
+    if (opened || adjusted || missing)
+    {
+        snprintf( line, sizeof(line), "[NT-TOKEN] adjust_open_ok=%u adjust_ok=%u not_all_assigned=%u",
+                  opened, adjusted, missing );
+        wine_nx_runtime_trace( line );
+    }
+    for (unsigned i = 0; i < NX_PROTECT_COUNT; i++)
+        protect[i] = __atomic_load_n( &nx_protect_counts[i], __ATOMIC_RELAXED );
+    if (protect[NX_PROTECT_NO_ADDR] || protect[NX_PROTECT_NO_SIZE] ||
+        protect[NX_PROTECT_NO_OLD] || protect[NX_PROTECT_FAILED])
+    {
+        snprintf( line, sizeof(line), "[NT-PROTECT] ok=%u null_addr=%u null_size=%u null_old_prot=%u other_errors=%u",
+                  protect[NX_PROTECT_OK], protect[NX_PROTECT_NO_ADDR], protect[NX_PROTECT_NO_SIZE],
+                  protect[NX_PROTECT_NO_OLD], protect[NX_PROTECT_FAILED] );
+        wine_nx_runtime_trace( line );
+    }
+    for (unsigned i = 0; i < sizeof(nx_query_successes) / sizeof(nx_query_successes[0]); ++i)
+    {
+        unsigned count = __atomic_load_n( &nx_query_successes[i].count, __ATOMIC_RELAXED );
+        if (!count) continue;
+        snprintf( line, sizeof(line), "[NT-QUERY] syscall=%x class=%u succeeded=%u",
+                  nx_query_successes[i].id, nx_query_successes[i].cls, count );
+        wine_nx_runtime_trace( line );
+    }
+    for (unsigned i = 0; i < NX_STARTUP_ERRORS; ++i)
+    {
+        unsigned long long key = __atomic_load_n( &nx_startup_errors[i].key, __ATOMIC_RELAXED );
+        unsigned count = __atomic_load_n( &nx_startup_errors[i].count, __ATOMIC_RELAXED );
+        if (!key || !count) continue;
+        unsigned cls = key >> 48;
+        int len = snprintf( line, sizeof(line), "[NT-STARTUP] syscall=%x status=%08x count=%u",
+                            (unsigned)(key >> 32) & 0xffff, (unsigned)key, count );
+        if (cls && len > 0 && (unsigned)len < sizeof(line))
+            snprintf( line + len, sizeof(line) - len, " class=%u", cls - 1 );
+        wine_nx_runtime_trace( line );
+    }
+    if (dropped)
+    {
+        snprintf( line, sizeof(line), "[NT-STARTUP] untracked errors=%u", dropped );
+        wine_nx_runtime_trace( line );
+    }
+}
+
+static void nx_note_result(unsigned id, unsigned status, unsigned x0, unsigned x1, unsigned x2)
+{
+    struct nx_sys_result *last;
+    if (id >= 0x1000 || id == 0x31) return; /* user handles and performance counter */
+    if (!status && id == 0x40) __atomic_add_fetch( &nx_event_opens, 1, __ATOMIC_RELAXED );
+    if (!status && id == 0xba) __atomic_add_fetch( &nx_mutex_opens, 1, __ATOMIC_RELAXED );
+    if (id == 0xbb || id == 0x30) /* NtOpenProcessToken[Ex] */
+    {
+        if (status == 0xc0000022) __atomic_fetch_or( &nx_token_denied_access, x1, __ATOMIC_RELAXED );
+        if (!status && (x1 & 0x20)) __atomic_add_fetch( &nx_adjust_opens, 1, __ATOMIC_RELAXED );
+    }
+    if (id == 0x41) /* NtAdjustPrivilegesToken: STATUS_NOT_ALL_ASSIGNED is informational. */
+    {
+        if (!status) __atomic_add_fetch( &nx_adjust_ok, 1, __ATOMIC_RELAXED );
+        if (status == 0x106) __atomic_add_fetch( &nx_adjust_missing, 1, __ATOMIC_RELAXED );
+    }
+    if ((status >> 30) == 3) nx_count_startup_error( id, status, nx_query_class( id, x0, x1, x2 ) );
+    else if (!status && (id == 0x10 || id == 0x19 || id == 0x21 || id == 0x36))
+    {
+        unsigned cls = nx_query_class( id, x0, x1, x2 );
+        for (unsigned i = 0; i < sizeof(nx_query_successes) / sizeof(nx_query_successes[0]); ++i)
+            if (nx_query_successes[i].id == id && nx_query_successes[i].cls + 1 == cls)
+                __atomic_add_fetch( &nx_query_successes[i].count, 1, __ATOMIC_RELAXED );
+    }
+    if (nx_result_count)
+    {
+        last = &nx_recent[(nx_result_count - 1) % 16];
+        if (last->id == id && last->status == status) { ++last->repeats; return; }
+    }
+    nx_recent[nx_result_count++ % 16] = (struct nx_sys_result){id,status,1};
+}
+
+static void nx_report_results(unsigned exit_code)
+{
+    char line[160];
+    unsigned count = nx_result_count;
+    nx_result_count = 0;
+    for (unsigned i = count > 16 ? count - 16 : 0; i < count; ++i)
+    {
+        struct nx_sys_result r = nx_recent[i % 16];
+        snprintf(line,sizeof(line),"[EXIT-CALL] exit=%08x prior=%u syscall=%x result=%08x count=%u",
+                 exit_code,count-i,r.id,r.status,r.repeats);
+        wine_nx_runtime_trace(line);
+    }
+}
+extern void nx_crash_vm_failure(unsigned int, unsigned int, unsigned int) __attribute__((weak));
+extern int nx_crash_sys_enter(unsigned int, uintptr_t) __attribute__((weak));
+extern void nx_crash_sys_leave(unsigned int, uintptr_t, unsigned int) __attribute__((weak));
+#endif
 void *wine_nx_arm64ec_dispatch_ret;
 
 ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
@@ -624,12 +760,14 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     BOOL trace_syscall = &wine_nx_runtime_verbose && wine_nx_runtime_verbose &&
                          !(table_idx == 1 && func_idx == 1051); /* NtUserGetMessage idle polling */
 
-    if (func_idx >= table->ServiceLimit)
+    if (func_idx >= table->ServiceLimit || !(handler = (ULONG_PTR *)table->ServiceTable[func_idx]))
+    {
+#ifdef __SWITCH2__
+        if (&nx_fex_sampling && __atomic_load_n( &nx_fex_sampling, __ATOMIC_RELAXED ))
+            nx_note_result( syscall_id, STATUS_INVALID_SYSTEM_SERVICE, 0, 0, 0 );
+#endif
         return STATUS_INVALID_SYSTEM_SERVICE;
-
-    handler = (ULONG_PTR *)table->ServiceTable[func_idx];
-    if (!handler)
-        return STATUS_INVALID_SYSTEM_SERVICE;
+    }
     /* winebox64 reads each x86 syscall's stack arguments through this. */
     if ((void *)handler == (void *)NtReadVirtualMemory) trace_syscall = FALSE;
     else if (!(++wine_nx_syscall_sample & 63))
@@ -640,6 +778,45 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 
     arg_bytes = table->ArgumentTable ? table->ArgumentTable[func_idx] : 0;
 
+#ifdef __SWITCH2__
+    if (horizon_name_resume_pending)
+    {
+        char line[128];
+        horizon_name_resume_pending = 0;
+        snprintf( line, sizeof(line), "[GUEST-IMAGE] after thread-name tid=%u syscall=%x",
+                  (unsigned)GetCurrentThreadId(), syscall_id );
+        wine_nx_runtime_trace( line );
+    }
+    if (handler == (ULONG_PTR *)NtTerminateProcess && x1 && (!x0 || x0 == ~(ULONG_PTR)0) &&
+        &nx_fex_sampling && __atomic_load_n(&nx_fex_sampling,__ATOMIC_RELAXED))
+        nx_report_results((unsigned)x1);
+    BOOL sampled = &nx_fex_sampling &&
+                   (__atomic_load_n(&nx_fex_sampling,__ATOMIC_ACQUIRE) ||
+                    handler == (ULONG_PTR *)NtTerminateProcess || handler == (ULONG_PTR *)NtRaiseHardError ||
+                    handler == (ULONG_PTR *)NtRaiseException) &&
+                   (x1 == ThreadWow64Context || (handler != (ULONG_PTR *)NtQueryInformationThread &&
+                                                 handler != (ULONG_PTR *)NtSetInformationThread)) &&
+                   nx_crash_sys_enter && nx_crash_sys_leave &&
+                   nx_crash_sys_enter(syscall_id,(uintptr_t)handler);
+    /* FEX times each translation. Preserve the bounded loader trace for
+     * guest operations even when a worker compiles several blocks in a row. */
+    unsigned int loader_call = handler == (ULONG_PTR *)NtQueryPerformanceCounter ? 0 : wine_nx_loader_calls;
+    if (loader_call)
+    {
+        char line[192];
+        wine_nx_loader_calls--;
+        /* NtUserMessageCall uses x3 for lParam. Log the address for text
+         * buffers only, never the text or arbitrary message payloads. */
+        if (syscall_id == 0x14b5 && (x1 == 0x0c || x1 == 0x0d))
+            snprintf(line,sizeof(line),"[LDRCALL] begin=%u id=%x hwnd=%#lx msg=%#lx buffer=%#lx type=%#lx ansi=%u",
+                     loader_call,syscall_id,(unsigned long)x0,(unsigned long)x1,(unsigned long)x3,
+                     (unsigned long)x5,(unsigned)x6);
+        else snprintf(line,sizeof(line),"[LDRCALL] begin=%u id=%x handler=%p sp=%p a0=%#lx a1=%#lx a2=%#lx",
+                 loader_call,syscall_id,(void *)handler,(void *)stack_args,
+                 (unsigned long)x0,(unsigned long)x1,(unsigned long)x2);
+        wine_nx_runtime_trace(line);
+    }
+#endif
     if (trace_syscall)
     {
         char buf[128];
@@ -696,6 +873,37 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         wine_nx_runtime_trace( buf );
     }
 
+#ifdef __SWITCH2__
+    /* The startup trace expires long before late scene changes. Keep
+     * only numeric VM failures, without accessing any guest arguments. */
+    if ((unsigned)result >> 30 == 3 && nx_crash_vm_failure)
+    {
+        switch (syscall_id)
+        {
+        case 0x18: case 0x6b: /* NtAllocateVirtualMemory[Ex] */
+        case 0x1e:            /* NtFreeVirtualMemory */
+        case 0x28: case 0xb0: /* NtMapViewOfSection[Ex] */
+        case 0x2a: case 0x104: /* NtUnmapViewOfSection[Ex] */
+        case 0x50:            /* NtProtectVirtualMemory */
+            nx_crash_vm_failure( syscall_id, (unsigned)result, HandleToULong( NtCurrentTeb()->ClientId.UniqueThread ) );
+            break;
+        }
+    }
+    if (&nx_fex_sampling && __atomic_load_n(&nx_fex_sampling,__ATOMIC_RELAXED))
+    {
+        if (syscall_id == 0x50) nx_note_protect( (unsigned)result, !!x1, !!x2, !!x4 );
+        nx_note_result(syscall_id,(unsigned)result,x0,x1,x2);
+    }
+    if (sampled) nx_crash_sys_leave(syscall_id,(uintptr_t)handler,(unsigned int)result);
+    if (loader_call)
+    {
+        char line[96];
+        snprintf(line,sizeof(line),"[LDRCALL] end=%u id=%x status=%08x",
+                 loader_call,syscall_id,(unsigned)result);
+        wine_nx_runtime_trace(line);
+    }
+    if (__atomic_load_n( &wine_nx_suspend_probes, __ATOMIC_ACQUIRE )) horizon_suspend_checkpoint();
+#endif
     return result;
 }
 
@@ -822,6 +1030,26 @@ NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int
 {
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
     if (!table) return STATUS_INVALID_PARAMETER;
+#ifdef __SWITCH2__
+    extern void wine_nx_post_pipeline( const char *, unsigned long long, unsigned long long, unsigned int, unsigned long long ) __attribute__((weak));
+    if (wine_nx_post_pipeline)
+    {
+        NTSTATUS status;
+        extern const unixlib_entry_t wine_nx_winevulkan_unix_funcs[] __attribute__((weak));
+        extern int wine_nx_fex_active __attribute__((weak));
+        extern unsigned int nx_crash_vk_enter(unsigned int, uintptr_t) __attribute__((weak));
+        extern void nx_crash_vk_leave(unsigned int, unsigned int, uintptr_t) __attribute__((weak));
+        unsigned int trace = 0;
+        if (table == wine_nx_winevulkan_unix_funcs && &wine_nx_fex_active && wine_nx_fex_active &&
+            nx_crash_vk_enter && nx_crash_vk_leave)
+            trace = nx_crash_vk_enter(index, (uintptr_t)table[index]);
+        wine_nx_post_pipeline( "unix-enter", (ULONG_PTR)table[index], index, 0, (ULONG_PTR)args );
+        status = table[index]( args );
+        if (trace) nx_crash_vk_leave(trace, status, (uintptr_t)table[index]);
+        wine_nx_post_pipeline( "unix-return", (ULONG_PTR)table[index], index, status, (ULONG_PTR)args );
+        return status;
+    }
+#endif
     return table[index]( args );
 }
 
@@ -1344,260 +1572,6 @@ NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
     }
     if (needed_flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
     set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
-    return STATUS_SUCCESS;
-}
-
-
-/***********************************************************************
- *              set_thread_wow64_context
- */
-NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
-{
-    BOOL self = (handle == GetCurrentThread());
-    struct thread_data *data = get_thread_data();
-    USHORT machine;
-    void *frame;
-
-    switch (size)
-    {
-    case sizeof(I386_CONTEXT): machine = IMAGE_FILE_MACHINE_I386; break;
-    case sizeof(ARM_CONTEXT): machine = IMAGE_FILE_MACHINE_ARMNT; break;
-    default: return STATUS_INFO_LENGTH_MISMATCH;
-    }
-
-    if (!self)
-    {
-        NTSTATUS ret = set_thread_context( handle, ctx, &self, machine );
-        if (ret || !self) return ret;
-    }
-
-    if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
-
-    switch (machine)
-    {
-    case IMAGE_FILE_MACHINE_I386:
-    {
-        I386_CONTEXT *wow_frame = frame;
-        const I386_CONTEXT *context = ctx;
-        DWORD flags = context->ContextFlags & ~CONTEXT_i386;
-
-        if (flags & CONTEXT_I386_INTEGER)
-        {
-            wow_frame->Eax = context->Eax;
-            wow_frame->Ebx = context->Ebx;
-            wow_frame->Ecx = context->Ecx;
-            wow_frame->Edx = context->Edx;
-            wow_frame->Esi = context->Esi;
-            wow_frame->Edi = context->Edi;
-        }
-        if (flags & CONTEXT_I386_CONTROL)
-        {
-            WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
-
-            wow_frame->Esp    = context->Esp;
-            wow_frame->Ebp    = context->Ebp;
-            wow_frame->Eip    = context->Eip;
-            wow_frame->EFlags = context->EFlags;
-            wow_frame->SegCs  = context->SegCs;
-            wow_frame->SegSs  = context->SegSs;
-            cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
-        }
-        if (flags & CONTEXT_I386_SEGMENTS)
-        {
-            wow_frame->SegDs = context->SegDs;
-            wow_frame->SegEs = context->SegEs;
-            wow_frame->SegFs = context->SegFs;
-            wow_frame->SegGs = context->SegGs;
-        }
-        if (flags & CONTEXT_I386_DEBUG_REGISTERS)
-        {
-            wow_frame->Dr0 = context->Dr0;
-            wow_frame->Dr1 = context->Dr1;
-            wow_frame->Dr2 = context->Dr2;
-            wow_frame->Dr3 = context->Dr3;
-            wow_frame->Dr6 = context->Dr6;
-            wow_frame->Dr7 = context->Dr7;
-        }
-        if (flags & CONTEXT_I386_EXTENDED_REGISTERS)
-        {
-            memcpy( &wow_frame->ExtendedRegisters, context->ExtendedRegisters, sizeof(context->ExtendedRegisters) );
-        }
-        if (flags & CONTEXT_I386_FLOATING_POINT)
-        {
-            memcpy( &wow_frame->FloatSave, &context->FloatSave, sizeof(context->FloatSave) );
-        }
-        /* FIXME: CONTEXT_I386_XSTATE */
-        break;
-    }
-
-    case IMAGE_FILE_MACHINE_ARMNT:
-    {
-        ARM_CONTEXT *wow_frame = frame;
-        const ARM_CONTEXT *context = ctx;
-        DWORD flags = context->ContextFlags & ~CONTEXT_ARM;
-
-        if (flags & CONTEXT_INTEGER)
-        {
-            wow_frame->R0  = context->R0;
-            wow_frame->R1  = context->R1;
-            wow_frame->R2  = context->R2;
-            wow_frame->R3  = context->R3;
-            wow_frame->R4  = context->R4;
-            wow_frame->R5  = context->R5;
-            wow_frame->R6  = context->R6;
-            wow_frame->R7  = context->R7;
-            wow_frame->R8  = context->R8;
-            wow_frame->R9  = context->R9;
-            wow_frame->R10 = context->R10;
-            wow_frame->R11 = context->R11;
-            wow_frame->R12 = context->R12;
-        }
-        if (flags & CONTEXT_CONTROL)
-        {
-            wow_frame->Sp = context->Sp;
-            wow_frame->Lr = context->Lr;
-            wow_frame->Pc = context->Pc & ~1;
-            wow_frame->Cpsr = context->Cpsr;
-            if (context->Cpsr & 0x20) wow_frame->Pc |= 1; /* thumb */
-        }
-        if (flags & CONTEXT_FLOATING_POINT)
-        {
-            wow_frame->Fpscr = context->Fpscr;
-            memcpy( wow_frame->D, context->D, sizeof(context->D) );
-        }
-        break;
-    }
-
-    }
-    return STATUS_SUCCESS;
-}
-
-
-/***********************************************************************
- *              get_thread_wow64_context
- */
-NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
-{
-    BOOL self = (handle == GetCurrentThread());
-    struct thread_data *data = get_thread_data();
-    USHORT machine;
-    void *frame;
-
-    switch (size)
-    {
-    case sizeof(I386_CONTEXT): machine = IMAGE_FILE_MACHINE_I386; break;
-    case sizeof(ARM_CONTEXT): machine = IMAGE_FILE_MACHINE_ARMNT; break;
-    default: return STATUS_INFO_LENGTH_MISMATCH;
-    }
-
-    if (!self)
-    {
-        NTSTATUS ret = get_thread_context( handle, ctx, &self, machine );
-        if (ret || !self) return ret;
-    }
-
-    if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
-
-    switch (machine)
-    {
-    case IMAGE_FILE_MACHINE_I386:
-    {
-        I386_CONTEXT *wow_frame = frame, *context = ctx;
-        DWORD needed_flags = context->ContextFlags & ~CONTEXT_i386;
-
-        if (needed_flags & CONTEXT_I386_INTEGER)
-        {
-            context->Eax = wow_frame->Eax;
-            context->Ebx = wow_frame->Ebx;
-            context->Ecx = wow_frame->Ecx;
-            context->Edx = wow_frame->Edx;
-            context->Esi = wow_frame->Esi;
-            context->Edi = wow_frame->Edi;
-            context->ContextFlags |= CONTEXT_I386_INTEGER;
-        }
-        if (needed_flags & CONTEXT_I386_CONTROL)
-        {
-            context->Esp    = wow_frame->Esp;
-            context->Ebp    = wow_frame->Ebp;
-            context->Eip    = wow_frame->Eip;
-            context->EFlags = wow_frame->EFlags;
-            context->SegCs  = wow_frame->SegCs;
-            context->SegSs  = wow_frame->SegSs;
-            context->ContextFlags |= CONTEXT_I386_CONTROL;
-        }
-        if (needed_flags & CONTEXT_I386_SEGMENTS)
-        {
-            context->SegDs = wow_frame->SegDs;
-            context->SegEs = wow_frame->SegEs;
-            context->SegFs = wow_frame->SegFs;
-            context->SegGs = wow_frame->SegGs;
-            context->ContextFlags |= CONTEXT_I386_SEGMENTS;
-        }
-        if (needed_flags & CONTEXT_I386_EXTENDED_REGISTERS)
-        {
-            memcpy( context->ExtendedRegisters, &wow_frame->ExtendedRegisters, sizeof(context->ExtendedRegisters) );
-            context->ContextFlags |= CONTEXT_I386_EXTENDED_REGISTERS;
-        }
-        if (needed_flags & CONTEXT_I386_FLOATING_POINT)
-        {
-            memcpy( &context->FloatSave, &wow_frame->FloatSave, sizeof(context->FloatSave) );
-            context->ContextFlags |= CONTEXT_I386_FLOATING_POINT;
-        }
-        if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
-        {
-            context->Dr0 = wow_frame->Dr0;
-            context->Dr1 = wow_frame->Dr1;
-            context->Dr2 = wow_frame->Dr2;
-            context->Dr3 = wow_frame->Dr3;
-            context->Dr6 = wow_frame->Dr6;
-            context->Dr7 = wow_frame->Dr7;
-        }
-        /* FIXME: CONTEXT_I386_XSTATE */
-        set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
-        break;
-    }
-
-    case IMAGE_FILE_MACHINE_ARMNT:
-    {
-        ARM_CONTEXT *wow_frame = frame, *context = ctx;
-        DWORD needed_flags = context->ContextFlags & ~CONTEXT_ARM;
-
-        if (needed_flags & CONTEXT_INTEGER)
-        {
-            context->R0  = wow_frame->R0;
-            context->R1  = wow_frame->R1;
-            context->R2  = wow_frame->R2;
-            context->R3  = wow_frame->R3;
-            context->R4  = wow_frame->R4;
-            context->R5  = wow_frame->R5;
-            context->R6  = wow_frame->R6;
-            context->R7  = wow_frame->R7;
-            context->R8  = wow_frame->R8;
-            context->R9  = wow_frame->R9;
-            context->R10 = wow_frame->R10;
-            context->R11 = wow_frame->R11;
-            context->R12 = wow_frame->R12;
-            context->ContextFlags |= CONTEXT_INTEGER;
-        }
-        if (needed_flags & CONTEXT_CONTROL)
-        {
-            context->Sp   = wow_frame->Sp;
-            context->Lr   = wow_frame->Lr;
-            context->Pc   = wow_frame->Pc;
-            context->Cpsr = wow_frame->Cpsr;
-            context->ContextFlags |= CONTEXT_CONTROL;
-        }
-        if (needed_flags & CONTEXT_FLOATING_POINT)
-        {
-            context->Fpscr = wow_frame->Fpscr;
-            memcpy( context->D, wow_frame->D, sizeof(wow_frame->D) );
-            context->ContextFlags |= CONTEXT_FLOATING_POINT;
-        }
-        set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
-        break;
-    }
-
-    }
     return STATUS_SUCCESS;
 }
 
@@ -2446,6 +2420,8 @@ void syscall_dispatcher_return_slowpath(void)
     raise( SIGUSR2 );
 }
 
+#include "signal_arm64_start.h"
+
 /***********************************************************************
  *           init_syscall_frame
  */
@@ -2454,49 +2430,8 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
     struct thread_data *data = get_thread_data();
     struct syscall_frame *frame = get_syscall_frame( data );
     CONTEXT *ctx, context = { CONTEXT_ALL };
-    I386_CONTEXT *i386_context;
-    ARM_CONTEXT *arm_context;
 
-    context.X0  = (DWORD64)entry;
-    context.X1  = (DWORD64)arg;
-    context.X18 = (DWORD64)teb;
-    context.Sp  = (DWORD64)teb->Tib.StackBase;
-    context.Pc  = (DWORD64)pRtlUserThreadStart;
-
-    if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
-    {
-        XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
-        i386_context->ContextFlags = CONTEXT_I386_ALL;
-        i386_context->Eax = (ULONG_PTR)entry;
-        i386_context->Ebx = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
-        i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
-        i386_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
-        i386_context->SegCs = 0x23;
-        i386_context->SegDs = 0x2b;
-        i386_context->SegEs = 0x2b;
-        i386_context->SegFs = 0x53;
-        i386_context->SegGs = 0x2b;
-        i386_context->SegSs = 0x2b;
-        i386_context->EFlags = 0x202;
-        fpu->ControlWord = 0x27f;
-        fpu->MxCsr = 0x1f80;
-        fpux_to_fpu( &i386_context->FloatSave, fpu );
-    }
-    else if ((arm_context = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT )))
-    {
-        arm_context->ContextFlags = CONTEXT_ARM_ALL;
-        arm_context->R0 = (ULONG_PTR)entry;
-        arm_context->R1 = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
-        arm_context->Sp = get_wow_teb( teb )->Tib.StackBase;
-        arm_context->Pc = pLdrSystemDllInitBlock->pRtlUserThreadStart;
-        if (arm_context->Pc & 1) arm_context->Cpsr |= 0x20; /* thumb mode */
-    }
-
-    if (data->suspend)
-    {
-        context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
-        wait_suspend( &context );
-    }
+    init_arm64_thread_context( data, teb, (void *)entry, arg, data->suspend, &context );
 
     ctx = (CONTEXT *)((ULONG_PTR)context.Sp & ~15) - 1;
     *ctx = context;
@@ -2789,5 +2724,285 @@ __ASM_GLOBAL_POINTER( __ASM_NAME("call_user_mode_callback_user_stack_ptr"),
                       __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") )
 
 #endif /* __SWITCH__ */
+
+/***********************************************************************
+ *              set_thread_wow64_context
+ */
+NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
+{
+    BOOL self = (handle == GetCurrentThread());
+    struct thread_data *data = get_thread_data();
+    USHORT machine;
+    void *frame;
+
+    switch (size)
+    {
+    case sizeof(I386_CONTEXT): machine = IMAGE_FILE_MACHINE_I386; break;
+    case sizeof(ARM_CONTEXT): machine = IMAGE_FILE_MACHINE_ARMNT; break;
+    default: return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+#ifdef __SWITCH__
+    {
+        NTSTATUS status = horizon_validate_wow64_context( machine, ctx );
+        if (status) return status;
+        if ((status = check_thread_context_access( handle, THREAD_SET_CONTEXT, &self ))) return status;
+    }
+#endif
+    if (!self)
+    {
+        NTSTATUS ret = set_thread_context( handle, ctx, &self, machine );
+        if (ret || !self) return ret;
+    }
+
+#ifdef __SWITCH__
+    if (!data || !data->teb || !data->teb->TlsSlots[WOW64_TLS_CPURESERVED]) return STATUS_INVALID_PARAMETER;
+#endif
+    if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
+
+    switch (machine)
+    {
+    case IMAGE_FILE_MACHINE_I386:
+    {
+        I386_CONTEXT *wow_frame = frame;
+        const I386_CONTEXT *context = ctx;
+        DWORD flags = context->ContextFlags & ~CONTEXT_i386;
+
+        if (flags & CONTEXT_I386_INTEGER)
+        {
+            wow_frame->Eax = context->Eax;
+            wow_frame->Ebx = context->Ebx;
+            wow_frame->Ecx = context->Ecx;
+            wow_frame->Edx = context->Edx;
+            wow_frame->Esi = context->Esi;
+            wow_frame->Edi = context->Edi;
+        }
+        if (flags & CONTEXT_I386_CONTROL)
+        {
+            WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+
+            wow_frame->Esp    = context->Esp;
+            wow_frame->Ebp    = context->Ebp;
+            wow_frame->Eip    = context->Eip;
+            wow_frame->EFlags = context->EFlags;
+            wow_frame->SegCs  = context->SegCs;
+            wow_frame->SegSs  = context->SegSs;
+            cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
+        }
+        if (flags & CONTEXT_I386_SEGMENTS)
+        {
+            wow_frame->SegDs = context->SegDs;
+            wow_frame->SegEs = context->SegEs;
+            wow_frame->SegFs = context->SegFs;
+            wow_frame->SegGs = context->SegGs;
+        }
+        if (flags & CONTEXT_I386_DEBUG_REGISTERS)
+        {
+            wow_frame->Dr0 = context->Dr0;
+            wow_frame->Dr1 = context->Dr1;
+            wow_frame->Dr2 = context->Dr2;
+            wow_frame->Dr3 = context->Dr3;
+            wow_frame->Dr6 = context->Dr6;
+            wow_frame->Dr7 = context->Dr7;
+        }
+        if (flags & CONTEXT_I386_EXTENDED_REGISTERS)
+        {
+            memcpy( &wow_frame->ExtendedRegisters, context->ExtendedRegisters, sizeof(context->ExtendedRegisters) );
+        }
+        if (flags & CONTEXT_I386_FLOATING_POINT)
+        {
+            memcpy( &wow_frame->FloatSave, &context->FloatSave, sizeof(context->FloatSave) );
+        }
+#ifdef __SWITCH__
+        horizon_normalize_selectors( wow_frame, flags );
+#endif
+        /* FIXME: CONTEXT_I386_XSTATE */
+        break;
+    }
+
+    case IMAGE_FILE_MACHINE_ARMNT:
+    {
+        ARM_CONTEXT *wow_frame = frame;
+        const ARM_CONTEXT *context = ctx;
+        DWORD flags = context->ContextFlags & ~CONTEXT_ARM;
+
+        if (flags & CONTEXT_INTEGER)
+        {
+            wow_frame->R0  = context->R0;
+            wow_frame->R1  = context->R1;
+            wow_frame->R2  = context->R2;
+            wow_frame->R3  = context->R3;
+            wow_frame->R4  = context->R4;
+            wow_frame->R5  = context->R5;
+            wow_frame->R6  = context->R6;
+            wow_frame->R7  = context->R7;
+            wow_frame->R8  = context->R8;
+            wow_frame->R9  = context->R9;
+            wow_frame->R10 = context->R10;
+            wow_frame->R11 = context->R11;
+            wow_frame->R12 = context->R12;
+        }
+        if (flags & CONTEXT_CONTROL)
+        {
+            wow_frame->Sp = context->Sp;
+            wow_frame->Lr = context->Lr;
+            wow_frame->Pc = context->Pc & ~1;
+            wow_frame->Cpsr = context->Cpsr;
+            if (context->Cpsr & 0x20) wow_frame->Pc |= 1; /* thumb */
+        }
+        if (flags & CONTEXT_FLOATING_POINT)
+        {
+            wow_frame->Fpscr = context->Fpscr;
+            memcpy( wow_frame->D, context->D, sizeof(context->D) );
+        }
+        break;
+    }
+
+    }
+    return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *              get_thread_wow64_context
+ */
+NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
+{
+    BOOL self = (handle == GetCurrentThread());
+    struct thread_data *data = get_thread_data();
+    USHORT machine;
+    void *frame;
+
+    switch (size)
+    {
+    case sizeof(I386_CONTEXT): machine = IMAGE_FILE_MACHINE_I386; break;
+    case sizeof(ARM_CONTEXT): machine = IMAGE_FILE_MACHINE_ARMNT; break;
+    default: return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+#ifdef __SWITCH__
+    {
+        NTSTATUS status = horizon_validate_wow64_context( machine, ctx );
+        if (status) return status;
+        if ((status = check_thread_context_access( handle, THREAD_GET_CONTEXT, &self ))) return status;
+    }
+#endif
+    if (!self)
+    {
+        NTSTATUS ret = get_thread_context( handle, ctx, &self, machine );
+        if (ret || !self) return ret;
+    }
+
+#ifdef __SWITCH__
+    if (!data || !data->teb || !data->teb->TlsSlots[WOW64_TLS_CPURESERVED]) return STATUS_INVALID_PARAMETER;
+#endif
+    if (!(frame = get_cpu_area( data, machine ))) return STATUS_INVALID_PARAMETER;
+
+    switch (machine)
+    {
+    case IMAGE_FILE_MACHINE_I386:
+    {
+        I386_CONTEXT *wow_frame = frame, *context = ctx;
+        DWORD needed_flags = context->ContextFlags & ~CONTEXT_i386;
+
+        if (needed_flags & CONTEXT_I386_INTEGER)
+        {
+            context->Eax = wow_frame->Eax;
+            context->Ebx = wow_frame->Ebx;
+            context->Ecx = wow_frame->Ecx;
+            context->Edx = wow_frame->Edx;
+            context->Esi = wow_frame->Esi;
+            context->Edi = wow_frame->Edi;
+            context->ContextFlags |= CONTEXT_I386_INTEGER;
+        }
+        if (needed_flags & CONTEXT_I386_CONTROL)
+        {
+            context->Esp    = wow_frame->Esp;
+            context->Ebp    = wow_frame->Ebp;
+            context->Eip    = wow_frame->Eip;
+            context->EFlags = wow_frame->EFlags;
+            context->SegCs  = wow_frame->SegCs;
+            context->SegSs  = wow_frame->SegSs;
+            context->ContextFlags |= CONTEXT_I386_CONTROL;
+        }
+        if (needed_flags & CONTEXT_I386_SEGMENTS)
+        {
+            context->SegDs = wow_frame->SegDs;
+            context->SegEs = wow_frame->SegEs;
+            context->SegFs = wow_frame->SegFs;
+            context->SegGs = wow_frame->SegGs;
+            context->ContextFlags |= CONTEXT_I386_SEGMENTS;
+        }
+        if (needed_flags & CONTEXT_I386_EXTENDED_REGISTERS)
+        {
+            memcpy( context->ExtendedRegisters, &wow_frame->ExtendedRegisters, sizeof(context->ExtendedRegisters) );
+            context->ContextFlags |= CONTEXT_I386_EXTENDED_REGISTERS;
+        }
+        if (needed_flags & CONTEXT_I386_FLOATING_POINT)
+        {
+            memcpy( &context->FloatSave, &wow_frame->FloatSave, sizeof(context->FloatSave) );
+            context->ContextFlags |= CONTEXT_I386_FLOATING_POINT;
+        }
+        if (needed_flags & CONTEXT_I386_DEBUG_REGISTERS)
+        {
+            context->Dr0 = wow_frame->Dr0;
+            context->Dr1 = wow_frame->Dr1;
+            context->Dr2 = wow_frame->Dr2;
+            context->Dr3 = wow_frame->Dr3;
+            context->Dr6 = wow_frame->Dr6;
+            context->Dr7 = wow_frame->Dr7;
+        }
+#ifdef __SWITCH__
+        horizon_normalize_selectors( context, needed_flags );
+#endif
+        /* FIXME: CONTEXT_I386_XSTATE */
+        set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
+        break;
+    }
+
+    case IMAGE_FILE_MACHINE_ARMNT:
+    {
+        ARM_CONTEXT *wow_frame = frame, *context = ctx;
+        DWORD needed_flags = context->ContextFlags & ~CONTEXT_ARM;
+
+        if (needed_flags & CONTEXT_INTEGER)
+        {
+            context->R0  = wow_frame->R0;
+            context->R1  = wow_frame->R1;
+            context->R2  = wow_frame->R2;
+            context->R3  = wow_frame->R3;
+            context->R4  = wow_frame->R4;
+            context->R5  = wow_frame->R5;
+            context->R6  = wow_frame->R6;
+            context->R7  = wow_frame->R7;
+            context->R8  = wow_frame->R8;
+            context->R9  = wow_frame->R9;
+            context->R10 = wow_frame->R10;
+            context->R11 = wow_frame->R11;
+            context->R12 = wow_frame->R12;
+            context->ContextFlags |= CONTEXT_INTEGER;
+        }
+        if (needed_flags & CONTEXT_CONTROL)
+        {
+            context->Sp   = wow_frame->Sp;
+            context->Lr   = wow_frame->Lr;
+            context->Pc   = wow_frame->Pc;
+            context->Cpsr = wow_frame->Cpsr;
+            context->ContextFlags |= CONTEXT_CONTROL;
+        }
+        if (needed_flags & CONTEXT_FLOATING_POINT)
+        {
+            context->Fpscr = wow_frame->Fpscr;
+            memcpy( context->D, wow_frame->D, sizeof(wow_frame->D) );
+            context->ContextFlags |= CONTEXT_FLOATING_POINT;
+        }
+        set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
+        break;
+    }
+
+    }
+    return STATUS_SUCCESS;
+}
+
 
 #endif  /* __aarch64__ */

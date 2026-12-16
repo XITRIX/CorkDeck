@@ -3245,7 +3245,10 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
         UNIX_CALL( process_detach, NULL );
         /* fallthrough */
     case DLL_THREAD_DETACH:
-        if ((context = get_current_context())) context->base.current_tid = 0;
+        /* Release the driver's thread binding while its Unix side is alive. */
+        if ((context = get_current_context()) &&
+            (reason == DLL_PROCESS_DETACH || !wglMakeCurrent( NULL, NULL )))
+            context->base.current_tid = 0;
         free( NtCurrentTeb()->glReserved1[WINE_GL_RESERVED_FORMATS_PTR] );
         return TRUE;
     }

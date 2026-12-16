@@ -29,8 +29,10 @@ fixture = r'''
 #include "horizon_win_timers.h"
 #define HORIZON_WM_MOUSEMOVE 0x200
 #define HORIZON_WS_VISIBLE 0x10000000
-struct horizon_obj_locator { unsigned long long id, offset; };
+struct obj_locator { unsigned long long id, offset; };
+typedef struct horizon_queue_shm queue_shm_t;
 struct horizon_queue_shm { unsigned wake_bits, changed_bits, wake_mask, changed_mask; };
+typedef struct horizon_shared_object shared_object_t;
 struct horizon_shared_object { unsigned long long id; struct { struct horizon_queue_shm queue; } shm; };
 struct horizon_server_object { _Atomic int signaled; unsigned wakes; };
 struct horizon_input_message { unsigned tid, msg; struct horizon_input_message *next; };
@@ -44,7 +46,7 @@ static struct horizon_shared_object shared[2];
 static unsigned flushes;
 static unsigned long long clock_ms;
 static unsigned long long horizon_server_timer_clock(void) { return clock_ms; }
-static struct horizon_shared_object *horizon_server_shared_object_locked(struct horizon_obj_locator loc) {
+static struct horizon_shared_object *horizon_server_shared_object_locked(struct obj_locator loc) {
     assert(loc.offset < 2); return &shared[loc.offset];
 }
 static void horizon_server_flush_session_range_locked(unsigned long long offset, size_t size) {

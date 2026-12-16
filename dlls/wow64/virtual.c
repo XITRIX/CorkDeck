@@ -148,7 +148,7 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemory( UINT *args )
     ULONG type = get_ulong( &args );
     ULONG protect = get_ulong( &args );
 
-    void *addr = ULongToPtr( *addr32 );
+    void *addr = nx_guest_ptr( *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
@@ -189,7 +189,7 @@ NTSTATUS WINAPI wow64_NtAllocateVirtualMemoryEx( UINT *args )
     MEM_EXTENDED_PARAMETER32 *params32 = get_ptr( &args );
     ULONG count = get_ulong( &args );
 
-    void *addr = ULongToPtr( *addr32 );
+    void *addr = nx_guest_ptr( *addr32 );
     SIZE_T size = *size32;
     NTSTATUS status;
     MEM_EXTENDED_PARAMETER *params64;
@@ -318,7 +318,7 @@ NTSTATUS WINAPI wow64_NtFreeVirtualMemory( UINT *args )
     ULONG *size32 = get_ptr( &args );
     ULONG type = get_ulong( &args );
 
-    void *addr = ULongToPtr( *addr32 );
+    void *addr = nx_guest_ptr( *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
@@ -553,7 +553,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     ULONG new_prot = get_ulong( &args );
     ULONG *old_prot = get_ptr( &args );
 
-    void *addr = ULongToPtr( *addr32 );
+    void *addr = nx_guest_ptr( *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
     NTSTATUS status;
@@ -577,13 +577,51 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
 }
 
 
+/* A fixed PE32 image can occupy an alias below the host mapping floor.
+ * Split the host's reserved gap at both edges of that alias. A walk via
+ * BaseAddress + RegionSize must visit the guest image and keep advancing
+ * when it later reaches the actual host mapping. */
+static void basic_memory_info_32( MEMORY_BASIC_INFORMATION32 *out, const MEMORY_BASIC_INFORMATION *info,
+                                  ULONG requested, BOOL local )
+{
+    ULONG_PTR base = (ULONG_PTR)info->BaseAddress;
+    ULONG_PTR limit = highest_user_address + 1;
+    ULONG_PTR allocation = (ULONG_PTR)info->AllocationBase;
+
+#ifdef __aarch64__
+    const struct nx_guest_image image = __wine_nx_guest_image_v1;
+    if (local && image.size)
+    {
+        ULONG_PTR end = (ULONG_PTR)image.guest + image.size;
+        if (requested < image.guest)
+            limit = min( limit, image.guest );
+        else if (requested < end)
+        {
+            base = nx_image_guest( image, base );
+            allocation = nx_image_guest( image, allocation );
+            limit = min( limit, end );
+        }
+        else if (info->State == MEM_RESERVE && allocation < end)
+            allocation = end;
+    }
+#endif
+    out->BaseAddress = base;
+    out->AllocationBase = allocation;
+    out->AllocationProtect = info->AllocationProtect;
+    out->RegionSize = min( info->RegionSize, limit - base );
+    out->State = info->State;
+    out->Protect = info->Protect;
+    out->Type = info->Type;
+}
+
 /**********************************************************************
  *           wow64_NtQueryVirtualMemory
  */
 NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
 {
     HANDLE handle = get_handle( &args );
-    void *addr = get_ptr( &args );
+    ULONG requested = get_ulong( &args );
+    void *addr = nx_guest_ptr( requested );
     MEMORY_INFORMATION_CLASS class = get_ulong( &args );
     void *ptr = get_ptr( &args );
     ULONG len = get_ulong( &args );
@@ -591,31 +629,30 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
 
     SIZE_T res_len = 0;
     NTSTATUS status;
+    BOOL local = TRUE;
+
+#ifdef __aarch64__
+    if (__wine_nx_guest_image_v1.size &&
+        (class == MemoryBasicInformation || class == MemoryRegionInformation ||
+         class == MemoryImageInformation || class == MemoryMappedFilenameInformation))
+    {
+        local = RtlIsCurrentProcess( handle );
+        if (!local) addr = ULongToPtr( requested );
+    }
+#endif
 
     switch (class)
     {
     case MemoryBasicInformation:  /* MEMORY_BASIC_INFORMATION */
         if (len < sizeof(MEMORY_BASIC_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;
-        else if ((ULONG_PTR)addr > highest_user_address)
+        else if (requested > highest_user_address)
             status = STATUS_INVALID_PARAMETER;
         else
         {
             MEMORY_BASIC_INFORMATION info;
-            MEMORY_BASIC_INFORMATION32 *info32 = ptr;
-
             if (!(status = NtQueryVirtualMemory( handle, addr, class, &info, sizeof(info), &res_len )))
-            {
-                info32->BaseAddress = PtrToUlong( info.BaseAddress );
-                info32->AllocationBase = PtrToUlong( info.AllocationBase );
-                info32->AllocationProtect = info.AllocationProtect;
-                info32->RegionSize = info.RegionSize;
-                info32->State = info.State;
-                info32->Protect = info.Protect;
-                info32->Type = info.Type;
-                if ((ULONG_PTR)info.BaseAddress + info.RegionSize > highest_user_address)
-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.BaseAddress + 1;
-            }
+                basic_memory_info_32( ptr, &info, requested, local );
         }
         res_len = sizeof(MEMORY_BASIC_INFORMATION32);
         break;
@@ -642,7 +679,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     {
         if (len < sizeof(MEMORY_REGION_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;
-        else if ((ULONG_PTR)addr > highest_user_address)
+        else if (requested > highest_user_address)
             status = STATUS_INVALID_PARAMETER;
         else
         {
@@ -651,15 +688,16 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
 
             if (!(status = NtQueryVirtualMemory( handle, addr, class, &info, sizeof(info), &res_len )))
             {
-                info32->AllocationBase = PtrToUlong( info.AllocationBase );
+                info32->AllocationBase = requested == (ULONG_PTR)addr ? PtrToUlong( info.AllocationBase ) :
+                                                                       nx_guest_addr( info.AllocationBase );
                 info32->AllocationProtect = info.AllocationProtect;
                 info32->RegionType = info.RegionType;
                 info32->RegionSize = info.RegionSize;
                 info32->CommitSize = info.CommitSize;
                 info32->PartitionId = info.PartitionId;
                 info32->NodePreference = info.NodePreference;
-                if ((ULONG_PTR)info.AllocationBase + info.RegionSize > highest_user_address)
-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.AllocationBase + 1;
+                if (info.RegionSize > highest_user_address + 1 - info32->AllocationBase)
+                    info32->RegionSize = highest_user_address + 1 - info32->AllocationBase;
             }
         }
         res_len = sizeof(MEMORY_REGION_INFORMATION32);
@@ -689,7 +727,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     {
         if (len < sizeof(MEMORY_IMAGE_INFORMATION32)) return STATUS_INFO_LENGTH_MISMATCH;
 
-        if ((ULONG_PTR)addr > highest_user_address) status = STATUS_INVALID_PARAMETER;
+        if (requested > highest_user_address) status = STATUS_INVALID_PARAMETER;
         else
         {
             MEMORY_IMAGE_INFORMATION info;
@@ -697,7 +735,8 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
 
             if (!(status = NtQueryVirtualMemory( handle, addr, class, &info, sizeof(info), &res_len )))
             {
-                info32->ImageBase   = PtrToUlong( info.ImageBase );
+                info32->ImageBase   = requested == (ULONG_PTR)addr ? PtrToUlong( info.ImageBase ) :
+                                                                     nx_guest_addr( info.ImageBase );
                 info32->SizeOfImage = info.SizeOfImage;
                 info32->ImageFlags  = info.ImageFlags;
             }
@@ -908,6 +947,19 @@ NTSTATUS WINAPI wow64_NtWow64ReadVirtualMemory64( UINT *args )
 }
 
 
+/* the emulator may have write-protected code it translated from the target pages */
+static NTSTATUS write_virtual_memory( HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *ret_size )
+{
+    BOOL notify = pBTCpuNotifyMemoryWrite && RtlIsCurrentProcess( process );
+    NTSTATUS status;
+
+    if (notify) pBTCpuNotifyMemoryWrite( addr, size, FALSE, 0 );
+    status = NtWriteVirtualMemory( process, addr, buffer, size, ret_size );
+    if (notify) pBTCpuNotifyMemoryWrite( addr, size, TRUE, status );
+    return status;
+}
+
+
 /**********************************************************************
  *           wow64_NtWow64WriteVirtualMemory64
  */
@@ -919,7 +971,7 @@ NTSTATUS WINAPI wow64_NtWow64WriteVirtualMemory64( UINT *args )
     SIZE_T size = get_ulong64( &args );
     SIZE_T *ret_size = get_ptr( &args );
 
-    return NtWriteVirtualMemory( process, addr, buffer, size, ret_size );
+    return write_virtual_memory( process, addr, buffer, size, ret_size );
 }
 
 
@@ -937,7 +989,7 @@ NTSTATUS WINAPI wow64_NtWriteVirtualMemory( UINT *args )
     SIZE_T ret_size;
     NTSTATUS status;
 
-    status = NtWriteVirtualMemory( process, addr, buffer, size, &ret_size );
+    status = write_virtual_memory( process, addr, buffer, size, &ret_size );
     put_size( retlen, ret_size );
     return status;
 }

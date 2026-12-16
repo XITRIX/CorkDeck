@@ -3,11 +3,16 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
 signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
 functions = signal[signal.index('static NTSTATUS check_thread_context_access('):signal.index('extern void wine_nx_call_pe_apc(')]
+functions += signal[signal.index('NTSTATUS set_thread_wow64_context('):signal.rindex('#endif  /* __aarch64__ */')]
+private = (root / 'dlls/ntdll/unix/unix_private.h').read_text()
+start = private.index('static inline void set_context_exception_reporting_flags(')
+functions = private[start:private.index('\n}', start)+2] + '\n' + functions
 wow_start = signal.index('void *get_wow_context( CONTEXT *context )')
 wow_context = signal[wow_start:signal.index('\n}\n', wow_start) + 3]
 syscall = (root / 'dlls/wow64/syscall.c').read_text()
@@ -39,13 +44,14 @@ static unsigned remote_gets, remote_sets;
 static NTSTATUS remote_error;
 static unsigned queries, comparisons;
 static NTSTATUS query_error;
-struct thread_data {};
-static struct thread_data thread_data;
+#define __SWITCH__
+struct thread_data { TEB *teb; };
+static struct thread_data thread_data = { &teb };
 static struct { USHORT Machine; } main_image_info = {IMAGE_FILE_MACHINE_I386};
 static struct thread_data *get_thread_data(void) { return &thread_data; }
 static void *get_cpu_area(struct thread_data *data, USHORT machine) {
     assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386);
-    return &saved;
+    return cpu.Machine == machine ? &saved : NULL;
 }
 NTSTATUS WINAPI NtCompareObjects(HANDLE first, HANDLE second) {
     assert(second == GetCurrentThread());
@@ -70,13 +76,13 @@ static NTSTATUS get_thread_context(HANDLE handle, void *ctx, BOOL *self, USHORT 
     assert(handle == (HANDLE)16 && machine == IMAGE_FILE_MACHINE_I386);
     *self = FALSE; remote_gets++;
     if (remote_error) return remote_error;
-    return horizon_transfer_i386_context(&cpu, &remote_saved, ctx, FALSE);
+    *(I386_CONTEXT *)ctx = remote_saved; return STATUS_SUCCESS;
 }
 static NTSTATUS set_thread_context(HANDLE handle, const void *ctx, BOOL *self, USHORT machine) {
     assert(handle == (HANDLE)16 && machine == IMAGE_FILE_MACHINE_I386);
     *self = FALSE; remote_sets++;
     if (remote_error) return remote_error;
-    return horizon_transfer_i386_context(&cpu, &remote_saved, (I386_CONTEXT *)ctx, TRUE);
+    remote_saved = *(const I386_CONTEXT *)ctx; return STATUS_SUCCESS;
 }
 '''
 init_fixture = r'''
@@ -101,13 +107,59 @@ static NTSTATUS pBTCpuSetContext(HANDLE thread, HANDLE process, void *unknown, v
     return set_thread_wow64_context((HANDLE)4, ctx, sizeof(I386_CONTEXT));
 }
 #define ERR(...) ((void)0)
+#include "test_low_memory.h"
 '''
 tests = r'''
+static void test_context(void)
+{
+    I386_CONTEXT context = {0}, before;
+    saved.Eip = 0x112233;
+    saved.SegFs = 0x53;
+    saved.ExtendedRegisters[0] = 0xa5;
+    context.ContextFlags = CONTEXT_I386_INTEGER;
+    context.Eax = 42; context.Eip = 0xdeadbeef;
+    assert( !set_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( saved.Eax == 42 && saved.Eip == 0x112233 && !cpu.Flags );
+    context.ContextFlags = CONTEXT_I386_CONTROL;
+    context.Eip = 0x1234; context.Esp = 0x5678;
+    assert( !set_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( saved.Eip == 0x1234 && saved.Esp == 0x5678 && saved.Eax == 42 );
+    assert( cpu.Flags & WOW64_CPURESERVED_FLAG_RESET_STATE );
+    memset( &context, 0, sizeof(context) );
+    context.ContextFlags = CONTEXT_I386_EXTENDED_REGISTERS | CONTEXT_I386_SEGMENTS;
+    assert( !get_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( context.SegFs == 0x53 && context.ExtendedRegisters[0] == 0xa5 && !context.Eip );
+    /* x86 RtlCaptureContext writes selectors with 16-bit moves into a stack
+     * CONTEXT: stale upper bits must not reach the saved state. */
+    memset( &context, 0xcc, sizeof(context) );
+    context.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_I386_SEGMENTS;
+    context.SegCs = 0xdead0023; context.SegSs = 0xbeef002b; context.SegDs = 0x1234002b;
+    context.SegEs = 0xffff002b; context.SegFs = 0x00010053; context.SegGs = 0x8000002b;
+    assert( !set_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( saved.SegCs == 0x23 && saved.SegSs == 0x2b && saved.SegDs == 0x2b );
+    assert( saved.SegEs == 0x2b && saved.SegFs == 0x53 && saved.SegGs == 0x2b );
+    before = saved; context.ContextFlags = CONTEXT_I386_XSTATE;
+    assert( set_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) == STATUS_NOT_SUPPORTED );
+    assert( !memcmp( &before, &saved, sizeof(saved) ) );
+    context.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_EXCEPTION_REQUEST | CONTEXT_EXCEPTION_ACTIVE;
+    assert( !get_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( (context.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE))
+            == (CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE) );
+    context.ContextFlags = CONTEXT_I386_CONTROL | CONTEXT_EXCEPTION_REPORTING | CONTEXT_SERVICE_ACTIVE;
+    assert( !get_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) );
+    assert( context.ContextFlags == CONTEXT_I386_CONTROL );
+    cpu.Machine = IMAGE_FILE_MACHINE_ARMNT;
+    assert( set_thread_wow64_context( GetCurrentThread(), &context, sizeof(context) ) == STATUS_INVALID_PARAMETER );
+    cpu.Machine = IMAGE_FILE_MACHINE_I386;
+    cpu.Flags = 0;
+    memset( &saved, 0, sizeof(saved) );
+}
 int main(void) {
     I386_CONTEXT ctx = {0}, before;
     void *stack;
     unsigned count;
     teb.TlsSlots[WOW64_TLS_CPURESERVED] = &cpu;
+    test_context();
     assert(get_wow_context(NULL) == &saved);
     saved.ContextFlags = ctx.ContextFlags = CONTEXT_I386_FULL;
     saved.Esp = 0x1700000; saved.Eip = 0x110000; saved.Eax = 0x12345678;
@@ -161,9 +213,13 @@ int main(void) {
     assert(thread_init() == STATUS_BAD_INITIAL_STACK && !set_calls);
     saved.Esp = sizeof(I386_CONTEXT);
     assert(thread_init() == STATUS_BAD_INITIAL_STACK && !set_calls);
+#ifdef __APPLE__
+    stack = test_low_memory;
+#else
     stack = mmap((void *)0x17000000, 65536, PROT_READ | PROT_WRITE,
                  MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
     assert(stack == (void *)0x17000000);
+#endif
     saved.Esp = PtrToUlong((char *)stack + 65536);
     before = saved;
     init_block.pLdrInitializeThunk = 0x210000;
@@ -171,6 +227,7 @@ int main(void) {
     assert(saved.Eip == init_block.pLdrInitializeThunk);
     assert(saved.Esp == before.Esp - sizeof(I386_CONTEXT) - 5 * sizeof(ULONG));
     assert(*(ULONG *)ULongToPtr(saved.Esp) == 0xdeadbabe);
+    assert(((ULONG *)ULongToPtr(saved.Esp))[1] == before.Esp - sizeof(I386_CONTEXT));
     assert(!memcmp((I386_CONTEXT *)ULongToPtr(before.Esp) - 1, &before, sizeof(before)));
     assert(cpu.Flags & WOW64_CPURESERVED_FLAG_RESET_STATE);
     assert(teb32.WOW32Reserved == 0x110000 && teb.TlsSlots[WOW64_TLS_WOW64INFO] == wow64info);
@@ -178,7 +235,9 @@ int main(void) {
     set_error = STATUS_ACCESS_DENIED;
     assert(thread_init() == set_error && set_calls == 2);
     assert(!memcmp(&before, &saved, sizeof(saved)));
+#ifndef __APPLE__
     munmap(stack, 65536);
+#endif
     current_machine = IMAGE_FILE_MACHINE_ARMNT;
     get_error = STATUS_NOT_IMPLEMENTED;
     assert(thread_init() == get_error);
@@ -193,8 +252,9 @@ with tempfile.TemporaryDirectory(prefix='wow64-context-') as directory:
     file.write_text(fixture + wow_context + functions + init_fixture + init + tests)
     subprocess.run([os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang'), '-std=gnu11',
                     '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
-                    '-fsanitize=address,undefined', '-no-pie', '-D__WINESRC__', '-D_WIN64',
+                    '-fsanitize=address,undefined', *([] if sys.platform == 'darwin' else ['-no-pie']),
+                    '-D__WINESRC__', '-D_WIN64',
                     '-I' + str(root / 'include'), '-I' + str(root / 'dlls/ntdll/unix'),
-                    '-I' + str(root / 'dlls/wow64'),
+                    '-I' + str(root / 'dlls/wow64'), '-I' + str(root / 'horizon-wine/tests'),
                     str(file), '-o', str(build / 'context')], check=True)
     subprocess.run([str(build / 'context')], check=True)

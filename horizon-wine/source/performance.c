@@ -3,6 +3,17 @@
  * writes or blocking locks in instrumented calls. Native callers are NOT x86 PCs.
  */
 #include "performance.h"
+#ifdef __SWITCH2__
+#include "game_trace.h"
+struct game_trace nx_game;
+__thread int nx_game_owner;
+__thread uint64_t nx_last_guest;
+__thread unsigned nx_last_tid;
+#ifndef WINE_NX_BOX64_DYNAREC
+#include "wait_trace.h"
+void nx_wait_submit(const struct nx_wait_edge *edge) { (void)edge; }
+#endif
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -15,12 +26,19 @@
 #define SLOTS 96
 struct bucket { unsigned kind, tid, guest; uintptr_t caller; uint64_t n, ns, max, slow, errors, cpu_n, cpu_ns; };
 static struct bucket buckets[SLOTS];
+/* Pipeline calls on compiler threads can fall outside the eight largest
+ * per-thread buckets. Collect all completed calls separately, even across
+ * the rotating 60-second window. Caller holds the collector mutex. */
+struct pipeline_stats { unsigned long long gfx, compute, with_cache, required, slow, ns, cpu_ns, max; };
+static struct pipeline_stats pipelines;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t generation, deadline, started, window_started, dropped;
 static __thread unsigned samples[NX_PERF_KINDS];
 static const char *names[NX_PERF_KINDS] = {"qpc", "nt-wait", "nt-delay", "vk-present",
     "vk-submit", "vk-fence", "vk-acquire", "vk-pipeline"};
-#ifdef __SWITCH__
+/* Switch 2's SD flusher must never wait for optional clock services.
+ * In particular, looking up hoc:clk can block when it is absent. */
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
 #ifndef static_assert   /* libnx's service calls with buffers use it */
 #define static_assert _Static_assert
 #endif
@@ -107,6 +125,42 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 #endif
 }
+/* Completed NT waits include the server round trip, scheduling and sleep.
+ * A thread owns its slot for process lifetime. Never merge colliding IDs. */
+struct wait_total { unsigned tid; uint64_t calls[2], ns[2]; };
+static struct wait_total wait_totals[512];
+
+uint64_t wine_nx_wait_stamp(void)
+{
+    return __atomic_load_n(&deadline, __ATOMIC_RELAXED) ? now_ns() : 0;
+}
+
+void wine_nx_wait_record(unsigned tid, uint64_t stamp, int single)
+{
+    struct wait_total *w = &wait_totals[(tid >> 2) % 512];
+    unsigned owner;
+    uint64_t elapsed;
+    if (!stamp || !tid) return;
+    elapsed = now_ns() - stamp;
+    owner = __atomic_load_n(&w->tid, __ATOMIC_RELAXED);
+    if (!owner) {
+        if (!__atomic_compare_exchange_n(&w->tid, &owner, tid, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    } else if (owner != tid) return;
+    __atomic_add_fetch(&w->ns[!!single], elapsed, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&w->calls[!!single], 1, __ATOMIC_RELAXED);
+}
+
+int wine_nx_wait_totals(unsigned tid, char *out, size_t capacity)
+{
+    struct wait_total *w = &wait_totals[(tid >> 2) % 512];
+    if (!tid || __atomic_load_n(&w->tid, __ATOMIC_RELAXED) != tid) return 0;
+    return snprintf(out, capacity, "[NT-WAITS] total tid=%u single=%llu single_us=%llu multi=%llu multi_us=%llu",
+        tid, (unsigned long long)__atomic_load_n(&w->calls[1], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&w->ns[1], __ATOMIC_RELAXED) / 1000,
+        (unsigned long long)__atomic_load_n(&w->calls[0], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&w->ns[0], __ATOMIC_RELAXED) / 1000);
+}
+
 static int thread_cpu_ns(uint64_t *out)
 {
 #ifdef __SWITCH__
@@ -131,11 +185,26 @@ struct fps_second { uint32_t frames, max_us, ge33, ge50, ge100; };
 static pthread_mutex_t fps_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct fps_second fps_ring[FPS_SECONDS], fps_now;
 static uint64_t fps_second_start, fps_last, fps_completed;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+#include "frame_stalls.h"
+void nx_game_poll(void)
+{
+    u64 ticks;
+    if (!__atomic_load_n(&deadline, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&nx_game.tid, __ATOMIC_RELAXED)) return;
+    Result rc = svcGetInfo(&ticks, InfoType_ThreadTickCount, nx_game.handle, UINT64_MAX);
+    game_record(now_ns(), R_SUCCEEDED(rc) ? armTicksToNs(ticks) : 0);
+}
+#endif
 static void fps_reset(void)
 {
     pthread_mutex_lock(&fps_mutex);
     memset(fps_ring, 0, sizeof(fps_ring)); memset(&fps_now, 0, sizeof(fps_now));
     fps_second_start = fps_last = fps_completed = 0;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    previous_frame = (struct stall){0};
+    stall_count = 0;
+#endif
     pthread_mutex_unlock(&fps_mutex);
 }
 void wine_nx_perf_frame(void)
@@ -157,6 +226,9 @@ void wine_nx_perf_frame(void)
         memset(&fps_now, 0, sizeof(fps_now));
     }
     gap = now - fps_last; fps_last = now;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    stall_capture(fps_completed, gap, now);
+#endif
     fps_now.frames++;
     if (gap / 1000 > fps_now.max_us) fps_now.max_us = gap / 1000 > UINT32_MAX ? UINT32_MAX : (uint32_t)(gap / 1000);
     if (gap >= 33334000) fps_now.ge33++;
@@ -215,6 +287,15 @@ void wine_nx_perf_end(struct nx_perf_token t, unsigned kind, unsigned tid,
     cpu_valid = t.cpu_valid && thread_cpu_ns(&cpu_end) && cpu_end >= t.cpu_start_ns;
     if (pthread_mutex_trylock(&mutex)) { __atomic_add_fetch(&dropped, 1, __ATOMIC_RELAXED); return; }
     if (t.generation != generation) { pthread_mutex_unlock(&mutex); return; }
+    if (kind == NX_PERF_PIPELINE) {
+        if (t.compute) pipelines.compute++; else pipelines.gfx++;
+        pipelines.with_cache += !!t.has_cache;
+        pipelines.required += !!t.compile_required;
+        pipelines.slow += elapsed >= 5000000;
+        pipelines.ns += elapsed;
+        if (cpu_valid) pipelines.cpu_ns += cpu_end - t.cpu_start_ns;
+        if (elapsed > pipelines.max) pipelines.max = elapsed;
+    }
     for (i = 0; i < SLOTS; i++) {
         b = &buckets[i];
         if (!b->n && empty == SLOTS) empty = i;
@@ -238,6 +319,7 @@ void wine_nx_perf_start(unsigned seconds)
     pthread_mutex_lock(&mutex);
     __atomic_store_n(&deadline, 0, __ATOMIC_RELEASE);
     memset(buckets, 0, sizeof(buckets));
+    memset(&pipelines, 0, sizeof(pipelines));
     __atomic_store_n(&dropped, 0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&generation, 1, __ATOMIC_RELEASE);
     started = now_ns();
@@ -306,6 +388,16 @@ int wine_nx_perf_control(const char *action, char *out, size_t capacity)
     else if (strcmp(action, "read")) return EINVAL;
     return wine_nx_perf_read(out, capacity);
 }
+int wine_nx_pipeline_report(char *out, size_t capacity)
+{
+    struct pipeline_stats p;
+    if (pthread_mutex_trylock(&mutex)) return 0;
+    p = pipelines;
+    memset(&pipelines, 0, sizeof(pipelines));
+    pthread_mutex_unlock(&mutex);
+    return snprintf(out, capacity, "[VK-PIPELINES] interval gfx=%llu compute=%llu with_cache=%llu required=%llu ge5ms=%llu wall_us=%llu cpu_us=%llu max_us=%llu",
+        p.gfx, p.compute, p.with_cache, p.required, p.slow, p.ns/1000, p.cpu_ns/1000, p.max/1000);
+}
 void wine_nx_perf_report(void)
 {
     char out[2048], *line, *next;
@@ -314,12 +406,16 @@ void wine_nx_perf_report(void)
     uint64_t end = __atomic_load_n(&deadline, __ATOMIC_ACQUIRE);
     extern void wine_nx_runtime_trace(const char *) __attribute__((weak));
     if (!gen || finished_generation == gen || !wine_nx_runtime_trace) return;
+#if defined(__SWITCH2__) && defined(WINE_NX_BOX64_DYNAREC)
+    stall_report(wine_nx_runtime_trace);
+#endif
+    if (wine_nx_pipeline_report(out, sizeof(out)) > 0) wine_nx_runtime_trace(out);
     if (wine_nx_perf_read(out, sizeof(out))) return;
     for (line = out; *line; line = next) {
         next = strchr(line, '\n'); if (!next) break;
         *next++ = 0; wine_nx_runtime_trace(line);
     }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
     if (end && now_ns() < end) report_clocks();
 #endif
     if (!end || now_ns() >= end) finished_generation = gen;

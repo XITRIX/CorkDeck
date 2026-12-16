@@ -22,13 +22,31 @@ int main(void)
         else main_count++;
     }
     assert( main_count == 7 && advanced_count == 12 );
+    option = nx_fex_options + NX_FEX_DYNAMIC_L1;
+#ifdef __SWITCH2__
+    assert( !strcmp( nx_fex_option_default( option ), "0" ) );
+#else
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+#endif
     option = nx_fex_options + NX_FEX_TSO;
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );
     assert( nx_fex_option_choice( option, "1" ) == 1 );
     assert( nx_fex_option_choice( option, "enabled" ) < 0 );
     option = nx_fex_options + NX_FEX_SMC;
+#ifdef __SWITCH2__
+    assert( !strcmp( nx_fex_option_default( option ), "auto" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, NULL, 1 ), "mtrack" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, "auto", 1 ), "mtrack" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, "invalid", 1 ), "mtrack" ) );
+#else
     assert( !strcmp( nx_fex_option_default( option ), "none" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, NULL, 1 ), "none" ) );
+#endif
+    assert( !strcmp( nx_fex_runtime_value( option, NULL, 0 ), "none" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, "none", 1 ), "none" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, "MTRACK", 0 ), "mtrack" ) );
+    assert( !strcmp( nx_fex_runtime_value( option, "FULL", 1 ), "full" ) );
     assert( nx_fex_option_choice( option, "MTRACK" ) == 1 );
     assert( nx_fex_option_choice( option, "invalid" ) < 0 );
     option = nx_fex_options + NX_FEX_X87_REDUCED;

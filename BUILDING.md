@@ -1,3 +1,28 @@
+# Switch 2 kaiHEN
+
+Install devkitPro with the [ounce-devkit](https://github.com/ouncebrew/ounce-devkit),
+CMake, Ninja, Python 3, make and Bison. The runtime also uses the Switch portlibs
+for SDL2, SDL2_ttf, FreeType, HarfBuzz, PNG, libjpeg-turbo, curl, mbedTLS,
+minizip, zstd, wslay and liblzma. A local portlibs prefix for wslay and liblzma
+can be supplied with `CORKDECK_PORTLIBS_EXTRA`.
+
+```sh
+sh build.sh --switch2 --jobs 8
+```
+
+The build produces `horizon-wine/build-switch2/wine-nx-runtime.nro` and
+`CorkDeck-<version>-Switch2-kaiHEN.zip` in the same folder. Merge the archive's
+`switch` directory into the SD card, then start `wine-nx-runtime.nro` from
+HBMenu. Install Wine's Windows components from Maintenance > Windows components.
+The kaiHEN package omits Atmosphère boot payloads and HOME Menu forwarders.
+Launching CorkDeck and running Windows games still require hardware validation.
+
+To build the experimental kaiHEN guest memory backend, set
+`WINE_NX_KAIHEN_VM=ON` when running `build.sh --switch2`. It checks kaiHEN image
+mapping at the Windows shared-data address before enabling Windows launch.
+It can change data permissions on part of an image. Releasing an image or
+changing whether its pages are executable currently requires the whole image.
+
 # Building the unchanged baseline
 
 Baseline revision: `91107d45eb3204ff80d3637bfa37cefd021a3a1c`.

@@ -111,6 +111,8 @@ static DWORD WINAPI monitor_thread_proc( void *param )
         .lpfnWndProc = devnotify_wndproc,
     };
     HANDLE start_event = param;
+    BOOL native;
+    DWORD wait;
     HDEVNOTIFY devnotify;
     HMODULE module;
     HWND hwnd;
@@ -119,6 +121,8 @@ static DWORD WINAPI monitor_thread_proc( void *param )
     SetThreadDescription( GetCurrentThread(), L"wine_wginput_worker" );
 
     GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (void *)windows_gaming_input, &module );
+    native = provider_nx_init();
+    if (native) provider_nx_refresh();
     RegisterClassExW( &wndclass );
     hwnd = CreateWindowExW( 0, wndclass.lpszClassName, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL );
     devnotify = RegisterDeviceNotificationW( hwnd, &filter, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES );
@@ -132,7 +136,9 @@ static DWORD WINAPI monitor_thread_proc( void *param )
             TranslateMessage( &msg );
             DispatchMessageW( &msg );
         }
-    } while (!MsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, MWMO_ALERTABLE ));
+        wait = MsgWaitForMultipleObjectsEx( 0, NULL, native ? 500 : INFINITE, QS_ALLINPUT, MWMO_ALERTABLE );
+        if (native && wait == WAIT_TIMEOUT) provider_nx_refresh();
+    } while (wait == WAIT_OBJECT_0 || (native && (wait == WAIT_TIMEOUT || wait == WAIT_IO_COMPLETION)));
 
     UnregisterDeviceNotification( devnotify );
     DestroyWindow( hwnd );

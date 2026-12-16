@@ -382,7 +382,9 @@ static unsigned int errno_from_unix( int err )
         case EPROTOTYPE:        return WSAEPROTOTYPE;
         case ENOPROTOOPT:       return WSAENOPROTOOPT;
         case EPROTONOSUPPORT:   return WSAEPROTONOSUPPORT;
+#ifdef ESOCKTNOSUPPORT
         case ESOCKTNOSUPPORT:   return WSAESOCKTNOSUPPORT;
+#endif
         case EOPNOTSUPP:        return WSAEOPNOTSUPP;
         case EPFNOSUPPORT:      return WSAEPFNOSUPPORT;
         case EAFNOSUPPORT:      return WSAEAFNOSUPPORT;
@@ -397,7 +399,9 @@ static unsigned int errno_from_unix( int err )
         case ENOBUFS:           return WSAENOBUFS;
         case EISCONN:           return WSAEISCONN;
         case ENOTCONN:          return WSAENOTCONN;
+#ifdef ESHUTDOWN
         case ESHUTDOWN:         return WSAESHUTDOWN;
+#endif
         case ETOOMANYREFS:      return WSAETOOMANYREFS;
         case ETIMEDOUT:         return WSAETIMEDOUT;
         case ECONNREFUSED:      return WSAECONNREFUSED;
@@ -477,6 +481,15 @@ static int addrinfo_err_from_unix( int err )
     }
 }
 
+#ifdef WINE_NX_WS2
+#include "../../horizon-wine/source/ws2_32_resolver.h"
+/* Align both the sockaddr following a variable-length name and the next
+ * record following a 28-byte IPv6 address on ARM. */
+#define RECORD_SPACE(n,type) (((n) + sizeof(type) - 1) & ~(sizeof(type) - 1))
+#else
+#define RECORD_SPACE(n,type) (n)
+#endif
+
 union unix_sockaddr
 {
     struct sockaddr addr;
@@ -494,7 +507,7 @@ union unix_sockaddr
  * given a short buffer */
 static int sockaddr_from_unix( const union unix_sockaddr *uaddr, struct WS_sockaddr *wsaddr, socklen_t wsaddrlen )
 {
-    memset( wsaddr, 0, wsaddrlen );
+    if (wsaddrlen) memset( wsaddr, 0, wsaddrlen );
 
     switch (uaddr->addr.sa_family)
     {
@@ -758,8 +771,8 @@ static NTSTATUS unix_getaddrinfo( void *args )
     {
         needed_size += sizeof(struct WS_addrinfo);
         if (src->ai_canonname)
-            needed_size += strlen( src->ai_canonname ) + 1;
-        needed_size += sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, NULL, 0 );
+            needed_size += RECORD_SPACE( strlen( src->ai_canonname ) + 1, void * );
+        needed_size += RECORD_SPACE( sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, NULL, 0 ), void * );
     }
 
     if (*params->size < needed_size)
@@ -795,14 +808,14 @@ static NTSTATUS unix_getaddrinfo( void *args )
 
             dst->ai_canonname = next;
             memcpy( dst->ai_canonname, src->ai_canonname, len );
-            next = dst->ai_canonname + len;
+            next = dst->ai_canonname + RECORD_SPACE( len, void * );
         }
 
         dst->ai_addrlen = sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, NULL, 0 );
         dst->ai_addr = next;
         sockaddr_from_unix( (const union unix_sockaddr *)src->ai_addr, dst->ai_addr, dst->ai_addrlen );
         dst->ai_next = NULL;
-        next = (char *)dst->ai_addr + dst->ai_addrlen;
+        next = (char *)dst->ai_addr + RECORD_SPACE( dst->ai_addrlen, void * );
 
         if (dst == params->info || !addrinfo_in_list( params->info, dst ))
         {
@@ -1023,6 +1036,16 @@ static NTSTATUS unix_gethostbyname( void *args )
 
     pthread_mutex_lock( &host_mutex );
 
+#ifdef WINE_NX_WS2
+    struct hostent result;
+    struct addrinfo *owner;
+    if ((ret = nx_lookup_host( params->name, &result, &owner )))
+    {
+        pthread_mutex_unlock( &host_mutex );
+        return ret;
+    }
+    unix_host = &result;
+#else
     if (!(unix_host = gethostbyname( params->name )))
     {
         ret = (h_errno < 0 ? errno_from_unix( errno ) : host_errno_from_unix( h_errno ));
@@ -1030,9 +1053,17 @@ static NTSTATUS unix_gethostbyname( void *args )
         return ret;
     }
 
+#endif
     sort_addrs_hashed( unix_host );
     ret = hostent_from_unix( unix_host, params->host, params->size );
 
+#ifdef WINE_NX_WS2
+    if (owner)
+    {
+        free( result.h_addr_list );
+        nx_freeaddrinfo( owner );
+    }
+#endif
     pthread_mutex_unlock( &host_mutex );
     return ret;
 }
@@ -1043,9 +1074,15 @@ static NTSTATUS unix_gethostname( void *args )
 {
     struct gethostname_params *params = args;
 
+#ifdef WINE_NX_WS2
+    if (params->size < sizeof(local_hostname)) return ERROR_INSUFFICIENT_BUFFER;
+    memcpy( params->name, local_hostname, sizeof(local_hostname) );
+    return 0;
+#else
     if (!gethostname( params->name, params->size ))
         return 0;
     return errno_from_unix( errno );
+#endif
 }
 
 
@@ -1109,8 +1146,8 @@ static NTSTATUS put_addrinfo32( const struct WS_addrinfo *info, struct WS_addrin
     for (src = info; src != NULL; src = src->ai_next)
     {
         needed_size += sizeof(struct WS_addrinfo32);
-        if (src->ai_canonname) needed_size += strlen( src->ai_canonname ) + 1;
-        needed_size += src->ai_addrlen;
+        if (src->ai_canonname) needed_size += RECORD_SPACE( strlen( src->ai_canonname ) + 1, PTR32 );
+        needed_size += RECORD_SPACE( src->ai_addrlen, PTR32 );
     }
 
     if (*size < needed_size)
@@ -1133,12 +1170,12 @@ static NTSTATUS put_addrinfo32( const struct WS_addrinfo *info, struct WS_addrin
         {
             dst->ai_canonname = PtrToUlong( next );
             strcpy( next, src->ai_canonname );
-            next += strlen(next) + 1;
+            next += RECORD_SPACE( strlen(next) + 1, PTR32 );
         }
         dst->ai_addrlen = src->ai_addrlen;
         dst->ai_addr = PtrToUlong(next);
         memcpy( next, src->ai_addr, dst->ai_addrlen );
-        next += dst->ai_addrlen;
+        next += RECORD_SPACE( dst->ai_addrlen, PTR32 );
         if (prev) prev->ai_next = PtrToUlong(dst);
         prev = dst;
         dst = (struct WS_addrinfo32 *)next;
@@ -1239,7 +1276,7 @@ static NTSTATUS wow64_unix_getaddrinfo( void *args )
 
     if (!(params.info = malloc( *params.size ))) return WSAENOBUFS;
     status = unix_getaddrinfo( &params );
-    if (!status) put_addrinfo32( params.info, ULongToPtr(params32->info), ULongToPtr(params32->size) );
+    if (!status) status = put_addrinfo32( params.info, ULongToPtr(params32->info), ULongToPtr(params32->size) );
     free( params.info );
     return status;
 }
@@ -1311,8 +1348,7 @@ static NTSTATUS wow64_unix_gethostname( void *args )
 
     struct gethostname_params params = { ULongToPtr(params32->name), params32->size };
 
-    if (!unix_gethostname( &params )) return 0;
-    return errno_from_unix( errno );
+    return unix_gethostname( &params );
 }
 
 

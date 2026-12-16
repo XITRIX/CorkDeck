@@ -4,10 +4,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 from horizon_sync_fixture import legacy_sync_support
+from wine_protocol import declarations, wire_struct
 source = (Path(__file__).resolve().parents[2] / 'dlls/ntdll/unix/horizon.c').read_text()
 def extract(start, end):
     return source[source.index(start):source.index(end, source.index(start))]
-fixture = r'''
+fixture = declarations() + wire_struct('select_request') + wire_struct('select_reply') + r'''
 #define HORIZON_STANDALONE_SYNTAX
 #include <assert.h>
 #include <errno.h>
@@ -16,7 +17,9 @@ fixture = r'''
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+volatile int wine_nx_quit_requested;
 #define HORIZON_STATUS_SUCCESS 0
+#define HORIZON_STATUS_INVALID_HANDLE 0xc0000008u
 #define HORIZON_STATUS_TIMEOUT 0x102
 #define HORIZON_STATUS_INVALID_PARAMETER 0xc000000du
 #define HORIZON_STATUS_ABANDONED_WAIT_0 0x80u
@@ -34,10 +37,7 @@ fixture = r'''
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 struct horizon_server_object { struct { unsigned tid; } thread; };
 struct horizon_server_connection { int reply_fd; unsigned tid; struct horizon_server_object *thread; void *direct_reply; };
-struct horizon_select_request { struct { unsigned reply_size; } header; int flags; long long timeout;
-                                unsigned size; unsigned prev_apc; };
-struct horizon_select_reply { struct { unsigned error, reply_size; } header; unsigned apc_handle; unsigned signaled; };
-struct horizon_select_wait_op { int op; unsigned handles[4]; };
+
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned states[4], consumed[4], abandoned[4];
@@ -59,9 +59,9 @@ static void horizon_server_quit_check_locked(void) {}
 /* A socket operation ready for the thread comes back as a system APC, and its
  * result with the next select (check_horizon_async_sockets.py runs both). */
 static unsigned async_ready_on, async_given, results_taken, signal_and_wait;
-static void horizon_server_async_result_locked(const struct horizon_select_request *r,
+static void horizon_server_async_result_locked(const struct select_request *r,
  const unsigned char *d, unsigned n) { (void)d; (void)n; assert_locked(); results_taken += !!r->prev_apc; }
-static int horizon_server_select_signals(const struct horizon_select_request *r,
+static int horizon_server_select_signals(const struct select_request *r,
  const unsigned char *d, unsigned n) { (void)r; (void)d; (void)n; return signal_and_wait; }
 static unsigned horizon_server_async_apc_locked(struct horizon_server_connection *c, unsigned char *call);
 /* Timers are check_waitable_timer.py's business; the loop only looks at them. */
@@ -71,14 +71,14 @@ static long long ticks, first_timeout, last_timeout;
 static unsigned calls, ready_after, signals, sleeps, reply_status;
 static unsigned horizon_server_signal_object_locked(unsigned handle) { (void)handle; signals++; return 0; }
 static int queue_wait;
-static unsigned horizon_server_select_status(const struct horizon_select_request *r,
+static unsigned horizon_server_select_status(const struct select_request *r,
  const unsigned char *d, unsigned n) {
     (void)r; (void)d; (void)n; assert_locked();
     return ++calls >= ready_after ? 0 : HORIZON_STATUS_TIMEOUT;
 }
-static int horizon_server_select_polls_locked(const struct horizon_select_request *r,
- const unsigned char *d, unsigned n) {
-    (void)r; (void)d; (void)n; assert_locked(); return queue_wait;
+static unsigned horizon_server_prepare_wait_locked(const struct select_request *r,
+ const unsigned char *d, unsigned n, int *polls) {
+    (void)r; (void)d; (void)n; assert_locked(); *polls = queue_wait; return 0;
 }
 /* The sleeper is woken by an object change a millisecond later at most. */
 static void horizon_server_sleep_locked(long long timeout) {
@@ -99,13 +99,13 @@ static int horizon_server_sync_reply(struct horizon_server_connection *connectio
     (void)connection; (void)size; (void)extra; (void)n;
     assert(pthread_mutex_trylock(&horizon_server_objects_mutex) == 0); /* Replies go out unlocked. */
     pthread_mutex_unlock(&horizon_server_objects_mutex);
-    reply_status = ((const struct horizon_select_reply *)data)->header.error; return 0;
+    reply_status = ((const struct select_reply *)data)->__header.error; return 0;
 }
 '''
 fixture += legacy_sync_support(source)
 tests = r'''
 static void run(long long timeout, unsigned ready, unsigned expected, unsigned attempts) {
-    struct horizon_select_request r = { .header = { 64 }, .timeout = timeout, .size = 8 };
+    struct select_request r = { .__header.reply_size = 64, .timeout = timeout, .size = 8 };
     struct horizon_server_object t = { { 4 } };
     struct horizon_server_connection c = { .reply_fd = 1, .tid = 4, .thread = &t };
     ticks = 100000; calls = signals = sleeps = 0; ready_after = ready;
@@ -127,8 +127,8 @@ int main(void) {
     run(0x7fffffffffffffffLL, 3, 0, 3); /* Message queue waits recheck every millisecond. */
     assert(first_timeout == HORIZON_SERVER_POLL_INTERVAL && last_timeout == HORIZON_SERVER_POLL_INTERVAL);
     queue_wait = 0;
-    struct horizon_select_wait_op op = { 0, { 0, 1 } };
-    unsigned size = offsetof(struct horizon_select_wait_op, handles[2]);
+    horizon_select_wait_op op = { .handles = { 0, 1 } };
+    unsigned size = offsetof(horizon_select_wait_op, handles[2]);
     states[0] = 0x102; states[1] = 0;
     assert(horizon_server_select_wait(&op, size, 0) == 1 && consumed[1] == 1);
     states[0] = 0; states[1] = 0x102;
@@ -144,7 +144,7 @@ int main(void) {
     async_ready_on = 3;
     ticks = 100000; calls = signals = sleeps = timer_passes = 0; ready_after = 100;
     {
-        struct horizon_select_request r = { .header = { 64 }, .timeout = 0x7fffffffffffffffLL, .size = 8 };
+        struct select_request r = { .__header.reply_size = 64, .timeout = 0x7fffffffffffffffLL, .size = 8 };
         struct horizon_server_object t = { { 4 } };
         struct horizon_server_connection c = { .reply_fd = 1, .tid = 4, .thread = &t };
         horizon_server_handle_select(&c, (const unsigned char *)&r, NULL, 0);
@@ -155,7 +155,7 @@ int main(void) {
         assert(results_taken == 1 && reply_status == 0);
         /* A signal-and-wait signals before an APC can interrupt it. */
         signal_and_wait = 1; async_ready_on = 1; calls = signals = 0; ready_after = 100; r.prev_apc = 0;
-        struct horizon_select_signal_and_wait_op sw = { .wait = 0, .signal = 1 };
+        horizon_select_signal_and_wait_op sw = { .wait = 0, .signal = 1 };
         r.size = sizeof(sw);
         horizon_server_handle_select(&c, (const unsigned char *)&r, (const void *)&sw, sizeof(sw));
         assert(reply_status == HORIZON_STATUS_KERNEL_APC && signals == 1 && !calls && async_given == 2);

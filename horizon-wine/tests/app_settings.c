@@ -326,6 +326,19 @@ static void layers( void )
         app_settings_fill_profile( &kv, &global );
         launcher_settings_read( &kv, &old );
         assert( !old.fex && !old.vsync && old.frame_limit == 4 && old.fast_sync );
+        /* A global Standard choice must override the Switch 2 default.
+         * A game can still explicitly choose Horizon or inherit Standard. */
+        assert( app_settings_set_global( &global, APP_SET_SYNC, 0 ) );
+        kv.size = 0;
+        kv.text[0] = 0;
+        assert( app_settings_set_profile( &kv, APP_SET_SYNC, 1, NULL ) );
+        app_settings_fill_profile( &kv, &global );
+        launcher_settings_read( &kv, &old );
+        assert( old.fast_sync );
+        assert( app_settings_set_profile( &kv, APP_SET_SYNC, -1, NULL ) );
+        app_settings_fill_profile( &kv, &global );
+        launcher_settings_read( &kv, &old );
+        assert( !old.fast_sync );
         /* A setting the general file does not hold leaves the program's default. */
         assert( !strstr( kv.text, "lsfg" ) && !strstr( kv.text, "d3d" ) );
     }
@@ -359,12 +372,67 @@ static void table( void )
     }
 }
 
+#ifdef __SWITCH2__
+static void box64_settings( void )
+{
+    struct wine_nx_config global;
+    struct launcher_kv kv = {0};
+    struct launcher_settings legacy;
+    struct app_settings s;
+    struct app_settings_limits limits = { 0x8664, 1, 1, 1, 1, 0 };
+    unsigned machines[] = { 0x014c, 0x8664 };
+
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        limits.machine = machines[i];
+        limits.fex_installed = 1;
+        assert( wine_nx_config_parse( &global, "{}" ) );
+        app_settings_resolve( &s, &global, NULL, &limits, NULL, NULL );
+        assert( app_settings_get( &s, APP_SET_TRANSLATOR ) == 1 );
+        limits.fex_installed = 0;
+        app_settings_resolve( &s, &global, NULL, &limits, NULL, NULL );
+        assert( !app_settings_get( &s, APP_SET_TRANSLATOR ) );
+        assert( app_settings_get( &s, APP_SET_BOX64_DYNAREC ) == 1 );
+        assert( app_settings_get( &s, APP_SET_BOX64_LINKS ) == 1 );
+        assert( app_settings_set_global( &global, APP_SET_BOX64_DYNAREC, 0 ) );
+        assert( app_settings_set_global( &global, APP_SET_BOX64_LINKS, 1 ) );
+        app_settings_resolve( &s, &global, NULL, &limits, NULL, NULL );
+        assert( !app_settings_get( &s, APP_SET_BOX64_DYNAREC ) );
+        assert( !app_settings_get( &s, APP_SET_BOX64_LINKS ) );
+        assert( s.values[APP_SET_BOX64_LINKS].reason == APP_REASON_DYNAREC_OFF );
+        assert( app_settings_set_profile( &kv, APP_SET_BOX64_DYNAREC, 1, NULL ) );
+        assert( app_settings_set_profile( &kv, APP_SET_BOX64_LINKS, 0, NULL ) );
+        launcher_settings_read( &kv, &legacy );
+        assert( launcher_settings_write( &kv, &legacy ) );
+        app_settings_resolve( &s, &global, &kv, &limits, NULL, NULL );
+        assert( app_settings_get( &s, APP_SET_BOX64_DYNAREC ) == 1 );
+        assert( !app_settings_get( &s, APP_SET_BOX64_LINKS ) );
+        assert( s.values[APP_SET_BOX64_LINKS].source == APP_LAYER_PROFILE );
+        assert( app_settings_set_profile( &kv, APP_SET_BOX64_LINKS, -1, NULL ) );
+        app_settings_resolve( &s, &global, &kv, &limits, NULL, NULL );
+        assert( app_settings_get( &s, APP_SET_BOX64_LINKS ) == 1 );
+        assert( s.values[APP_SET_BOX64_LINKS].source == APP_LAYER_GLOBAL );
+        assert( app_settings_set_profile( &kv, APP_SET_BOX64_DYNAREC, -1, NULL ) );
+        app_settings_resolve( &s, &global, &kv, &limits, NULL, NULL );
+        assert( !app_settings_get( &s, APP_SET_BOX64_DYNAREC ) );
+    }
+    limits.machine = 0xaa64;
+    app_settings_resolve( &s, NULL, NULL, &limits, NULL, NULL );
+    assert( !app_settings_get( &s, APP_SET_BOX64_DYNAREC ) );
+    assert( !app_settings_get( &s, APP_SET_BOX64_LINKS ) );
+    puts( "Switch 2 Box64 defaults, dependencies, x86/x64 overrides, reset and ARM64 exclusion passed" );
+}
+#endif
+
 int main( void )
 {
     struct launcher_kv kv;
     unsigned int i;
 
     table();
+#ifdef __SWITCH2__
+    box64_settings();
+#endif
     for (i = 0; i < 200000; i++)
     {
         random_file( &kv );

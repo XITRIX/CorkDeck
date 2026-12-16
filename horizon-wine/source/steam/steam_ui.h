@@ -38,6 +38,8 @@ int steam_ui_online(void);
 /* Where Steam keeps the cover and the wide picture of an owned game. 1 with
  * them (either may be empty), 0 while Steam is asked, -1 when it cannot be. */
 int steam_ui_art(uint32_t app_id,char capsule[96],char hero[96]);
+void steam_ui_check_missing(struct ui *,uint32_t);
+int steam_ui_repair_libraries(struct ui *,uint32_t,unsigned);
 /* Whether Steam is downloading, installing or removing that game right now. */
 int steam_ui_busy(uint32_t app_id);
 /* After the shell removed a game's files: the account's list has it as not
@@ -49,6 +51,8 @@ void steam_ui_note_install(uint32_t app_id);
 size_t steam_ui_owned(const char *runtime_dir,struct steam_game *,size_t capacity);
 /* The page of one game: install, verify, choose its program, remove. */
 void steam_ui_game(struct ui *,const char *runtime_dir,const struct steam_game *);
+int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
+                              unsigned (*unlock)(const char *,const char *));
 void steam_ui_sign_in(struct ui *,const char *runtime_dir);
 void steam_ui_autoresume(const char *runtime_dir);
 #endif

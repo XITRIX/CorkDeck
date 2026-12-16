@@ -36,4 +36,22 @@ HidAnalogStickState padGetStickPos(PadState *pad, int index);
 u64 padGetButtons(PadState *pad);
 u64 armGetSystemTick(void);
 
+typedef int32_t s32;
+typedef uint32_t u32;
+typedef int HidVibrationDeviceHandle;
+typedef int HidNpadIdType;
+typedef int HidNpadStyleTag;
+typedef struct { float amp_low, freq_low, amp_high, freq_high; } HidVibrationValue;
+enum
+{
+    HidNpadIdType_No1, HidNpadIdType_Handheld,
+    HidNpadStyleTag_NpadHandheld = 1, HidNpadStyleTag_NpadFullKey = 2,
+    HidNpadStyleTag_NpadJoyDual = 4, HidNpadStyleTag_NpadJoyLeft = 8, HidNpadStyleTag_NpadJoyRight = 16
+};
+#define R_SUCCEEDED(result) ((result) == 0)
+int padIsHandheld(PadState *pad);
+u32 padGetStyleSet(PadState *pad);
+int hidInitializeVibrationDevices(HidVibrationDeviceHandle *, s32, HidNpadIdType, HidNpadStyleTag);
+void hidSendVibrationValues(HidVibrationDeviceHandle *, HidVibrationValue *, s32);
+
 #endif

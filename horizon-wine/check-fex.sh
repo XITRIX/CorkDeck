@@ -14,6 +14,8 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
     -D__SWITCH__ -I"$horizon_wine/tests/fex_horizon" "$horizon_wine/tests/fex_horizon_jit.c" -o "$build/horizon-jit"
 "$build/horizon-jit"
 python3 "$horizon_wine/tests/check_fex_jit_bridge.py"
+python3 "$horizon_wine/tests/check_fex_publication.py"
+python3 "$horizon_wine/tests/check_managed_loading.py"
 "$host_cxx" -std=c++20 -O3 -Wall -Wextra -Werror \
     "$horizon_wine/tests/fex_jit_registry.cpp" -o "$build/jit-registry"
 "$build/jit-registry"

@@ -30,6 +30,10 @@
 #include "wine/unixlib.h"
 #include "wine/asm.h"
 #include "wow64_private.h"
+#ifdef __aarch64__
+struct nx_guest_image __wine_nx_guest_image_v1;
+#endif
+
 #include "wine/debug.h"
 
 #ifdef __aarch64__
@@ -119,6 +123,7 @@ void     (WINAPI *pBTCpuNotifyMemoryAlloc)( void *, SIZE_T, ULONG, ULONG, BOOL, 
 void     (WINAPI *pBTCpuNotifyMemoryDirty)( void *, SIZE_T ) = NULL;
 void     (WINAPI *pBTCpuNotifyMemoryFree)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
 void     (WINAPI *pBTCpuNotifyMemoryProtect)( void *, SIZE_T, ULONG, BOOL, NTSTATUS ) = NULL;
+void     (WINAPI *pBTCpuNotifyMemoryWrite)( void *, SIZE_T, BOOL, NTSTATUS ) = NULL;
 void     (WINAPI *pBTCpuNotifyProcessExecuteFlagsChange)(ULONG) = NULL;
 void     (WINAPI *pBTCpuNotifyReadFile)( HANDLE, void *, SIZE_T, BOOL, NTSTATUS ) = NULL;
 void     (WINAPI *pBTCpuNotifyUnmapViewOfSection)( void *, BOOL, NTSTATUS ) = NULL;
@@ -1041,6 +1046,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     GET_PTR( BTCpuNotifyMemoryDirty );
     GET_PTR( BTCpuNotifyMemoryFree );
     GET_PTR( BTCpuNotifyMemoryProtect );
+    GET_PTR( BTCpuNotifyMemoryWrite );
     GET_PTR( BTCpuNotifyProcessExecuteFlagsChange );
     GET_PTR( BTCpuNotifyReadFile );
     GET_PTR( BTCpuNotifyUnmapViewOfSection );
@@ -1461,9 +1467,11 @@ NTSTATUS WINAPI Wow64KiUserCallbackDispatcher( ULONG id, void *args, ULONG len,
             ctx.Eip = pLdrSystemDllInitBlock->pKiUserCallbackDispatcher;
             pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, &ctx );
 
-            /* Box64's native JIT frames require a register-only callback return. */
+            /* NtCallbackReturn jumps across the nested CPU simulation. Avoid
+             * unwinding through generated frames for both Switch translators. */
 #ifdef __aarch64__
-            if (__wine_switch_cpu_dll && !wcscmp( __wine_switch_cpu_dll, L"winebox64.dll" ))
+            if (__wine_switch_cpu_dll && (!wcscmp( __wine_switch_cpu_dll, L"winebox64.dll" ) ||
+                                          !wcscmp( __wine_switch_cpu_dll, L"libwow64fex.dll" )))
             {
                 if (!wow64_setjmpex( frame.jmpbuf, NULL ))
                     cpu_simulate();

@@ -44,5 +44,5 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory(prefix='horizon-trace-') as folder:
     path=Path(folder);file=path/'test.c';file.write_text(fixture+code+tests)
-    subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-no-pie','-pthread',str(file),'-o',str(path/'test')],check=True)
+    subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',*(['-no-pie'] if os.uname().sysname != 'Darwin' else []),'-pthread',str(file),'-o',str(path/'test')],check=True)
     subprocess.run([str(path/'test')],check=True)

@@ -37,6 +37,9 @@ struct test_file { off_t pos; int flags; };
 static struct test_file reader, writer;
 
 int FindDevice( const char *name ) { return strcmp( name, "sdmc:" ) ? -1 : 0; }
+#ifdef __SWITCH2__
+void nx_crash_movie_read(void) {}
+#endif
 void wine_nx_runtime_trace( const char *msg ) { (void)msg; }
 
 static int card_open( struct _reent *r, void *fd, const char *path, int flags, int mode )
@@ -188,6 +191,13 @@ static void test_truncate(void)
     assert( !sd_cache_read_file( &test_reent, &reader, &byte, 1 ) );
 }
 
+static void test_diagnostic_write(void)
+{
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/wine/logs/crash-stacks.log", O_RDWR | O_CREAT, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "X", 1 ) == 1 );
+    assert( data[0] == 'X' );
+}
+
 static void test_held_write(void)
 {
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/cache.bin", O_RDWR | O_CREAT, 0 ) );
@@ -261,13 +271,31 @@ static void test_tiny_reads(void)
     assert( sd_cache_pool.used <= SD_CACHE_LINES );
 }
 
+#ifdef __SWITCH2__
+static void test_partial_read(void)
+{
+    char buf[16384];
+    data_size = 12413;
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/data.bin", O_RDONLY, 0 ) );
+    assert( sd_cache_read_file( &test_reent, &reader, buf, 23 ) == 23 );
+    assert( !sd_cache_seek( &test_reent, &reader, 0, SEEK_SET ) );
+    assert( sd_cache_read_file( &test_reent, &reader, buf, 4096 ) == 4096 );
+    assert( sd_cache_read_file( &test_reent, &reader, buf+4096, 4096 ) == 4096 );
+    assert( sd_cache_read_file( &test_reent, &reader, buf+8192, 8192 ) == 4221 );
+    assert( !memcmp( buf, data, data_size ) );
+}
+#endif
+
 int main( int argc, char **argv )
 {
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
-        { "held-write", test_held_write }, { "shared-write", test_shared_write },
+        { "diagnostic", test_diagnostic_write }, { "held-write", test_held_write }, { "shared-write", test_shared_write },
         { "append", test_append }, { "tiny-reads", test_tiny_reads },
+#ifdef __SWITCH2__
+        { "partial-read", test_partial_read },
+#endif
     };
     unsigned int i;
 

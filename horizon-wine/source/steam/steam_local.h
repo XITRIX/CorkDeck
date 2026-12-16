@@ -37,6 +37,11 @@ unsigned steam_install_app_id(const char *executable);
 #define STEAM_ENGINE_NTDLL_FOLDER64 "hook64"
 struct steam_engine_file { const char *name; unsigned long long size; const char *sha256; };
 extern const struct steam_engine_file steam_engine_files[STEAM_ENGINE_FILES];
+#ifdef __SWITCH2__
+unsigned steam_engine_settle_ms(const char *folder);
+int steam_engine_library_open(const char *folder, const char *exe, unsigned app);
+unsigned steam_engine_library_close(void);
+#endif
 int steam_engine_program(const char *executable);
 int steam_engine_folder(const char *runtime, char out[1024]);
 /* The same for a 32-bit (0) or a 64-bit (1) program: its starter library. */

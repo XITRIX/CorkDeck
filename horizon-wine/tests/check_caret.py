@@ -25,8 +25,9 @@ fixture = r'''
 #include <string.h>
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_ACCESS_DENIED 0xc0000022u
-struct horizon_rectangle { int left, top, right, bottom; };
-struct horizon_input_shm { unsigned int caret; struct horizon_rectangle caret_rect; };
+struct rectangle { int left, top, right, bottom; };
+typedef struct horizon_input_shm input_shm_t;
+struct horizon_input_shm { unsigned int caret; struct rectangle caret_rect; };
 struct horizon_thread_input { int caret_hide, caret_state; };
 static struct horizon_thread_input owner;
 #define horizon_caret_hide owner.caret_hide
@@ -39,7 +40,7 @@ enum { EDIT = 0x10042, OTHER = 0x10050, W = 64, H = 32 };
 static struct horizon_input_shm input;
 static unsigned char inverted[H][W];  /* SRCINVERT parity per pixel */
 
-static void display_caret( unsigned int hwnd, struct horizon_rectangle r )
+static void display_caret( unsigned int hwnd, struct rectangle r )
 {
     assert( hwnd );
     for (int y = r.top; y < r.bottom; y++)
@@ -53,7 +54,7 @@ static int lit(void)
     return n;
 }
 
-struct old { unsigned int hwnd; struct horizon_rectangle rect; int hide, state; unsigned int err; };
+struct old { unsigned int hwnd; struct rectangle rect; int hide, state; unsigned int err; };
 
 static struct old info( unsigned int flags, unsigned int hwnd, int x, int y, int hide, int state )
 {
@@ -74,7 +75,7 @@ static void set_caret_pos( int x, int y )
 {
     struct old old = info( HORIZON_SET_CARET_POS | HORIZON_SET_CARET_STATE, 0, x, y, 0,
                            HORIZON_CARET_STATE_ON_IF_MOVED );
-    struct horizon_rectangle r = old.rect;
+    struct rectangle r = old.rect;
     assert( !old.err );
     if (old.hide || (x == r.left && y == r.top)) return;
     if (old.state) display_caret( old.hwnd, r );

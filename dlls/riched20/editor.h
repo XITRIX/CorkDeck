@@ -20,6 +20,17 @@
 
 #include "editstr.h"
 
+#ifdef WINE_NX_SIMPLE_RICHEDIT
+/* One startup marker per call site. Do not copy any dialog text into logs. */
+#define NX_RICH_STEP(step) do { \
+    static LONG seen; \
+    static const char message[] = "[NXRICH] " step "\n"; \
+    if (!InterlockedCompareExchange(&seen, 1, 0)) __wine_dbg_write(message, sizeof(message) - 1); \
+} while (0)
+#else
+#define NX_RICH_STEP(step) do {} while (0)
+#endif
+
 struct _RTF_Info;
 
 extern HINSTANCE dll_instance;

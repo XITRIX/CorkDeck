@@ -14,6 +14,9 @@ int steam_provider_forget_install(struct steam_provider *,uint32_t);
 int steam_provider_busy(struct steam_provider *,uint32_t);
 void steam_provider_note_install(struct steam_provider *,uint32_t);
 int steam_provider_set_root(struct steam_provider *,const char *);
+int steam_provider_repair(struct steam_provider *,uint32_t,unsigned);
+void steam_provider_confirm_missing(struct steam_provider *,int);
+int steam_provider_repair_status(struct steam_provider *,struct steam_download_view *,int);
 int steam_provider_install(struct steam_provider *,uint32_t);
 /* NULL uses the global setting; override applies only to this queued install. */
 int steam_provider_install_language(struct steam_provider *,uint32_t,const char *);

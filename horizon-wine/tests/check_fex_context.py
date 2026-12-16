@@ -2,12 +2,14 @@
 """Exercise FEX exception entry/restore assembly with a user-mode SVC stand-in."""
 from pathlib import Path
 import platform
+import re
 import subprocess
 import tempfile
 import arm64_host
 
-if platform.system() != 'Linux':
-    arm64_host.skip('FEX context: requires AArch64 Linux')
+darwin = platform.system() == 'Darwin' and arm64_host.NATIVE
+if platform.system() != 'Linux' and not darwin:
+    arm64_host.skip('FEX context: requires AArch64 Linux or Apple Silicon')
 cc = arm64_host.compiler()
 
 horizon_wine = Path(__file__).resolve().parents[1]
@@ -66,6 +68,11 @@ int main(void)
                                 .fpcr = 0x400000, .fpsr = 1 };
     struct kernel_context kernel, before;
     for (unsigned i = 0; i < 31; i++) expected.x[i] = 0x180000 + i;
+#ifdef __APPLE__
+    /* Darwin reserves x18 and can clear it on preemption. Exercise the
+     * platform value here. Linux retains the nonzero TEB sentinel. */
+    __asm__ volatile ("mov %0, x18" : "=r"(expected.x[18]));
+#endif
     for (unsigned i = 0; i < sizeof(expected.v); i++) expected.v[i] = i ^ (i >> 8);
     test_tls = (uintptr_t)&kernel;
     for (unsigned n = 0; n < 2; n++)
@@ -117,12 +124,27 @@ int main(void)
     puts("FEX context: capture, nesting, thread slots and full register restore passed");
 }
 '''
+if darwin:
+    # Adapt ELF relocations for Mach-O. Preserve Apple's reserved x18
+    # across the assembly-only simulated exception, including the fallback.
+    def macho(code):
+        code = re.sub(r'^\.(?:type|size|section .*GNU-stack).*$', '', code, flags=re.M)
+        code = code.replace('.bss', '.data')
+        code = re.sub(r'\b(wine_nx_\w+|__\w+entry|test_\w+|original_called|captured)\b', r'_\1', code)
+        code = re.sub(r'(adrp x\d+, \w+)', r'\1@PAGE', code)
+        return re.sub(r':lo12:(\w+)', r'\1@PAGEOFF', code)
+
+    source = macho(source)
+    assembly.insert(assembly.index('sub sp, sp, #256') + 1, 'str x18, [sp, #240]')
+    assembly.insert(assembly.index('add sp, sp, #256'), 'ldr x18, [sp, #240]')
+    assembly = macho('\n'.join(assembly)).splitlines()
+
 with tempfile.TemporaryDirectory(prefix='wine-nx-fex-context-') as directory:
     directory = Path(directory)
     (directory / 'entry.S').write_text(source)
     (directory / 'driver.S').write_text('\n'.join(assembly) + '\n')
     (directory / 'test.c').write_text(test)
     output = directory / 'test'
-    subprocess.run(cc + ['-Wall', '-Wextra', '-Werror', '-O2', '-o', str(output),
+    subprocess.run(cc + ['-D__SWITCH2__', '-Wall', '-Wextra', '-Werror', '-O2', '-o', str(output),
                     str(directory / 'test.c'), str(directory / 'entry.S'), str(directory / 'driver.S')], check=True)
     subprocess.run(arm64_host.run(output), check=True)

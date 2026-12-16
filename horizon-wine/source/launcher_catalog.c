@@ -69,43 +69,55 @@ static unsigned long long pe_u32( const unsigned char *p )
 
 enum launcher_address_space launcher_program_address_space( const char *path )
 {
-    /* Enough for the DOS stub's one useful field and the whole PE header. */
-    unsigned char head[0x400];
-    const unsigned char *pe, *optional, *directories;
-    unsigned long long lfanew, image_base;
-    unsigned int magic, characteristics, dll_characteristics, directory_count, relocations;
-    size_t read;
+    return launcher_program_address_info( path, NULL );
+}
+
+enum launcher_address_space launcher_program_address_info( const char *path, unsigned long long *preferred )
+{
+    unsigned char dos[64], pe[24 + 112 + 6 * 8];
+    const unsigned char *optional = pe + 24;
+    unsigned long long offset, image_base;
+    unsigned int magic, characteristics, dll_characteristics, directory_count, relocations, dir_offset;
+    size_t count;
     FILE *file = fopen( path, "rb" );
 
+    if (preferred) *preferred = 0;
     if (!file) return LAUNCHER_ADDRESS_UNKNOWN;
-    read = fread( head, 1, sizeof(head), file );
+    count = fread( dos, 1, sizeof(dos), file );
+    offset = count == sizeof(dos) ? pe_u32( dos + 0x3c ) : 0;
+    /* e_lfanew is a signed LONG. A custom DOS stub can span several pages. */
+    if (offset < sizeof(dos) || offset > 0x7fffffff || dos[0] != 'M' || dos[1] != 'Z' ||
+        fseek( file, (long)offset, SEEK_SET ))
+    {
+        fclose( file );
+        return LAUNCHER_ADDRESS_UNKNOWN;
+    }
+    count = fread( pe, 1, sizeof(pe), file );
     fclose( file );
-    if (read < 0x40 || head[0] != 'M' || head[1] != 'Z') return LAUNCHER_ADDRESS_UNKNOWN;
-    lfanew = pe_u32( head + 0x3c );
-    /* The COFF header is 20 bytes and the smallest optional header 96. */
-    if (lfanew + 4 + 20 + 96 > read) return LAUNCHER_ADDRESS_UNKNOWN;
-    pe = head + lfanew;
+    if (count < 24 + 96) return LAUNCHER_ADDRESS_UNKNOWN;
     if (pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3]) return LAUNCHER_ADDRESS_UNKNOWN;
     characteristics = pe_u16( pe + 4 + 18 );
-    optional = pe + 4 + 20;
     magic = pe_u16( optional );
     if (magic == 0x10b)        /* PE32 */
     {
         image_base = pe_u32( optional + 28 );
         directory_count = (unsigned int)pe_u32( optional + 92 );
-        directories = optional + 96;
+        dir_offset = 96;
     }
     else if (magic == 0x20b)   /* PE32+ */
     {
+        if (count < 24 + 112) return LAUNCHER_ADDRESS_UNKNOWN;
         image_base = pe_u32( optional + 24 ) | (pe_u32( optional + 28 ) << 32);
         directory_count = (unsigned int)pe_u32( optional + 108 );
-        directories = optional + 112;
+        dir_offset = 112;
     }
     else return LAUNCHER_ADDRESS_UNKNOWN;
     dll_characteristics = pe_u16( optional + 70 );
     /* Directory 5 is the base relocations. */
-    if (directories + 6 * 8 > head + read) return LAUNCHER_ADDRESS_UNKNOWN;
-    relocations = directory_count > 5 ? (unsigned int)pe_u32( directories + 5 * 8 + 4 ) : 0;
+    unsigned int required = dir_offset + (directory_count > 5 ? 6 * 8 : 0);
+    if (pe_u16( pe + 20 ) < required || count < 24 + required) return LAUNCHER_ADDRESS_UNKNOWN;
+    relocations = directory_count > 5 ? (unsigned int)pe_u32( optional + dir_offset + 5 * 8 + 4 ) : 0;
+    if (preferred) *preferred = image_base;
 
     /* It can be moved if it says where to, or if it allows being moved at all.
      * IMAGE_FILE_RELOCS_STRIPPED is 0x0001, IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE

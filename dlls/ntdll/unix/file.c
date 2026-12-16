@@ -3037,6 +3037,34 @@ static char *horizon_dir_entry_unix_name( const char *dir, const WCHAR *name, un
     return path;
 }
 
+#ifdef __SWITCH2__
+/* A negative disposition identifies an attribute query. An open may have
+ * tried several locations before reaching its final NT status. */
+static void nx_failed_file_probe( const UNICODE_STRING *name, unsigned int status, int disposition )
+{
+    extern void wine_nx_failed_file_probe( const WCHAR *, unsigned, unsigned, int ) __attribute__((weak));
+    if (wine_nx_failed_file_probe && name && !NT_SUCCESS(status))
+        wine_nx_failed_file_probe( name->Buffer, name->Length / sizeof(WCHAR), status, disposition );
+}
+
+/* Only trace manifest operations. Do not write paths or file contents. */
+static void nx_manifest_trace( const WCHAR *name, unsigned int chars, const char *op,
+                               unsigned int status, unsigned int bytes )
+{
+    static const WCHAR prefix[] = {'a','p','p','m','a','n','i','f','e','s','t','_'};
+    extern void wine_nx_runtime_trace( const char * ) __attribute__((weak));
+    static unsigned int samples;
+    char line[128];
+    unsigned int pos = chars;
+    if (!wine_nx_runtime_trace || chars < ARRAY_SIZE(prefix)) return;
+    while (pos && name[pos-1] != '\\' && name[pos-1] != '/') --pos;
+    if (chars-pos < ARRAY_SIZE(prefix) || wcsnicmp(name+pos, prefix, ARRAY_SIZE(prefix))) return;
+    if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) >= 24) return;
+    snprintf(line, sizeof(line), "[STEAM LIBRARY] manifest %s status=%08x bytes=%u", op, status, bytes);
+    wine_nx_runtime_trace(line);
+}
+#endif
+
 /* The in-process Horizon server returns one matching name per call. Fill the
  * entry as the unix directory path does, from the file's attributes, and skip
  * names that disappear before they can be examined. */
@@ -3099,6 +3127,9 @@ static NTSTATUS horizon_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io
         data.names = &names;
         data.size = data.count = 1;
         status = get_dir_data_entry( &data, buffer, io, length, info_class, &last_info );
+#ifdef __SWITCH2__
+        nx_manifest_trace( long_name, name_chars, "entry", status, io->Information );
+#endif
         free( unix_name );
         free( long_name );
         if (status && status != STATUS_BUFFER_OVERFLOW) break;
@@ -3164,7 +3195,14 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     {
 #ifdef __SWITCH__
         if (status == STATUS_BAD_DEVICE_TYPE)
-            return horizon_query_directory_file( handle, io, buffer, length, info_class, restart_scan, mask );
+        {
+            status = horizon_query_directory_file( handle, io, buffer, length, info_class, restart_scan, mask );
+#ifdef __SWITCH2__
+            if (mask && mask->Length) nx_manifest_trace( mask->Buffer, mask->Length / sizeof(WCHAR),
+                                                        "scan", status, status ? 0 : io->Information );
+#endif
+            return status;
+        }
 #endif
         return status;
     }
@@ -3207,6 +3245,10 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 
     if (needs_close) close( fd );
     if (cwd != -1) close( cwd );
+#ifdef __SWITCH2__
+    if (mask && mask->Length) nx_manifest_trace( mask->Buffer, mask->Length / sizeof(WCHAR),
+                                                "scan-fd", status, status ? 0 : io->Information );
+#endif
     TRACE( "=> %x (%ld)\n", status, io->Information );
     return status;
 }
@@ -4070,6 +4112,20 @@ static NTSTATUS nt_to_unix_file_name_no_root( OBJECT_ATTRIBUTES *attr, UNICODE_S
             if (FindDevice( usb_root ) >= 0) drive_root = usb_root;
         }
 
+#ifdef __SWITCH2__
+        if (prefix[0] == 'z' && name_len > 3)
+        {
+            extern const char *wine_nx_engine_mount( const WCHAR *, unsigned, unsigned * ) __attribute__((weak));
+            unsigned skip;
+            const char *root;
+            if (wine_nx_engine_mount && (root = wine_nx_engine_mount( name + 3, name_len - 3, &skip )))
+            {
+                drive_root = root;
+                prefix_len = 3 + skip;
+                if (prefix_len < name_len) --prefix_len; /* leave the separator for normal lookup */
+            }
+        }
+#endif
         if (drive_root)
         {
             free( unix_name );
@@ -5092,6 +5148,13 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
     }
 
  done:
+#ifdef __SWITCH2__
+    if (!(options & FILE_OPEN_BY_FILE_ID) && attr->ObjectName)
+    {
+        nx_manifest_trace( attr->ObjectName->Buffer, attr->ObjectName->Length / sizeof(WCHAR), "open", status, 0 );
+        if (status) nx_failed_file_probe( attr->ObjectName, status, disposition );
+    }
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return io->Status = status;
@@ -5253,6 +5316,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
             fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
     }
     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+#ifdef __SWITCH2__
+    if (status) nx_failed_file_probe( attr->ObjectName, status, -1 );
+#endif
     free( unix_name );
     free( nt_name.Buffer );
     return status;
@@ -6492,7 +6558,11 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
 
-    if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+    if (!virtual_check_buffer_for_write( buffer, length ))
+    {
+        if (!status && needs_close) close( unix_handle );
+        return STATUS_ACCESS_VIOLATION;
+    }
 
     if (status == STATUS_BAD_DEVICE_TYPE)
         return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
@@ -6518,7 +6588,12 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
             /* async I/O doesn't make sense on regular files */
+#ifdef __SWITCH2__
+            extern ssize_t wine_nx_locked_read_at( int, void *, size_t, off_t, BOOL );
+            while ((result = wine_nx_locked_read_at( unix_handle, buffer, length, offset->QuadPart, !async_read )) == -1)
+#else
             while ((result = virtual_locked_pread( unix_handle, buffer, length, offset->QuadPart )) == -1)
+#endif
             {
                 if (errno != EINTR)
                 {
@@ -6526,8 +6601,10 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
                     goto done;
                 }
             }
+#ifndef __SWITCH2__
             if (!async_read) /* update file pointer position */
                 lseek( unix_handle, offset->QuadPart + result, SEEK_SET );
+#endif
 
             total = result;
             status = (total || !length) ? STATUS_SUCCESS : STATUS_END_OF_FILE;
@@ -6696,6 +6773,16 @@ err:
     ret_status = async_read && type == FD_TYPE_FILE && (status == STATUS_SUCCESS || status == STATUS_END_OF_FILE)
             ? STATUS_PENDING : status;
 
+#ifdef __SWITCH2__
+    /* Regular file reads finish here even when the caller receives STATUS_PENDING. */
+    if (type == FD_TYPE_FILE)
+    {
+        extern void nx_crash_managed_read( uintptr_t, uintptr_t, unsigned int, unsigned int,
+                                           unsigned int ) __attribute__((weak));
+        if (nx_crash_managed_read)
+            nx_crash_managed_read( (uintptr_t)handle, (uintptr_t)buffer, length, total, status );
+    }
+#endif
     if (send_completion && async_read)
         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
     return ret_status;

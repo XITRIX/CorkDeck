@@ -254,6 +254,11 @@ int main(void)
     assert(((short *)queued[NX_BUFFERS - 1]->buffer)[0] == (short)(NX_BUFFERS * NX_CHUNK));
     ready = NX_BUFFERS; nx_pump();
     assert(!s->held && s->played == total && !queued_count);
+#ifdef __SWITCH2__
+    assert(!wine_nx_audio_queued && wine_nx_audio_starves == 1);
+    nx_pump();
+    assert(wine_nx_audio_starves == 1); /* Count each empty interval once. */
+#endif
     /* Cross the ring boundary, preserving order and silence. */
     put.flags = AUDCLNT_BUFFERFLAGS_SILENT;
     for (cycles = 0; cycles < 2 * s->capacity / NX_CHUNK; cycles++)
@@ -291,8 +296,22 @@ int main(void)
         get.stream = put.stream = handle; get.frames = put.written_frames = 441;
         nx_get_render_buffer(&get); assert(get.result == S_OK);
         source = (float *)data;
+        put.flags = 0;
         for (i = 0; i < 441; i++) source[i] = i == 0 ? 0.5f : 0.0f;
+#ifdef __SWITCH2__
+        unsigned clips = wine_nx_audio_clips, invalid = wine_nx_audio_invalid;
+        source[2] = __builtin_nanf("");
+        source[3] = __builtin_inff();
+        source[4] = -1.5f;
+#endif
         nx_release_render_buffer(&put); assert(put.result == S_OK && nx_stream(handle)->held == 480);
+#ifdef __SWITCH2__
+        assert(wine_nx_audio_clips == clips+1 && wine_nx_audio_invalid == invalid+2);
+        short *pcm = (short *)nx_stream(handle)->ring;
+        /* Mono 44.1 kHz source frames 2..4 become stereo frames 3..5. */
+        assert(!pcm[6] && !pcm[7] && !pcm[8] && !pcm[9]);
+        assert(pcm[10] == -32767 && pcm[11] == -32767);
+#endif
         release.stream = handle; nx_release_stream(&release);
         assert(release.result == S_OK);
     }
@@ -323,11 +342,22 @@ int main(void)
         nx_create_stream(&ds_create); assert(ds_create.result == S_OK && handle);
         assert(nx_stream(handle)->source_tag == WAVE_FORMAT_IEEE_FLOAT);
         get.stream = put.stream = handle; get.frames = put.written_frames = 480;
-        put.flags = 0;  /* the ring-wrap loop above left AUDCLNT_BUFFERFLAGS_SILENT set */
+        put.flags = 0;
         nx_get_render_buffer(&get); assert(get.result == S_OK);
         source = (float *)data;
         for (i = 0; i < 960; i++) source[i] = i == 0 ? 0.5f : 0.0f;
+#ifdef __SWITCH2__
+        unsigned clips = wine_nx_audio_clips, invalid = wine_nx_audio_invalid;
+        source[2] = __builtin_nanf("");
+        source[3] = __builtin_inff();
+        source[4] = -1.5f;
+#endif
         nx_release_render_buffer(&put); assert(put.result == S_OK && nx_stream(handle)->held == 480);
+#ifdef __SWITCH2__
+        assert(wine_nx_audio_clips == clips+1 && wine_nx_audio_invalid == invalid+2);
+        short *pcm = (short *)nx_stream(handle)->ring;
+        assert(!pcm[2] && !pcm[3] && pcm[4] == -32767);
+#endif
         /* float, not read as 32-bit PCM */
         assert(((short *)nx_stream(handle)->ring)[0] == 16383 && ((short *)nx_stream(handle)->ring)[1] == 0);
         release.stream = handle; nx_release_stream(&release);

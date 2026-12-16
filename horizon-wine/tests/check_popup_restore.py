@@ -11,6 +11,9 @@ if '--baseline' in sys.argv:
     source = subprocess.check_output(['git', '-C', str(root), 'show', 'HEAD:dlls/win32u/winnx_drv.c'], text=True)
 core = source[source.index('struct wine_nx_surface\n'):source.index('/**********************************************************************')]
 position = source[source.index('void wine_nx_drv_WindowPosChanged('):]
+window = (root / 'dlls/win32u/window.c').read_text()
+a = window.index('static struct list pending_vulkan_surfaces')
+lookup = window[a:window.index('\n}',window.index('int wine_nx_window_vulkan_client(',a))+2]
 fixture = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -20,9 +23,15 @@ fixture = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "wine/list.h"
+#define __SWITCH2__ 1
+#define WINE_NX_VULKAN 1
 typedef int BOOL, LONG;
 typedef unsigned int UINT, DWORD;
 typedef uintptr_t HWND, ULONG_PTR;
+struct client_surface { struct list entry; HWND hwnd; int format; };
+static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct list client_surfaces = LIST_INIT(client_surfaces);
 typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { struct { int biWidth, biHeight; } bmiHeader; DWORD bmiColors[256]; } BITMAPINFO;
@@ -63,6 +72,7 @@ static struct window_surface *surfaces[5];
 struct ratio { UINT num, den; };
 /* The compositor's side of a window: where it shows and what it was given. */
 struct wine_nx_layer { int x, y, w, h, updates, destroyed; };
+static struct wine_nx_layer *wine_nx_layer_create(int w, int h) { return NULL; }
 static struct wine_nx_layer *restacked[8];
 static int restacks, restacked_count;
 static void wine_nx_layer_place(struct wine_nx_layer *l, int x, int y, int w, int h) { l->x = x; l->y = y; l->w = w; l->h = h; }
@@ -133,12 +143,44 @@ static void position(HWND h, int x, int y, UINT flags) {
     struct window_rects rects = {.visible = {x, y, x+s->rect.right, y+s->rect.bottom}};
     wine_nx_drv_WindowPosChanged(h, 0, 1, flags, &rects, s);
 }
+void wine_nx_dialog_hidden(HWND h) {}
+void wine_nx_failed_dialog_frame(HWND h) {}
+int wine_nx_present_popup(HWND h) { return 0; }
 int main(void) {
     create(1, 320, 300, 0x00112233);
     create(2, 126, 220, 0x00ff0000);
     create(3, 93, 40, 0x0000ff00);
     position(1, 0, 0, 0);
+    struct client_surface vk = {.hwnd=1}, second = {.hwnd=1}, gl = {.hwnd=1,.format=3};
+    list_add_tail(&client_surfaces, &gl.entry);
+    assert(!wine_nx_window_vulkan_client(1));
+    struct client_surface pending = {.hwnd=1}, nested = {.hwnd=1};
+    int before_create = presents;
+    wine_nx_pending_vulkan_surface(&pending, TRUE);
+    wine_nx_pending_vulkan_surface(&nested, TRUE);
+    assert(!wine_nx_surface_present_full(surfaces[1]) && presents == before_create);
+    assert(!wine_nx_window_vulkan_client(2));
+    wine_nx_pending_vulkan_surface(&pending, FALSE);
+    assert(wine_nx_window_vulkan_client(1) < 0);
+    wine_nx_pending_vulkan_surface(&nested, FALSE);
+    assert(wine_nx_surface_present_full(surfaces[1]) && presents > before_create);
+    wine_nx_pending_vulkan_surface(&pending, TRUE);
+    list_add_tail(&client_surfaces, &vk.entry);
+    assert(wine_nx_window_vulkan_client(1) == 1);
+    wine_nx_pending_vulkan_surface(&pending, FALSE);
+    list_add_tail(&client_surfaces, &second.entry);
+    int prior = presents;
+    assert(wine_nx_surface_present_full(surfaces[1]));
+    assert(presents == prior);
+    list_remove(&vk.entry);
+    assert(wine_nx_window_vulkan_client(1) && !wine_nx_window_vulkan_client(2));
+    pthread_mutex_lock(&surfaces_lock);
+    assert(!wine_nx_surface_present_full(surfaces[1]));
+    pthread_mutex_unlock(&surfaces_lock);
     position(2, 32, 42, 0);
+    list_remove(&second.entry);
+    assert(!wine_nx_window_vulkan_client(1));
+    list_remove(&gl.entry);
     assert(framebuffer[100*320+50] == 0xff0000ff);
     int before = presents;
     position(2, 32, 42, SWP_HIDEWINDOW);
@@ -184,9 +226,12 @@ int main(void) {
          "a compositor layer is placed, updated, hidden and forgotten");
 }
 '''
+if '--baseline' in sys.argv:
+    tests = (tests[:tests.index('    struct client_surface vk')] + '    position(2, 32, 42, 0);\n' +
+             tests[tests.index('    assert(framebuffer[100*320+50]'):])
 with tempfile.TemporaryDirectory(prefix='wine-nx-popup-') as temp:
     src = Path(temp) / 'test.c'
     exe = Path(temp) / 'test'
-    src.write_text(fixture + core + position + tests)
-    subprocess.run(['cc', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-address', '-fsanitize=address,undefined', str(src), '-o', str(exe)], check=True)
+    src.write_text(fixture + lookup + core + position + tests)
+    subprocess.run(['cc', '-I',root/'include','-g', '-Wall', '-Werror', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-address', '-fsanitize=address,undefined', str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

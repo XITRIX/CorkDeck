@@ -19,10 +19,15 @@
 
 #include "private.h"
 
+#include "xinput.h"
+#include "wine/unixlib.h"
+#include "../xinput1_3/nx_pad.h"
+
 #include "initguid.h"
 #include "ddk/hidsdi.h"
 #include "dinput.h"
 #include "provider.h"
+#include "nx_gamepad.h"
 #include "hidusage.h"
 
 #include "wine/debug.h"
@@ -48,7 +53,9 @@ struct provider
     IGameControllerProvider IGameControllerProvider_iface;
     LONG ref;
 
+    /* The native Switch provider reads the pad directly, without a HID device. */
     IDirectInputDevice8W *dinput_device;
+    LONG removed;
     WCHAR device_path[MAX_PATH];
     struct list entry;
 
@@ -113,9 +120,9 @@ static ULONG WINAPI wine_provider_Release( IWineGameControllerProvider *iface )
 
     if (!ref)
     {
-        IDirectInputDevice8_Release( impl->dinput_device );
-        HidD_FreePreparsedData( impl->preparsed );
-        CloseHandle( impl->device );
+        if (impl->dinput_device) IDirectInputDevice8_Release( impl->dinput_device );
+        if (impl->preparsed) HidD_FreePreparsedData( impl->preparsed );
+        if (impl->device && impl->device != INVALID_HANDLE_VALUE) CloseHandle( impl->device );
         free( impl->report_buf );
         free( impl );
     }
@@ -143,6 +150,9 @@ static HRESULT WINAPI wine_provider_GetTrustLevel( IWineGameControllerProvider *
 
 static HRESULT WINAPI wine_provider_get_NonRoamableId( IWineGameControllerProvider *iface, HSTRING *value )
 {
+    struct provider *impl = impl_from_IWineGameControllerProvider( iface );
+
+    if (!impl->dinput_device) return WindowsCreateString( impl->device_path, wcslen( impl->device_path ), value );
     FIXME( "iface %p, value %p stub!\n", iface, value );
     return E_NOTIMPL;
 }
@@ -155,6 +165,11 @@ static HRESULT WINAPI wine_provider_get_DisplayName( IWineGameControllerProvider
 
     TRACE( "iface %p, value %p\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        static const WCHAR name[] = L"Controller (Xbox 360 for Windows)";
+        return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
+    }
     if (FAILED(hr = IDirectInputDevice8_GetDeviceInfo( impl->dinput_device, &instance ))) return hr;
     return WindowsCreateString( instance.tszProductName, wcslen( instance.tszProductName ), value );
 }
@@ -175,6 +190,11 @@ static HRESULT WINAPI wine_provider_get_Type( IWineGameControllerProvider *iface
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = WineGameControllerType_Gamepad;
+        return S_OK;
+    }
     if (FAILED(hr = IDirectInputDevice8_GetDeviceInfo( impl->dinput_device, &instance ))) return hr;
 
     if ((tmp = wcschr( impl->device_path + 8, '#' )) && !wcsnicmp( tmp - 6, L"&XI_", 4 ))
@@ -203,6 +223,11 @@ static HRESULT WINAPI wine_provider_get_AxisCount( IWineGameControllerProvider *
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = 6;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetCapabilities( impl->dinput_device, &caps )))
         *value = caps.dwAxes;
     return hr;
@@ -216,6 +241,11 @@ static HRESULT WINAPI wine_provider_get_ButtonCount( IWineGameControllerProvider
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = 10;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetCapabilities( impl->dinput_device, &caps )))
         *value = caps.dwButtons;
     return hr;
@@ -229,6 +259,11 @@ static HRESULT WINAPI wine_provider_get_SwitchCount( IWineGameControllerProvider
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = 1;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetCapabilities( impl->dinput_device, &caps )))
         *value = caps.dwPOVs;
     return hr;
@@ -242,6 +277,19 @@ static HRESULT WINAPI wine_provider_get_State( IWineGameControllerProvider *ifac
     HRESULT hr;
 
     TRACE( "iface %p, out %p.\n", iface, out );
+
+    if (!impl->dinput_device)
+    {
+        struct nx_xinput_state_params params = {0};
+
+        if (InterlockedCompareExchange( &impl->removed, 0, 0 ) || WINE_UNIX_CALL( nx_wgi_get_state, &params ) || !params.connected)
+        {
+            memset( out, 0, sizeof(*out) );
+            return HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
+        }
+        nx_wgi_map( &params.state.Gamepad, out, GetTickCount64() );
+        return S_OK;
+    }
 
     if (FAILED(hr = IDirectInputDevice8_GetDeviceState( impl->dinput_device, sizeof(state), &state )))
     {
@@ -317,6 +365,16 @@ static HRESULT WINAPI wine_provider_put_Vibration( IWineGameControllerProvider *
 
     TRACE( "iface %p, value %p.\n", iface, &value );
 
+    if (!impl->dinput_device)
+    {
+        struct nx_xinput_vibration_params params = {.vibration = {value.rumble, value.buzz}};
+
+        if (InterlockedCompareExchange( &impl->removed, 0, 0 ) || WINE_UNIX_CALL( nx_xinput_set_state, &params ) || !params.connected)
+            return HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
+        impl->vibration = value;
+        return S_OK;
+    }
+
     if (!memcmp( &impl->vibration, &value, sizeof(value) )) return S_OK;
     impl->vibration = value;
 
@@ -357,6 +415,11 @@ static HRESULT WINAPI wine_provider_get_ForceFeedbackMotor( IWineGameControllerP
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = NULL;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetCapabilities( impl->dinput_device, &caps )) && (caps.dwFlags & DIDC_FORCEFEEDBACK))
         return force_feedback_motor_create( impl->dinput_device, value );
 
@@ -402,6 +465,11 @@ static HRESULT WINAPI game_provider_get_HardwareProductId( IGameControllerProvid
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = 0x028e;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetProperty( impl->dinput_device, DIPROP_VIDPID, &vid_pid.diph )))
         *value = HIWORD(vid_pid.dwData);
     return hr;
@@ -415,6 +483,11 @@ static HRESULT WINAPI game_provider_get_HardwareVendorId( IGameControllerProvide
 
     TRACE( "iface %p, value %p.\n", iface, value );
 
+    if (!impl->dinput_device)
+    {
+        *value = 0x045e;
+        return S_OK;
+    }
     if (SUCCEEDED(hr = IDirectInputDevice8_GetProperty( impl->dinput_device, DIPROP_VIDPID, &vid_pid.diph )))
         *value = LOWORD(vid_pid.dwData);
     return hr;
@@ -428,6 +501,13 @@ static HRESULT WINAPI game_provider_get_HardwareVersionInfo( IGameControllerProv
 
 static HRESULT WINAPI game_provider_get_IsConnected( IGameControllerProvider *iface, boolean *value )
 {
+    struct provider *impl = impl_from_IGameControllerProvider( iface );
+
+    if (!impl->dinput_device)
+    {
+        *value = !InterlockedCompareExchange( &impl->removed, 0, 0 );
+        return S_OK;
+    }
     FIXME( "iface %p, value %p stub!\n", iface, value );
     return E_NOTIMPL;
 }
@@ -756,15 +836,65 @@ static const DIDATAFORMAT data_format_hid =
     (LPDIOBJECTDATAFORMAT)data_format_hid_objs
 };
 
+static BOOL register_provider( const WCHAR *device_path, IDirectInputDevice8W *dinput_device )
+{
+    IGameControllerProvider *provider;
+    struct provider *impl, *entry;
+    BOOL found = FALSE;
+
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return FALSE;
+    impl->IWineGameControllerProvider_iface.lpVtbl = &wine_provider_vtbl;
+    impl->IGameControllerProvider_iface.lpVtbl = &game_provider_vtbl;
+    if (dinput_device) IDirectInputDevice_AddRef( dinput_device );
+    impl->dinput_device = dinput_device;
+    impl->ref = 1;
+
+    wcscpy( impl->device_path, device_path );
+    list_init( &impl->entry );
+    if (dinput_device) open_haptics_device( impl );
+
+    provider = &impl->IGameControllerProvider_iface;
+    TRACE( "created WineGameControllerProvider %p\n", provider );
+
+    EnterCriticalSection( &provider_cs );
+    LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
+        if ((found = !wcsicmp( entry->device_path, device_path ))) break;
+    if (!found) list_add_tail( &provider_list, &impl->entry );
+    LeaveCriticalSection( &provider_cs );
+
+    if (found) IGameControllerProvider_Release( provider );
+    else manager_on_provider_created( provider );
+    return TRUE;
+}
+
+BOOL provider_nx_init( void )
+{
+    return !__wine_init_unix_call();
+}
+
+/* Only the monitor thread updates the published pad. Use the normal Wine
+ * manager for both WinRT collections and their add/remove notifications. */
+void provider_nx_refresh( void )
+{
+    static const WCHAR path[] = L"wine-nx:gamepad:0";
+    static BOOL published;
+    struct nx_xinput_state_params params = {0};
+
+    if (WINE_UNIX_CALL( nx_pad_probe, &params )) return;
+    if (params.connected && !published) published = register_provider( path, NULL );
+    else if (!params.connected && published)
+    {
+        provider_remove( path );
+        published = FALSE;
+    }
+}
+
 void provider_create( const WCHAR *device_path )
 {
     IDirectInputDevice8W *dinput_device;
-    IGameControllerProvider *provider;
-    struct provider *impl, *entry;
     GUID guid = device_path_guid;
     const DIDATAFORMAT *format;
     IDirectInput8W *dinput;
-    BOOL found = FALSE;
     const WCHAR *tmp;
     HRESULT hr;
 
@@ -786,28 +916,7 @@ void provider_create( const WCHAR *device_path )
     if (FAILED(hr = IDirectInputDevice8_SetDataFormat( dinput_device, format ))) goto done;
     if (FAILED(hr = IDirectInputDevice8_Acquire( dinput_device ))) goto done;
 
-    if (!(impl = calloc( 1, sizeof(*impl) ))) goto done;
-    impl->IWineGameControllerProvider_iface.lpVtbl = &wine_provider_vtbl;
-    impl->IGameControllerProvider_iface.lpVtbl = &game_provider_vtbl;
-    IDirectInputDevice_AddRef( dinput_device );
-    impl->dinput_device = dinput_device;
-    impl->ref = 1;
-
-    wcscpy( impl->device_path, device_path );
-    list_init( &impl->entry );
-    open_haptics_device( impl );
-
-    provider = &impl->IGameControllerProvider_iface;
-    TRACE( "created WineGameControllerProvider %p\n", provider );
-
-    EnterCriticalSection( &provider_cs );
-    LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
-        if ((found = !wcsicmp( entry->device_path, device_path ))) break;
-    if (!found) list_add_tail( &provider_list, &impl->entry );
-    LeaveCriticalSection( &provider_cs );
-
-    if (found) IGameControllerProvider_Release( provider );
-    else manager_on_provider_created( provider );
+    register_provider( device_path, dinput_device );
 done:
     IDirectInputDevice_Release( dinput_device );
 }
@@ -823,7 +932,11 @@ void provider_remove( const WCHAR *device_path )
     EnterCriticalSection( &provider_cs );
     LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
         if ((found = !wcsicmp( entry->device_path, device_path ))) break;
-    if (found) list_remove( &entry->entry );
+    if (found)
+    {
+        InterlockedExchange( &entry->removed, TRUE );
+        list_remove( &entry->entry );
+    }
     LeaveCriticalSection( &provider_cs );
 
     if (!found) WARN( "provider not found for device %s\n", debugstr_w( device_path ) );

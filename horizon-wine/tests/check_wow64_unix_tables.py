@@ -3,7 +3,7 @@
 
 The call gate refuses a code at or above the table's declared count, so a count
 larger than the table, or a table shorter than the DLL's enum, would jump to an
-arbitrary address. ws2_32 is served by a stub table here; opengl32 and
+arbitrary address. crypt32 is served by a stub table here. ws2_32, opengl32 and
 winenxaudio.drv link their real tables, whose counts come from the DLL's own
 enum."""
 from pathlib import Path
@@ -12,7 +12,8 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
-stubs = (root / 'horizon-wine/source/ws2_32_unix_stub.c').read_text()
+stubs = (root / 'horizon-wine/source/crypt32_unix.c').read_text()
+ws2 = (root / 'horizon-wine/source/ws2_32_unix.c').read_text()
 
 def enum_count(header, enum, last):
     text = (root / header).read_text()
@@ -22,6 +23,12 @@ def enum_count(header, enum, last):
     return len(names) - 1
 
 def table_size(name):
+    if name == 'wine_nx_ws2_32_wow64_unix_funcs':
+        assert '#define __wine_unix_call_wow64_funcs ' + name in ws2
+        assert '#include "../../dlls/ws2_32/unixlib.c"' in ws2
+        wine = (root / 'dlls/ws2_32/unixlib.c').read_text()
+        entries = re.search(r'__wine_unix_call_wow64_funcs\[\] =\s*\{(.*?)\};', wine, re.S).group(1)
+        return len(re.findall(r'^\s*wow64_unix_\w+,', entries, re.M))
     return int(re.search(r'const unixlib_entry_t %s\[(\d+)\]' % name, stubs).group(1))
 
 checks = [
@@ -33,7 +40,7 @@ for table, header, enum, last in checks:
     size = table_size(table)
     assert size == count, f'{table} has {size} entries, {header} defines {count}'
     name = table.replace('_funcs', '_count')
-    assert f'const unsigned int {name} = ARRAY_SIZE({table});' in stubs, f'{name} must be the size of {table}'
+    assert f'const unsigned int {name} = ARRAY_SIZE({table});' in stubs + ws2, f'{name} must be the size of {table}'
 
 # opengl32 and winenxaudio.drv have their real unix tables linked in, so their
 # bound has to come from the DLL's own enum rather than a length written here.
@@ -73,6 +80,9 @@ libs = virtual[virtual.index('static const struct\n{\n    const char            
 libs = libs[:libs.index('};') + 2]
 fixture = r'''
 #include <stdio.h>
+#include <stdint.h>
+#define __SWITCH2__ 1
+#define WINE_NX_VULKAN 1
 #include <stdlib.h>
 #include <string.h>
 typedef int NTSTATUS;
@@ -82,6 +92,7 @@ typedef unsigned long long unixlib_handle_t;
 typedef NTSTATUS (*unixlib_entry_t)( void * );
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
+#define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xc0000002)
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define ULongToPtr(ul) ((void *)(UINT_PTR)(ul))
 #define CHECK(x) do { if (!(x)) { printf( "FAIL line %d: %s\n", __LINE__, #x ); exit( 1 ); } } while (0)
@@ -96,10 +107,10 @@ static NTSTATUS dns_call( void *args ) { last = 7; return 0; }
 static NTSTATUS wma_call( void *args ) { last = 8; return 0; }
 static const unixlib_entry_t unix_call_wow64_funcs[] = { ntdll_call, ntdll_call };
 const unixlib_entry_t wine_nx_ws2_32_wow64_unix_funcs[5] = { ws2_call, ws2_call, ws2_call, ws2_call, ws2_call };
-const unixlib_entry_t wine_nx_opengl32_wow64_unix_funcs[3] = { gl_call, gl_call, gl_call };
+const unixlib_entry_t wine_nx_opengl32_wow64_unix_funcs[3] = { gl_call, NULL, gl_call };
 const unixlib_entry_t wine_nx_audio_wow64_unix_funcs[2] = { audio_call, audio_call };
 const unixlib_entry_t wine_nx_crypt32_wow64_unix_funcs[2] = { crypt_call, crypt_call };
-const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[2] = { xinput_call, xinput_call };
+const unixlib_entry_t wine_nx_xinput_wow64_unix_funcs[4] = { xinput_call, xinput_call, xinput_call, xinput_call };
 const unixlib_entry_t wine_nx_dnsapi_wow64_unix_funcs[4] = { dns_call, dns_call, dns_call, dns_call };
 const unixlib_entry_t wine_nx_wma_unix_funcs[3] = { wma_call, wma_call, wma_call };
 const unsigned int wine_nx_dnsapi_wow64_unix_count = 4;
@@ -108,7 +119,10 @@ const unsigned int wine_nx_ws2_32_wow64_unix_count = 5;
 const unsigned int wine_nx_opengl32_wow64_unix_count = 3;
 const unsigned int wine_nx_audio_wow64_unix_count = 2;
 const unsigned int wine_nx_crypt32_wow64_unix_count = 2;
-const unsigned int wine_nx_xinput_wow64_unix_count = 2;
+const unsigned int wine_nx_xinput_wow64_unix_count = 4;
+const unixlib_entry_t wine_nx_winevulkan_wow64_unix_funcs[] = { ntdll_call, ws2_call };
+const unsigned int wine_nx_winevulkan_wow64_unix_count = 2;
+static unsigned entered, left;
 /* opengl32's calls are timed as they are dispatched (wine_nx_gl_profile). */
 struct wine_nx_gl_profile_entry { unsigned long long time; unsigned int calls; };
 struct wine_nx_gl_profile_entry wine_nx_gl_profile_entries[8];
@@ -118,6 +132,25 @@ static unsigned long long ticks;
 static unsigned long long horizon_interrupt_time( void ) { return ++ticks; }
 ''' + libs + '\n' + function(virtual, 'NTSTATUS wine_nx_call_static_wow64_unix') + '\n' + \
     function(loader, 'NTSTATUS wine_nx_call_ntdll_wow64') + r'''
+static unsigned observed;
+void nx_crash_unix_call(const char *module, unsigned int id, uintptr_t fn)
+{
+    if (!strcmp(module,"opengl32.dll")) {
+        CHECK(id==0 && fn==(uintptr_t)gl_call);
+        ++observed;
+    }
+}
+unsigned int nx_crash_vk_enter(unsigned int index, uintptr_t fn)
+{
+    CHECK( index < 2 && fn == (uintptr_t)wine_nx_winevulkan_wow64_unix_funcs[index] );
+    ++entered;
+    return index ? 0 : 17;
+}
+void nx_crash_vk_leave(unsigned int serial, unsigned int status, uintptr_t fn)
+{
+    CHECK( serial == 17 && status == 19 && fn == (uintptr_t)ntdll_call && last == 1 );
+    ++left;
+}
 #define H(t) ((unixlib_handle_t)(UINT_PTR)(t))
 int main(void)
 {
@@ -127,6 +160,8 @@ int main(void)
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_opengl32_wow64_unix_funcs), 0, 0x1000 ) == 0 && last == 3 );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_ws2_32_wow64_unix_funcs), 4, 9 ) == 9 && last == 2 );
     last = 0;
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_opengl32_wow64_unix_funcs), 1, 0 ) == STATUS_NOT_IMPLEMENTED );
+    CHECK( observed == 1 );
     CHECK( wine_nx_gl_calls == 1 && wine_nx_gl_profile_entries[0].calls == 1 && wine_nx_gl_call_time );
     last = 0;
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_audio_wow64_unix_funcs), 1, 0 ) == 0 && last == 4 );
@@ -137,11 +172,18 @@ int main(void)
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_crypt32_wow64_unix_funcs), 0, 0 ) == 0 && last == 5 );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_crypt32_wow64_unix_funcs), 2, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 1, 0 ) == 0 && last == 6 );
-    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 2, 0 ) == STATUS_INVALID_PARAMETER );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 2, 0 ) == 0 && last == 6 );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 3, 0 ) == 0 && last == 6 );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_xinput_wow64_unix_funcs), 4, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_dnsapi_wow64_unix_funcs), 3, 0 ) == 0 && last == 7 );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_dnsapi_wow64_unix_funcs), 4, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_wma_unix_funcs), 2, 0 ) == 0 && last == 8 );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_wma_unix_funcs), 3, 0 ) == STATUS_INVALID_PARAMETER );
+    CHECK( !entered && !left );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_winevulkan_wow64_unix_funcs), 0, 19 ) == 19 && last == 1 );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_winevulkan_wow64_unix_funcs), 1, 21 ) == 21 && last == 2 );
+    CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_winevulkan_wow64_unix_funcs), 2, 0 ) == STATUS_INVALID_PARAMETER );
+    CHECK( entered == 2 && left == 1 );
     last = 0;  /* the refused calls below must reach no table at all */
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_opengl32_wow64_unix_funcs), 3, 0 ) == STATUS_INVALID_PARAMETER );
     CHECK( wine_nx_call_ntdll_wow64( H(wine_nx_ws2_32_wow64_unix_funcs), 5, 0 ) == STATUS_INVALID_PARAMETER );
@@ -157,7 +199,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print('PASS: the ws2_32 (%d) and crypt32 (%d) stub tables match their DLL enums, audio and XInput '
+print('PASS: the ws2_32 (%d) and crypt32 (%d) tables match their DLL enums, audio and XInput '
       'count their native and WoW64 tables; the x86 unix call gate reaches ntdll and every static table '
       'within its size, times opengl32 calls and refuses other handles'
       % (table_size(checks[0][0]), table_size(checks[1][0])))

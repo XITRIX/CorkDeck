@@ -11,7 +11,7 @@ static void copy(const char*a,const char*b){FILE*in=fopen(a,"rb"),*out=fopen(b,"
 static void write_file(const char*name,const void*bytes,size_t size){FILE*f=fopen(name,"wb");assert(f);assert(fwrite(bytes,1,size,f)==size);assert(!fclose(f));}
 static void read_file(const char*name,char*out,size_t size){FILE*f=fopen(name,"rb");assert(f);size_t n=fread(out,1,size-1,f);out[n]=0;fclose(f);}
 int main(int argc,char**argv){
-    assert(argc==2||argc==3);char directory[]="/tmp/steam-local-XXXXXX";assert(mkdtemp(directory));assert(!chdir(directory));
+    assert(argc==2||argc==3);char temp[]="/tmp/steam-local-XXXXXX",directory[768];assert(mkdtemp(temp));assert(!chdir(temp));assert(getcwd(directory,sizeof(directory)));
     assert(!mkdir("game",0700)&&!mkdir("game/bin",0700)&&!mkdir("runtime",0700));
     unsigned char original[512]={0};memcpy(original,"MZ",2);original[60]=64;memcpy(original+64,"PE\0\0",4);original[68]=0x4c;original[69]=1;
     strcpy((char*)original+100,"STEAMREMOTESTORAGE_INTERFACE_VERSION006");strcpy((char*)original+160,"SteamUser008");
@@ -61,5 +61,44 @@ int main(int argc,char**argv){
     assert(!unlink("game/bin/steam_api.dll"));copy("game/bin/steam_api.dll.autorun-original","game/bin/steam_api.dll");
     assert(!unlink("game/bin/autorun-steam.ini"));assert(!symlink("/tmp/not-ours","game/bin/autorun-steam.ini"));
     assert(steam_local_prepare(root,exe,0x14c)==STEAM_LOCAL_CONFLICT);
+    /* Large Steam API originals, with a split token and a final token ending at EOF. */
+    snprintf(payload,sizeof(payload),"%s/steam_api64.dll",argv[1]);
+    copy(payload,"runtime/steamworks-local/steam_api64.dll");
+    for(int x64=0;x64<2;++x64){
+        unsigned arch=x64?0x8664:0x14c;
+        size_t size=x64?10186752:7672832;
+        unsigned char *image=calloc(size,1);
+        assert(image);
+        memcpy(image,original,70);
+        image[68]=arch&255;image[69]=arch>>8;
+        strcpy((char*)image+65531,"SteamFriends009");
+        strcpy((char*)image+70000,"SteamUser003");
+        strcpy((char*)image+5000000,"SteamFriends001");
+        strcpy((char*)image+size-sizeof("SteamUser012"),"SteamUser012");
+        char folder[64],dll[128],ini[128],backup[160];
+        snprintf(folder,sizeof(folder),"game/large%d",x64);
+        assert(!mkdir(folder,0700));
+        snprintf(dll,sizeof(dll),"%s/steam_api%s.dll",folder,x64?"64":"");
+        snprintf(backup,sizeof(backup),"%s.autorun-original",dll);
+        snprintf(ini,sizeof(ini),"%s/autorun-steam.ini",folder);
+        snprintf(exe,sizeof(exe),"%s/%s/game.exe",directory,folder);
+        write_file(exe,"fake",4);
+        write_file(dll,image,size);
+        assert(steam_local_prepare(root,exe,arch)==STEAM_LOCAL_READY);
+        read_file(ini,buffer,sizeof(buffer));
+        assert(strstr(buffer,"friends=SteamFriends009")&&strstr(buffer,"user=SteamUser012"));
+        assert(steam_local_restore_original(exe,arch)==STEAM_LOCAL_READY);
+        for(int i=0;i<2;++i){
+            FILE *f=fopen(i?backup:dll,"rb");assert(f);
+            for(size_t pos=0;pos<size;){
+                size_t n=size-pos<sizeof(buffer)?size-pos:sizeof(buffer);
+                assert(fread(buffer,1,n,f)==n&&!memcmp(buffer,image+pos,n));
+                pos+=n;
+            }
+            assert(fgetc(f)==EOF&&!ferror(f));fclose(f);
+        }
+        free(image);
+        assert(!unlink(dll)&&!unlink(backup));
+    }
     puts("Local SDK: pattern discovery, verified payload, version inference, backup/recovery, idempotence and conflict preservation passed");
 }

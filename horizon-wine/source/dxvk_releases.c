@@ -1114,6 +1114,6 @@ void vkd3d_resolve_version( const char *runtime_dir, unsigned short machine, con
     backend_resolve_version( &vkd3d_backend, runtime_dir, machine, requested, selected );
 }
 
-#ifdef __SWITCH__
+#ifdef CORKDECK_BUILTIN_UPDATER
 #include "app_update.inc"
 #endif

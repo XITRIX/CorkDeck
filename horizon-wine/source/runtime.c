@@ -26,7 +26,17 @@
 #include "horizon_private.h"
 #include "horizon_runtime_paths.h"
 #include "launcher.h"
+#include "app_update.h"
+#include "launcher_shipping.h"
+#include "launcher_ue_libraries.h"
+#include "ue_compute.h"
 #include "diagnostics/lan_log.h"
+#ifdef __SWITCH2__
+#include "diagnostics/hen_health.h"
+#include "diagnostics/native_report.h"
+#include "diagnostics/crash_recorder.h"
+#include "kaihen_jit.h"
+#endif
 #include "net_ca.h"
 #include "diagnostics/log_tail.h"
 #include "diagnostics/fault_watch.h"
@@ -37,8 +47,10 @@
 #include "launcher_list.h"
 #include "launcher_settings.h"
 #include "steam/steam_local.h"
+#include "steam/steam_storage.h"
 #include "game_language.h"
 #include "steam/steam_session.h"
+#include "steam/steam_wire.h"
 #include "steam/steam_legacy_registry.h"
 #include "steam/steam_install_script.h"
 #include "fex_options.h"
@@ -52,7 +64,13 @@
 #include "osk.h"
 #include "std_stream_lines.h"
 #include "thread_profile.h"
+#ifdef __SWITCH2__
+#include "diagnostics/hot_profile.h"
+#endif
 #include "performance.h"
+#ifdef __SWITCH2__
+#include "box64_recycle.h"
+#endif
 #include "dxvk_releases.h"
 #include "horizon_dlls.h"
 #include "horizon_dll_features.h"
@@ -64,11 +82,14 @@ static int game_swap_open;
 #endif
 #ifdef WINE_NX_FEX
 #include "fex_jit.h"
+#ifdef __SWITCH2__
+#include "fex_staged.h"
+#endif
 int wine_nx_fex_active;
 extern int wine_nx_fex_exception_attach(void);
 extern void wine_nx_fex_exception_detach(void);
 #endif
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
 #include "graphics_config.h"
 #endif
 #ifdef WINE_NX_LSFG
@@ -81,8 +102,10 @@ C_ASSERT( sizeof(WOW64_CPURESERVED) == NX_PROF_CPU_CONTEXT && TYPE_ALIGNMENT( I3
 C_ASSERT( FIELD_OFFSET( I386_CONTEXT, Ebp ) == NX_PROF_I386_EBP );
 C_ASSERT( FIELD_OFFSET( I386_CONTEXT, Esp ) == NX_PROF_I386_ESP );
 
+#ifndef __SWITCH2__
 u32 __nx_applet_type = AppletType_Application;
 size_t __nx_heap_size = 256 * 1024 * 1024;
+#endif
 unsigned char __attribute__((aligned(16))) __nx_exception_stack[0x10000];
 uint64_t __nx_exception_stack_size = sizeof(__nx_exception_stack);
 /* Run __libnx_exception_handler even when hbloader/Atmosphere has attached
@@ -107,9 +130,9 @@ u32 __nx_exception_ignoredebug = 1;
 #define CONFIG_FILE CONFIG_DIR "/settings.json"
 #define DEFAULT_TARGET WINE_DRIVE_C "/curl/curl.exe"
 #ifdef WINE_NX_SWAP_POC
-#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2640"
+#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2716"
 #elif defined(WINE_NX_FEX)
-#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2640"
+#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2716"
 #elif defined(WINE_NX_AMD64)
 #define WINE_NX_RUNTIME_BUILD "nx-amd64-box64-3"
 #elif defined(WINE_NX_BOX64_DYNAREC)
@@ -201,10 +224,47 @@ static char log_file_buffer[64 * 1024];
 static int log_flusher_running;
 
 /* Lines that must reach the SD card even if the process dies right after. */
+#ifdef __SWITCH2__
+static int trace_loader;
+
+#include "ec_startup.h"
+#include "box64_links.h"
+static __thread struct nx_ec_window ec_window;
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+static unsigned int fex_boot_trace, guest_image_trace;
+static int fex_boot_line(const char *s)
+{
+    return !strncmp(s, "[FEX-BOOT]", 10) ||
+           !strncmp(s, "[GUEST-IMAGE]", 13) ||
+           (__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) && (!strncmp(s, "[PEMAP]", 7) || !strncmp(s, "[LDRCALL]", 9))) ||
+           (__atomic_load_n(&fex_boot_trace, __ATOMIC_RELAXED) &&
+            (!strncmp(s, "[PEMAP]", 7) || !strncmp(s, "[LDRCALL]", 9) ||
+             !strncmp(s, "[AMD64]", 7) || !strncmp(s, "[STARTUP]", 9)));
+}
+#endif
 static int log_line_is_urgent( const char *line )
 {
+#ifdef __SWITCH2__
+    if (!strncmp( line, "[CHAIN]", 7 ) || !strncmp( line, "[QUIT]", 6 )) return 1;
+    if (strstr( line, "Unknown thread state" ) || strstr( line, "* Assertion at " )) return 1;
+#ifdef WINE_NX_FEX
+    if (fex_boot_line(line)) return 1;
+    if (__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) && !strncmp(line, "[NXRICH] ", 9)) return 1;
+    if (__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) &&
+        (!strncmp(line, "[NXDELAY]", 9) || !strncmp(line, "[NXLDR] return ", 15) || !strncmp(line, "[NXLDR] enter ", 14)))
+    {
+        static unsigned int loader_edges;
+        return __atomic_fetch_add(&loader_edges, 1, __ATOMIC_RELAXED) < 512;
+    }
+#endif
+    if (strstr(line,"[STEAM LOCAL]") || !strncmp(line,"[PIPE]",6) || !strncmp(line, "[CODEC]", 7) || !strncmp(line,"[EC-START]",10)) return 1;
+    if (trace_loader && (!strncmp(line,"[NXLDR]",7) || strstr(line,"No implementation for ") || !strncmp(line,"[PEMAP]",7) || !strncmp(line,"[LDRCALL]",9))) return 1;
+#endif
     return !strncmp( line, "[EXC]", 5 ) || !strncmp( line, "[EXIT]", 6 ) ||
            !strncmp( line, "[FAIL]", 6 ) || !strncmp( line, "[PE32 TEST]", 11 ) ||
+           !strncmp( line, "[VKSTEP]", 8 ) || !strncmp( line, "[VKPSO]", 7 ) ||
+           !strncmp( line, "[NXVK BOOT]", 11 ) || !strncmp( line, "[QUIT]", 6 ) ||
            !strncmp( line, "[LIFECYCLE] final", 17 ) || !strncmp( line, "[LIFECYCLE] verdict", 19 );
 }
 
@@ -294,12 +354,20 @@ static Thread stall_watch_thread;
  * lock. Buffer instead and flush often enough that a hang loses under 200 ms.
  * The same thread emits idle partial output lines and reports interpreter speed. */
 static int log_flusher_quit;
+#ifdef __SWITCH2__
+static Thread log_flusher_thread;
+#define FLUSH_STAGE(n) hen_health_flusher(n)
+#else
 static pthread_t log_flusher_thread;
+#define FLUSH_STAGE(n) ((void)0)
+#endif
 static int runtime_profile;
 static int remote_snapshot_enabled, game_diagnostics_active;
 static struct wine_nx_log_tail remote_log_tail;
 static u64 remote_snapshot_run;
 static int runtime_fault_kind;
+static int runtime_steam_load_failed;
+static int runtime_mono_missing;
 static u64 runtime_fault_tick;
 enum startup_stage { STARTUP_PREPARE = 1, STARTUP_TRANSLATOR, STARTUP_DLLS,
                      STARTUP_GUEST, STARTUP_GRAPHICS, STARTUP_PRESENTED };
@@ -340,6 +408,23 @@ static void remote_snapshot_write( void )
 }
 
 static unsigned int startup_successful_presents( void );
+#ifdef __SWITCH2__
+#include "switch2_cpu_clock.h"
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+#include "dxvk_ec.h"
+static int ec_boot_pending;
+static void check_ec_boot(void)
+{
+    extern unsigned int wine_nx_vk_successful_presents;
+    int mode=__atomic_load_n(&ec_boot_pending,__ATOMIC_ACQUIRE);
+    if (mode && nx_ec_confirm(__atomic_load_n(&wine_nx_vk_successful_presents,__ATOMIC_RELAXED),mode)) {
+        __atomic_store_n(&ec_boot_pending,0,__ATOMIC_RELEASE);
+        log_line("[DXVK-EC] startup confirmed after 30 Vulkan presents");
+    }
+}
+#endif
+
 
 static void *log_flusher( void *arg )
 {
@@ -348,8 +433,15 @@ static void *log_flusher( void *arg )
     (void)arg;
     while (!__atomic_load_n( &log_flusher_quit, __ATOMIC_RELAXED ))
     {
+        FLUSH_STAGE( 1 );
         svcSleepThread( 200000000LL );
+        if (__atomic_load_n( &log_flusher_quit, __ATOMIC_ACQUIRE )) break;
+        FLUSH_STAGE( 2 );
+#ifdef __SWITCH2__
+        nx_gpu_guard();
+#endif
         runtime_tick_std_streams();
+        FLUSH_STAGE( 3 );
         if (++ticks % 25 == 0)
         {
 #ifdef WINE_NX_SWAP_POC
@@ -361,25 +453,67 @@ static void *log_flusher( void *arg )
             if (runtime_profile) horizon_swap_native_profile();
 #endif
             runtime_report_interpreter();
+#ifdef __SWITCH2__
+            if (ticks % 50 == 0) { nx_cpu_report(); nx_graphics_report(0); }
+            extern unsigned int wine_nx_select_direct, wine_nx_select_pipe;
+            log_line( "[SYNC] cumulative waits direct=%u pipe=%u",
+                      __atomic_load_n( &wine_nx_select_direct, __ATOMIC_RELAXED ),
+                      __atomic_load_n( &wine_nx_select_pipe, __ATOMIC_RELAXED ) );
+#ifdef WINE_NX_BOX64_DYNAREC
+            extern unsigned wine_nx_link_active, wine_nx_link_reuses, wine_nx_link_fallbacks;
+            extern void wine_nx_box64_recycle_stats(unsigned *, unsigned *);
+            unsigned reused_code, deferred;
+            wine_nx_box64_recycle_stats(&reused_code, &deferred);
+            extern void nx_cache_stats(unsigned *,unsigned *,unsigned *);
+            unsigned cache_hits,cache_added,cache_rejected;
+            extern void nx_mem_report(void (*)(const char *));
+            nx_mem_report(wine_nx_runtime_trace);
+#ifdef WINE_NX_VULKAN
+            extern void nx_vk_report(void (*)(const char *));
+            check_ec_boot();
+            nx_vk_report(wine_nx_runtime_trace);
+#endif
+            nx_cache_stats(&cache_hits,&cache_added,&cache_rejected);
+            extern unsigned nx_cache_dll_stats(unsigned *,unsigned *,unsigned *,unsigned *);
+            unsigned dll_loaded,dll_hits,dll_added,dll_rebased;
+            unsigned dll_maps=nx_cache_dll_stats(&dll_loaded,&dll_hits,&dll_added,&dll_rebased);
+            log_line("[BOX64-DLL] loaded=%u hits=%u added=%u maps=%u rebased=%u",dll_loaded,dll_hits,dll_added,dll_maps,dll_rebased);
+            log_line("[BOX64-CACHE] hits=%u added=%u rejected=%u",cache_hits,cache_added,cache_rejected);
+            log_line( "[DYNAREC] code reuse allocations=%u deferred=%u", reused_code, deferred );
+            log_line( "[DYNAREC] link tables active=%u reused=%u fallback_attempts=%u",
+                      __atomic_load_n( &wine_nx_link_active, __ATOMIC_RELAXED ),
+                      __atomic_load_n( &wine_nx_link_reuses, __ATOMIC_RELAXED ),
+                      __atomic_load_n( &wine_nx_link_fallbacks, __ATOMIC_RELAXED ) );
+#endif
+#endif
         }
+        FLUSH_STAGE( 4 );
         if (ticks % 10 == 0) startup_poll();
+        FLUSH_STAGE( 5 );
         if (ticks % 50 == 0) wine_nx_perf_report();
         if (ticks % 5 == 0)
         {
             extern int horizon_registry_flush(void);
+            FLUSH_STAGE( 6 );
             horizon_registry_flush();
         }
+        FLUSH_STAGE( 7 );
         if (ticks % 10 == 0) wine_nx_thread_balance();
+        FLUSH_STAGE( 8 );
         if (ticks % 10 == 0)
         {
             /* The hot shader copies give way before the program runs out: they
              * go under 96 MB free and come back over 144 MB (and OOM paths also
              * call wine_nx_shader_ram_reclaim directly). */
             static int low;
+#ifdef __SWITCH2__
+            unsigned long long left = heapGetFreeSize();
+#else
             struct mallinfo heap = mallinfo();
             extern char *fake_heap_start, *fake_heap_end;
             unsigned long long size = (unsigned long long)(fake_heap_end - fake_heap_start);
             unsigned long long left = heap.fordblks + (size > heap.arena ? size - heap.arena : 0);
+#endif
 
             if (!low && left < (96ull << 20))
             {
@@ -394,15 +528,21 @@ static void *log_flusher( void *arg )
                 log_line( "[SHADER-RAM] %llu MB free: hot copies kept again", left >> 20 );
             }
         }
+        FLUSH_STAGE( 9 );
         runtime_alternate_clean();
         {
-            /* A write to the card holds up the program's own reads from it.
-             * While it starts the log is wanted at once; once it draws, the
-             * log and its remote copy go out every ten seconds, and a line
-             * that matters still goes at once (log_line_is_urgent). */
+            /* Games can continue loading long after presentation starts.
+             * Bound missing log tails during that interval without blocking
+             * the rendering thread or increasing remote snapshot traffic. */
             int drawing = startup_successful_presents() != 0;
+            unsigned interval = 50;
+#ifdef __SWITCH2__
+            static unsigned first_draw;
+            if (drawing && !first_draw) first_draw = ticks;
+            if (drawing && ticks - first_draw < 300) interval = 5;
+#endif
 
-            if (!drawing || ticks % 50 == 0)
+            if (!drawing || ticks % interval == 0)
             {
                 pthread_mutex_lock( &log_mutex );
                 fflush( log_file );
@@ -413,33 +553,89 @@ static void *log_flusher( void *arg )
         }
         /* Writes held back from the card, the log's own among them: they
          * reach it as soon as they did when every write went straight out. */
+        FLUSH_STAGE( 10 );
         wine_nx_sd_cache_flush();
-        wine_nx_vk_screen_idle( 0 );
+        FLUSH_STAGE( 11 );
+        if (!__atomic_load_n( &log_flusher_quit, __ATOMIC_ACQUIRE )) wine_nx_vk_screen_idle( 0 );
     }
+    FLUSH_STAGE( 12 );
     return NULL;
 }
+
+#ifdef __SWITCH2__
+/* A native thread lets us wait for actual termination with a deadline.
+ * pthread_join has no timeout on libounce. */
+static void log_flusher_entry( void *arg )
+{
+    log_flusher( arg );
+}
+
+static int start_switch2_flusher( void )
+{
+    if (R_FAILED( threadCreate( &log_flusher_thread, log_flusher_entry, NULL, NULL,
+                                0x40000, 0x38, -2 ) )) return 0;
+    if (R_SUCCEEDED( threadStart( &log_flusher_thread ) )) return 1;
+    threadClose( &log_flusher_thread );
+    return 0;
+}
+
+static void join_switch2_flusher( void )
+{
+    if (R_FAILED( waitSingle( waiterForThread( &log_flusher_thread ), 2000000000ULL ) ))
+    {
+        /* It may still own a Wine lock. Do not close its handle, reuse the
+         * heap, unmap guest pages or attempt another synchronous SD write. */
+        hen_health_phase( 10 );
+        hen_health_stop();
+        svcExitProcess();
+    }
+    threadClose( &log_flusher_thread );
+}
+#endif
 
 /* A running thread keeps its stack, which libnx maps out of the heap, lent to
  * the mapping: the loader then cannot reset the heap and gives up with
  * InvalidMemoryState. Every thread this runtime owns has to end before it does. */
 /* Its stack is heap lent to it, like every thread's, so it has to end and be
  * waited for before the loader can take the process back. */
-static void stop_stall_watch( void )
+static int stop_stall_watch( void )
 {
-    if (!stall_watch_running) return;
+    if (!stall_watch_running) return 1;
     stall_watch_running = 0;
     __atomic_store_n( (int *)&stall_watch_quit, 1, __ATOMIC_RELAXED );
     if (R_SUCCEEDED( waitSingle( waiterForThread( &stall_watch_thread ), 3000000000ULL ) ))
         threadClose( &stall_watch_thread );
-    else log_line( "[EXIT] the stall watch did not end; its stack stays lent out" );
+    else
+    {
+        log_line( "[EXIT] the stall watch did not end; its stack stays lent out" );
+        return 0;
+    }
+    return 1;
 }
+
+#ifdef __SWITCH2__
+/* A manual game exit never returns this address space to the loader. Keep
+ * the independent input thread alive through worker joins and unmapping. */
+static u64 manual_quit_tick;
+static int manual_quit(void)
+{
+    return __atomic_load_n( &manual_quit_tick, __ATOMIC_ACQUIRE ) != 0;
+}
+#endif
 
 static void stop_log_flusher( void )
 {
-    stop_stall_watch();
+#ifdef __SWITCH2__
+    if (!manual_quit())
+#endif
+        stop_stall_watch();
     if (!log_flusher_running) return;
-    __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELAXED );
+    __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELEASE );
+#ifdef __SWITCH2__
+    join_switch2_flusher();
+#else
     pthread_join( log_flusher_thread, NULL );
+#endif
     log_flusher_running = 0;
 }
 
@@ -482,6 +678,9 @@ static void log_line( const char *fmt, ... )
     if (len > (int)sizeof(line) - 2) len = sizeof(line) - 2;
     line[len++] = '\n';
     line[len] = 0;
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    if (!strncmp(line, "Mono: GC_", 9)) nx_crash_managed_gc(line);
+#endif
     {
         int expected = 0, fault = wine_nx_fault_kind( line );
         if (fault && __atomic_compare_exchange_n( &runtime_fault_kind, &expected, fault, 0,
@@ -489,26 +688,31 @@ static void log_line( const char *fmt, ... )
             __atomic_store_n( &runtime_fault_tick, armGetSystemTick(), __ATOMIC_RELEASE );
     }
 
-    /* Syscall traces stay in the file: each console update presents a frame. */
-    if (on_main && strncmp( line, "[SYSCALL]", 9 )) fputs( line, stdout );
+    /* Syscall and Vulkan traces stay in the file: each console update presents a frame. */
+    on_main = on_main && strncmp( line, "[SYSCALL]", 9 ) && strncmp( line, "[NXVK BOOT]", 11 );
+    if (on_main) fputs( line, stdout );
 
     if (log_file && log_line_is_kept( line ) && log_lock_bounded())
     {
         /* One write per line, so concurrent threads never interleave. */
         unsigned int dropped = __atomic_exchange_n( &log_lines_dropped, 0, __ATOMIC_RELAXED );
+        int flush = !log_flusher_running || log_line_is_urgent( line );
 
         if (dropped) fprintf( log_file, "[LOG] %u lines dropped while the card was busy\n", dropped );
         wine_nx_log_tail_append( &remote_log_tail, line, len );
         fwrite( line, 1, len, log_file );
-        if (!log_flusher_running || log_line_is_urgent( line )) fflush( log_file );
+        if (flush) fflush( log_file );
         if (game_log_file)
         {
             fwrite( line, 1, len, game_log_file );
-            if (!log_flusher_running || log_line_is_urgent( line )) fflush( game_log_file );
+            if (flush) fflush( game_log_file );
         }
         pthread_mutex_unlock( &log_mutex );
     }
-    if (on_main && strncmp( line, "[SYSCALL]", 9 )) consoleUpdate( NULL );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    if (fex_boot_line(line)) wine_nx_sd_cache_flush();
+#endif
+    if (on_main) consoleUpdate( NULL );
 }
 
 /* A program's own log, kept from the moment it is about to start: everything
@@ -533,7 +737,12 @@ static void open_game_log( const char *target )
     base = base ? base + 1 : target;
     if (!base[0]) return;
     snprintf( startup_name, sizeof(startup_name), "%s", base );
+#ifdef __SWITCH2__
+    trace_loader = wine_nx_runtime_verbose;
+#endif
     __atomic_store_n( &runtime_fault_kind, 0, __ATOMIC_RELEASE );
+    __atomic_store_n( &runtime_steam_load_failed, 0, __ATOMIC_RELEASE );
+    __atomic_store_n( &runtime_mono_missing, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &runtime_fault_tick, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &startup_started, armGetSystemTick(), __ATOMIC_RELEASE );
     __atomic_store_n( &game_diagnostics_active, 1, __ATOMIC_RELEASE );
@@ -588,6 +797,19 @@ static const char *startup_label( int stage )
     case STARTUP_PRESENTED: return "Graphics API reports successful presentation";
     default: return "Preparing runtime";
     }
+}
+
+/* Preserve the last completed handoff if the launcher or loader terminates
+ * the process before the background SD flush can run. */
+static void startup_checkpoint( const char *message )
+{
+    if (!__atomic_load_n( &game_diagnostics_active, __ATOMIC_ACQUIRE )) return;
+    log_line( "[STARTUP] %s", message );
+    if (!log_lock_bounded()) return;
+    if (log_file) fflush( log_file );
+    if (game_log_file) fflush( game_log_file );
+    pthread_mutex_unlock( &log_mutex );
+    wine_nx_sd_cache_flush();
 }
 
 static void startup_set( enum startup_stage stage )
@@ -702,11 +924,83 @@ static void startup_poll( void )
               presentations, windows, startup_successful_presents() );
 }
 
+/* Keep a separate pad state so a blocked framebuffer or compositor cannot
+ * prevent the quit chord from reaching the normal Wine shutdown path. */
+#define WINE_NX_QUIT_CHORD_NS 1000000000ull
+void wine_nx_request_quit( const char *why );
+
+static int quit_chord_held( u64 buttons, u64 now, u64 *since )
+{
+    const u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
+
+    if ((buttons & chord) != chord) *since = 0;
+    else if (!*since) *since = now;
+    else if (armTicksToNs( now - *since ) >= WINE_NX_QUIT_CHORD_NS) return 1;
+    return 0;
+}
+
+#ifdef __SWITCH2__
+/* Only count quiet time while actually sampling a connected controller.
+ * A pause in polling is not evidence that the game was idle. */
+struct pad_observation { u64 previous, quiet_since; };
+
+static u64 observe_pad( struct pad_observation *state, const PadState *pad, u64 now )
+{
+    u64 gap = state->previous ? armTicksToNs( now - state->previous ) : 0;
+    state->previous = now;
+    if (gap >= 2000000000ULL)
+    {
+        nx_native_worker( 0, "controller poll gap (ms)", gap / 1000000ULL );
+        state->quiet_since = 0;
+    }
+    if (!padIsConnected( pad ) || padGetButtons( pad )) state->quiet_since = 0;
+    else
+    {
+        if (!state->quiet_since) state->quiet_since = now;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            HidAnalogStickState stick = padGetStickPos( pad, i );
+            if (stick.x < -8000 || stick.x > 8000 || stick.y < -8000 || stick.y > 8000)
+                state->quiet_since = 0;
+        }
+    }
+    return state->quiet_since ? armTicksToNs( now - state->quiet_since ) / 1000000ULL : 0;
+}
+
+/* Sample without taking a Wine, display, or thread registry lock. */
+static void report_guest_startup( unsigned int seconds, int connected )
+{
+    char health[HEN_HEALTH_LINE_SIZE];
+    hen_health_format( health, sizeof(health) );
+    if (health[0]) log_line( "%s", health );
+    extern ULONGLONG wine_nx_box64_runs_total __attribute__((weak));
+    extern ULONGLONG wine_nx_box64_executed_total __attribute__((weak));
+    extern ULONGLONG wine_nx_box64_last_timeout_rip __attribute__((weak));
+    extern LONG wine_nx_box64_live_engines __attribute__((weak));
+    extern unsigned int wine_nx_syscalls __attribute__((weak));
+
+    if (startup_successful_presents() || !&wine_nx_box64_runs_total || !&wine_nx_box64_live_engines) return;
+    log_line( "[NXINPUT] startup_s=%u connected=%d interpreter_runs=%llu active=%d syscalls=%u instructions=%llu last_batch_rip=%#llx",
+              seconds, connected, (unsigned long long)__atomic_load_n( &wine_nx_box64_runs_total, __ATOMIC_RELAXED ),
+              (int)__atomic_load_n( &wine_nx_box64_live_engines, __ATOMIC_RELAXED ),
+              &wine_nx_syscalls ? __atomic_load_n( &wine_nx_syscalls, __ATOMIC_RELAXED ) : 0,
+              &wine_nx_box64_executed_total ? (unsigned long long)__atomic_load_n( &wine_nx_box64_executed_total, __ATOMIC_RELAXED ) : 0,
+              &wine_nx_box64_last_timeout_rip ? (unsigned long long)__atomic_load_n( &wine_nx_box64_last_timeout_rip, __ATOMIC_RELAXED ) : 0 );
+}
+#endif
+
 static void stall_watch( void *arg )
 {
     extern unsigned int wine_nx_gl_swaps __attribute__((weak));
     extern unsigned int wine_nx_vk_presents __attribute__((weak));
     unsigned int quiet = 0, last_frames = ~0u, reported = 0;
+#ifdef __SWITCH2__
+    PadState pad;
+    int input_ready = 0, attempted = 0;
+    struct pad_observation observation = {0};
+    u64 chord_since = 0, quiet_ms = 0;
+    unsigned int last_report = 0, last_health = 0, image_watermark = 0;
+#endif
 
     (void)arg;
     while (!__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ))
@@ -716,7 +1010,73 @@ static void stall_watch( void *arg )
 
         /* Five seconds, in slices, so quitting does not wait for them. */
         for (i = 0; i < 50 && !__atomic_load_n( (int *)&stall_watch_quit, __ATOMIC_RELAXED ); i++)
+        {
             svcSleepThread( 100000000LL );
+#ifdef __SWITCH2__
+            u64 requested = __atomic_load_n( &manual_quit_tick, __ATOMIC_ACQUIRE );
+            if (requested)
+            {
+                /* No Wine, SD or display locks on this fallback path. */
+                if (armTicksToNs( armGetSystemTick() - requested ) >= 15000000000ULL)
+                    svcExitProcess();
+                continue;
+            }
+            if (!__atomic_load_n( &game_diagnostics_active, __ATOMIC_ACQUIRE )) continue;
+            /* The launcher no longer pumps applet notifications during guest execution. */
+            if (!appletMainLoop())
+            {
+                wine_nx_request_quit( "HOS exit request" );
+                continue;
+            }
+            if (!attempted)
+            {
+                attempted = 1;
+                input_ready = R_SUCCEEDED( hidInitialize() );
+                if (input_ready) padInitializeDefault( &pad );
+                log_line( "[NXINPUT] independent quit polling %s", input_ready ? "ready" : "unavailable" );
+            }
+            if (input_ready)
+            {
+                padUpdate( &pad );
+                const u64 buttons = padGetButtons( &pad );
+                quiet_ms = observe_pad( &observation, &pad, armGetSystemTick() );
+                nx_hot_buttons((buttons & (HidNpadButton_StickL | HidNpadButton_StickR)) ==
+                               (HidNpadButton_StickL | HidNpadButton_StickR));
+                hen_health_input( padIsConnected( &pad ), (buttons & HidNpadButton_Plus ? 1 : 0) |
+                                  (buttons & HidNpadButton_Minus ? 2 : 0) );
+                if (quit_chord_held( buttons, armGetSystemTick(), &chord_since ))
+                    wine_nx_request_quit( "+ and - held (independent poll)" );
+            }
+            if (manual_quit()) continue;
+            /* Retain FEX, mapping and fault counts during gameplay as well
+             * as startup. A resume should produce one sample, never a burst. */
+            {
+                u64 start = __atomic_load_n( &startup_started, __ATOMIC_ACQUIRE );
+                unsigned int seconds = armTicksToNs( armGetSystemTick() - start ) / 1000000000ULL;
+                if (seconds > last_report)
+                {
+                    extern unsigned int wine_nx_health_maps, wine_nx_health_unmaps;
+                    unsigned mapped = __atomic_load_n( &wine_nx_health_maps, __ATOMIC_RELAXED );
+                    unsigned unmapped = __atomic_load_n( &wine_nx_health_unmaps, __ATOMIC_RELAXED );
+                    unsigned level = mapped > unmapped ? (mapped - unmapped) / 256 : 0;
+                    last_report = seconds;
+                    if (seconds <= 15 || level > image_watermark || seconds - last_health >= 5)
+                    {
+                        last_health = seconds;
+                        report_guest_startup( seconds, input_ready && padIsConnected( &pad ) );
+                        log_line( "[NXINPUT] elapsed_s=%u connected=%d pad_quiet_ms=%llu focus=%d mode=%d",
+                                  seconds, input_ready && padIsConnected( &pad ), (unsigned long long)quiet_ms,
+                                  appletGetFocusState(), appletGetOperationMode() );
+                    }
+                    if (level > image_watermark) image_watermark = level;
+                }
+            }
+#endif
+        }
+        if (__atomic_load_n( &stall_watch_quit, __ATOMIC_RELAXED )) break;
+#ifdef __SWITCH2__
+        if (manual_quit()) continue;
+#endif
         if (!__atomic_load_n( &game_diagnostics_active, __ATOMIC_ACQUIRE ))
         {
             quiet = reported = 0;
@@ -727,6 +1087,16 @@ static void stall_watch( void *arg )
                  (&wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0) +
                  wine_nx_compositor_frames_fast() +
                  (&wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0);
+#ifdef __SWITCH2__
+        if (quiet == 1 && frames == last_frames && frames && wine_nx_runtime_verbose)
+        {
+            extern u64 wine_nx_xinput_last_poll;
+            u64 poll = __atomic_load_n( &wine_nx_xinput_last_poll, __ATOMIC_RELAXED );
+            u64 now = armGetSystemTick();
+            log_line( "[XINPUT] stall at %u frames, last connected gamepad read %lld ms ago",
+                      frames, poll && now >= poll ? (long long)(armTicksToNs(now-poll)/1000000) : -1LL );
+        }
+#endif
         if (frames != last_frames) { quiet = 0; reported = 0; }
         else quiet++;
         last_frames = frames;
@@ -736,14 +1106,212 @@ static void stall_watch( void *arg )
         {
             log_line( "[STALL] no frame drawn for %u s; where the threads are standing", quiet * 5 );
             wine_nx_threads_report_stalled();
+#ifdef __SWITCH2__
+            extern void horizon_report_active_waits(void) __attribute__((weak));
+            if (horizon_report_active_waits) horizon_report_active_waits();
+#endif
             reported++;
         }
+#ifdef __SWITCH2__
+        /* Keep sampling long waits after the initial three stall reports,
+         * without suspending any workers. */
+        else if (!frames && quiet && !(quiet % 6) && wine_nx_runtime_verbose)
+        {
+            nx_jit_report();
+            wine_nx_pending_wait_report();
+        }
+#endif
     }
+#ifdef __SWITCH2__
+    if (input_ready) hidExit();
+#endif
 }
 
 
+#ifdef __SWITCH2__
+/* Keep the last worker exit visible even if HOS ends the app before the
+ * next periodic SD flush. Bound this diagnostic to startup workers. */
+void wine_nx_worker_checkpoint( unsigned int tid, const char *step )
+{
+    static unsigned int count;
+    nx_native_worker( tid, step, 0 );
+    if (runtime_log_failures_only || manual_quit() || startup_successful_presents() ||
+        !wine_nx_runtime_verbose ||
+        __atomic_fetch_add( &count, 1, __ATOMIC_RELAXED ) >= 256) return;
+    log_line( "[EXIT] worker tid=%u %s", tid, step );
+    wine_nx_sd_cache_flush();
+}
+#endif
+
+#ifdef __SWITCH2__
+void wine_nx_trace_ec_alloc( void *slot, void *base, SIZE_T size, ULONG type, NTSTATUS status, BOOL stub )
+{
+    MemoryInfo info;
+    u32 page_info;
+    int perm = -1;
+    if (!trace_loader) return;
+    if (!status && R_SUCCEEDED( svcQueryMemory( &info, &page_info, (uintptr_t)base ) ))
+        perm = info.perm;
+    log_line( "[PEMAP] RWX slot=%p base=%p size=%#lx type=%x status=%08x stub=%d native_perm=%d",
+              slot, base, (unsigned long)size, type, status, stub, perm );
+}
+#endif
+
+#ifdef __SWITCH2__
+/* Validate the actual execute permission before handing the PC to the
+ * ARM64EC return thunk. A stale page bitmap must not cause a native jump. */
+int nx_ec_startup_check(int entering,uint64_t entry,uint64_t pc,uint64_t sp,
+                        uint64_t arg,uint64_t r8,uint64_t ax,unsigned status)
+{
+    if (!trace_loader) return 0;
+    if (!ec_window.seq) ec_window.seq=1;
+    if (ec_window.seq>4096) return 0;
+    MemoryInfo m={0};
+    u32 page;
+    int known=!entering && !status && R_SUCCEEDED(svcQueryMemory(&m,&page,pc));
+    int bad=!entering && !status && nx_ec_bad_target(pc,known,m.perm & Perm_X);
+    unsigned seq=ec_window.seq;
+    if (bad || nx_ec_note(&ec_window,entering,pc,status))
+        log_line("[EC-START] %s seq=%u entry=%llx pc=%llx sp=%llx arg=%llx r8=%llx ax=%llx status=%08x perm=%d reject=%d",
+            entering ? "enter" : "return",seq,(unsigned long long)entry,(unsigned long long)pc,
+            (unsigned long long)sp,(unsigned long long)arg,(unsigned long long)r8,(unsigned long long)ax,status,known ? (int)m.perm : -1,bad);
+    return bad;
+}
+#endif
+
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+__thread unsigned int wine_nx_loader_blocks;
+
+void wine_nx_fex_loader_block(unsigned long long rip, unsigned long long bytes)
+{
+    log_line("[GUEST-IMAGE] compiled guest=%08llx bytes=%llu", rip, bytes);
+}
+
+void wine_nx_fex_exception_trace(unsigned code, unsigned eip, unsigned esp, unsigned first,
+                                 unsigned long long address)
+{
+    log_line("[GUEST-IMAGE] exception=%08x eip=%08x esp=%08x first=%u address=%llx",
+             code, eip, esp, first, address);
+}
+
+void wine_nx_fex_map_stage(unsigned int base, unsigned int stage)
+{
+    if (stage == 20 || stage == 21)
+    {
+        nx_crash_managed_page(stage == 20 ? "fex_read_data" : "fex_read_code", base);
+        return;
+    }
+    if (stage == 18 || stage == 19)
+    {
+        nx_crash_managed_page(stage == 18 ? "fex_live_call" : "fex_live_jump", base);
+        return;
+    }
+    if (stage == 17)
+    {
+        log_line( "[FAIL] FEX could not compile managed guest code page=%08x", base );
+        return;
+    }
+    if (stage == 15 || stage == 16)
+    {
+        nx_crash_managed_page(stage == 15 ? "fex_reuse" : "fex_rwx_reserve", base);
+        return;
+    }
+    if (stage == 14)
+    {
+        log_line( "[MONO] managed x86 compilation synchronized with memory notifications" );
+        return;
+    }
+    if (stage == 13)
+    {
+        log_line( "[MONO] managed x86 using guest lookup for direct branches" );
+        return;
+    }
+    if (stage == 12)
+    {
+        if (nx_crash_managed_invalidate(base))
+            log_line( "[MONO] revalidating modified code page=%08x", base );
+        return;
+    }
+    if (stage == 11)
+    {
+        nx_crash_managed_start();
+        log_line( "[MONO] managed x86 using guest return lookup" );
+        return;
+    }
+    if (stage == 9 || stage == 10)
+    {
+        log_line( "%s", stage == 9 ? "[MONO] FEX detected the Mono runtime" :
+                  "[WOW64] restored FEX return stack after a nested callback" );
+        return;
+    }
+    static const char *const names[] = { "", "map callback", "path resolved", "permissions ready", "image ready",
+                                         "map lock released", "map syscall returned to FEX", "writable code changed",
+                                         "thread using guest return lookup" };
+    static unsigned int count;
+    if (!stage || stage >= ARRAY_SIZE(names) || !__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) ||
+        __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) >= 288) return;
+    if (stage == 5)
+    {
+        static unsigned int maps;
+        extern __thread unsigned int wine_nx_loader_calls;
+        /* Bound synchronous tracing to the early dependency walk. */
+        if (__atomic_fetch_add(&maps, 1, __ATOMIC_RELAXED) == 8)
+        {
+            wine_nx_loader_calls = 96;
+            wine_nx_loader_blocks = 64;
+        }
+    }
+    log_line("[GUEST-IMAGE] %s=%08x %s", stage == 6 ? "return_page" : stage == 7 ? "guest_page" : "base",
+             base, names[stage]);
+}
+
+void wine_nx_fex_range(const void *rx, size_t size)
+{
+    static unsigned int ranges;
+    if (__atomic_fetch_add(&ranges, 1, __ATOMIC_RELAXED) < 32)
+        log_line("[FEX-BOOT] code bitmap status=00000000 size=%zu rx=%p", size, rx);
+}
+
+void wine_nx_fex_boot(const char *event, unsigned int status, unsigned long long size)
+{
+    if (!status && !__atomic_load_n(&fex_boot_trace, __ATOMIC_RELAXED))
+    {
+        /* A later cache expansion happens on a live translation worker. */
+        static unsigned int growth_events;
+        if (strcmp(event, "allocate") && strcmp(event, "code bitmap")) return;
+        if (__atomic_fetch_add(&growth_events, 1, __ATOMIC_RELAXED) >= 32) return;
+    }
+    log_line("[FEX-BOOT] %s status=%08x size=%llu", event, status, size);
+    if (!status && !strcmp(event, "first block"))
+    {
+        extern __thread unsigned int wine_nx_loader_calls;
+        wine_nx_loader_calls = 0;
+        __atomic_store_n(&fex_boot_trace, 0, __ATOMIC_RELAXED);
+    }
+}
+#endif
+
 void wine_nx_runtime_trace( const char *msg )
 {
+    if (strstr( msg, ":err:mscoree:CLRRuntimeInfo_GetRuntimeHost Wine Mono is not installed" ))
+        __atomic_store_n( &runtime_mono_missing, 1, __ATOMIC_RELEASE );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    /* A dialog can complete several layout steps between sampler drains.
+     * Capture the first subsequent translations and native calls on its worker. */
+    if (__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) &&
+        !strcmp(msg, "[NXRICH] fit ready") && !runtime_log_failures_only)
+    {
+        static unsigned int traced;
+        if (!__atomic_exchange_n(&traced, 1, __ATOMIC_RELAXED))
+        {
+            extern __thread unsigned int wine_nx_loader_calls;
+            wine_nx_loader_blocks = 64;
+            /* RichEdit and child enumeration alone consumed 24 calls. Keep
+             * the button callbacks and subsequent dialog messages visible. */
+            wine_nx_loader_calls = 80;
+        }
+    }
+#endif
     log_line( "%s", msg );
 }
 
@@ -754,8 +1322,15 @@ void wine_nx_runtime_trace( const char *msg )
 int wine_nx_runtime_verbose;
 static enum launcher_d3d_renderer runtime_d3d;
 static enum dxvk_source runtime_dxvk_source;
+#include "../fex/guest_image.h"
+static struct nx_guest_image runtime_guest_image;
+static int runtime_managed_x86;
 static int runtime_fex;
 static int runtime_four_cores;
+#ifdef __SWITCH2__
+int wine_nx_box64_allow_returns;
+int wine_nx_box64_fast_direct, wine_nx_box64_fast_ret;
+#endif
 static int runtime_dxvk_hud;
 static char runtime_vkd3d_version[32];
 static char runtime_dxvk_version[32];
@@ -808,6 +1383,174 @@ static int parse_dinput_gamepad_mode( const char *val )
         return 2;
     return 1;
 }
+
+#ifdef __SWITCH2__
+int wine_nx_vk_boot_trace_enabled(void)
+{
+    return !runtime_log_failures_only && wine_nx_runtime_verbose;
+}
+
+/* Only the thread returning from the first game PSO needs this short
+ * trace. Record both directions even for operations outside the GPU counters. */
+static __thread unsigned int post_pipeline_steps;
+void wine_nx_post_pipeline( const char *phase, unsigned long long pc, unsigned long long target, unsigned int code, unsigned long long arg )
+{
+    if (!post_pipeline_steps) return;
+    if (manual_quit() || startup_successful_presents())
+    {
+        post_pipeline_steps = 0;
+        return;
+    }
+    --post_pipeline_steps;
+    log_line( "[VKSTEP] post=%u %s pc=%llx target=%llx code=%x arg=%llx",
+              64 - post_pipeline_steps, phase, pc, target, code, arg );
+    wine_nx_sd_cache_flush();
+}
+
+/* Periodic GPU samples can miss a whole driver call between two ticks.
+ * Persist a bounded window around the first game shaders after VKD3D boot. */
+void wine_nx_vk_checkpoint( const char *name, unsigned int serial, int returning, int result )
+{
+    static unsigned int count;
+    if (manual_quit() || startup_successful_presents() || !wine_nx_runtime_verbose ||
+        __atomic_fetch_add( &count, 1, __ATOMIC_RELAXED ) >= 96) return;
+    if (returning && serial == 1 && !strcmp( name, "vkCreateGraphicsPipelines" ))
+        post_pipeline_steps = 64;
+    log_line( "[VKSTEP] %s #%u %s rc=%d thread=%x sp=%p", name, serial,
+              returning ? "returned" : "entered", result, threadGetCurHandle(), &serial );
+    wine_nx_sd_cache_flush();
+}
+
+/* Keep service IPC and driver compilation off Wine's mapped stacks.
+ * A failure return means the callback never started and may run inline. */
+static Result run_native_job( void (*fn)(void *), void *args, size_t stack_size )
+{
+    Thread worker;
+    Result rc = threadCreate( &worker, fn, args, NULL, stack_size, 0x3a, -2 );
+    if (R_FAILED(rc)) return rc;
+    rc = threadStart( &worker );
+    if (R_FAILED(rc))
+    {
+        threadClose( &worker );
+        return rc;
+    }
+    /* Never retry the callback or release its parameters after start. */
+    if (R_FAILED( threadWaitForExit( &worker ) ))
+    {
+        if (R_FAILED( waitSingle( waiterForThread( &worker ), UINT64_MAX ) ))
+            svcExitProcess();
+    }
+    threadClose( &worker );
+    return 0;
+}
+
+int wine_nx_resolve_native( void (*resolve)(void *), void *args )
+{
+    static unsigned active;
+    Result rc;
+    if (!horizon_uses_kaihen_guest_vm() || manual_quit()) return 0;
+    if (__atomic_fetch_add(&active, 1, __ATOMIC_RELAXED) >= 4)
+    {
+        __atomic_fetch_sub(&active, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    u64 start = armGetSystemTick();
+    rc = run_native_job( resolve, args, 256 * 1024 );
+    __atomic_fetch_sub(&active, 1, __ATOMIC_RELAXED);
+    log_line( "[GAI] native worker rc=%x elapsed_us=%llu", rc,
+              (unsigned long long)(armTicksToNs(armGetSystemTick() - start) / 1000) );
+    return !R_FAILED(rc);
+}
+
+/* Both 64-bit D3D paths enter the same OunceVK compiler on Wine's mapped
+ * stacks. VKD3D can also submit a large batch after its splash frame. */
+int wine_nx_vk_startup_compiler(void)
+{
+    unsigned int frames = runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D ? 2 :
+                          runtime_d3d == LAUNCHER_D3D_DXVK ? 1 : 0;
+    return frames && horizon_uses_kaihen_guest_vm() &&
+           startup_successful_presents() < frames && !manual_quit();
+}
+
+/* UE precache workers can enter the native shader compiler at the same
+ * time as background and render workers. Bound transient memory per process.
+ * Keep calls synchronous and release the mutex before entering the driver. */
+static int limit_ue_pipelines;
+static unsigned int pipeline_waits;
+static pthread_mutex_t pipeline_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pipeline_available = PTHREAD_COND_INITIALIZER;
+static unsigned int pipeline_active;
+__thread unsigned int wine_nx_vk_compiling;
+
+struct pipeline_job
+{
+    void (*compile)(void *);
+    void *args;
+};
+
+static void run_pipeline_job( void *opaque )
+{
+    const struct pipeline_job *job = opaque;
+    wine_nx_vk_compiling = 1;
+    job->compile( job->args );
+    wine_nx_vk_compiling = 0;
+}
+
+int wine_nx_vk_compile_native( void (*compile)(void *), void *args )
+{
+    struct pipeline_job job = { compile, args };
+    int native = wine_nx_vk_startup_compiler();
+    /* DXVK can compile on render threads as well as its compiler pool.
+     * Bound the extra 8 MiB stacks during the first frame. */
+    int limited = (native && runtime_d3d == LAUNCHER_D3D_DXVK) ||
+                  (__atomic_load_n( &limit_ue_pipelines, __ATOMIC_ACQUIRE ) && !manual_quit());
+
+    if (wine_nx_vk_compiling || (!native && !limited)) return 0;
+    if (limited)
+    {
+        pthread_mutex_lock( &pipeline_mutex );
+        if (pipeline_active >= 2) __atomic_fetch_add( &pipeline_waits, 1, __ATOMIC_RELAXED );
+        while (pipeline_active >= 2) pthread_cond_wait( &pipeline_available, &pipeline_mutex );
+        ++pipeline_active;
+        pthread_mutex_unlock( &pipeline_mutex );
+    }
+    if (native)
+    {
+        Result rc = run_native_job( run_pipeline_job, &job, 8 * 1024 * 1024 );
+        if (R_FAILED(rc))
+        {
+            log_line( "[VKPSO] native compiler unavailable rc=%x, compiling inline", rc );
+            if (!limited) return 0;
+            run_pipeline_job( &job );
+        }
+    }
+    else run_pipeline_job( &job );
+    if (limited)
+    {
+        pthread_mutex_lock( &pipeline_mutex );
+        --pipeline_active;
+        pthread_cond_signal( &pipeline_available );
+        pthread_mutex_unlock( &pipeline_mutex );
+    }
+    return 1;
+}
+
+void wine_nx_vk_pipeline_info( unsigned int serial, unsigned int count, unsigned long long flags,
+                               unsigned int stages, unsigned int parts, unsigned int links,
+                               unsigned int colors, unsigned int depth, unsigned int dynamic_rendering )
+{
+    if (manual_quit() || startup_successful_presents() || !wine_nx_runtime_verbose) return;
+    log_line( "[VKPSO] #%u count=%u flags=%llx stages=%x library_parts=%x links=%u dynamic_rendering=%u colors=%u depth=%u",
+              serial, count, flags, stages, parts, links, dynamic_rendering, colors, depth );
+    wine_nx_sd_cache_flush();
+}
+
+void wine_nx_vk_boot_trace( const char *operation, const int *result )
+{
+    if (result) log_line( "[NXVK BOOT] %s returned %d", operation, *result );
+    else log_line( "[NXVK BOOT] %s entered", operation );
+}
+#endif
 
 /* libdrm_nouveau's switch for CPU-cacheable pinned GPU memory, cleared by
  * sdmc:/switch/wine/gl-uncached.txt containing 1. */
@@ -863,11 +1606,91 @@ static int wine_nx_touch_held, wine_nx_touch_x, wine_nx_touch_y, wine_nx_touch_d
 static int wine_nx_pointer_sent_x = WINE_NX_FB_W / 2, wine_nx_pointer_sent_y = WINE_NX_FB_H / 2;
 
 /* Take the screen from the text console and bring up a linear framebuffer. */
+#ifdef __SWITCH2__
+static const char *retry_guest_memory(void)
+{
+    if (!horizon_guest_mappings_available()) return horizon_guest_mapping_error();
+    log_line( "[HMAP] Windows memory check passed on retry" );
+    return NULL;
+}
+
+#define LOAD_DIALOG_NOTICE RUNTIME_LOGS "/unshown-steam-load-error"
+static uintptr_t load_dialog_hwnd, popup_hwnd;
+int wine_nx_dialog_active(void)
+{
+    return !!__atomic_load_n(&popup_hwnd,__ATOMIC_ACQUIRE);
+}
+static pthread_mutex_t popup_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int popup_presenter;
+static u64 fb_failure_tick;
+
+void wine_nx_note_load_dialog( void *hwnd, const char *text, int popup )
+{
+    uintptr_t expected = (uintptr_t)hwnd;
+    if (popup) __atomic_store_n( &popup_hwnd, expected, __ATOMIC_RELEASE );
+    else
+    {
+        __atomic_compare_exchange_n( &popup_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+        expected = (uintptr_t)hwnd;
+    }
+    if (!strcmp( text, "Steam Error | OK | Application load error 6:0000065432" ))
+        __atomic_store_n( &load_dialog_hwnd, expected, __ATOMIC_RELEASE );
+    else
+        __atomic_compare_exchange_n( &load_dialog_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+}
+
+/* No framebuffer is available to dismiss this fatal startup dialog.
+ * Leave a one-shot launcher notice and shut down through the regular quit
+ * path. Starting another graphics backend here leaves Wine workers running
+ * while the error window owns the screen. */
+void wine_nx_failed_dialog_frame( void *hwnd )
+{
+    FILE *notice;
+    int report = 0;
+    if (!hwnd || startup_successful_presents()) return;
+    pthread_mutex_lock( &wine_nx_fb_mutex );
+    if (fb_failure_tick && !wine_nx_gl_window && !wine_nx_fb_ready && !wine_nx_fb_frames &&
+        !wine_nx_compositor_frames_fast() &&
+        __atomic_load_n( &load_dialog_hwnd, __ATOMIC_ACQUIRE ) == (uintptr_t)hwnd)
+        report = !__atomic_exchange_n( &runtime_steam_load_failed, 1, __ATOMIC_ACQ_REL );
+    pthread_mutex_unlock( &wine_nx_fb_mutex );
+    if (!report) return;
+    notice = fopen( LOAD_DIALOG_NOTICE, "w" );
+    if (!notice || fclose( notice )) log_line( "[NXFB] could not save launch error notice" );
+    log_line( "[QUIT] Steam application load error 6:0000065432 could not be displayed" );
+    wine_nx_request_quit( "startup error window unavailable" );
+}
+
+void wine_nx_dialog_hidden( void *hwnd )
+{
+    uintptr_t expected = (uintptr_t)hwnd;
+    __atomic_compare_exchange_n( &load_dialog_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+    expected = (uintptr_t)hwnd;
+    __atomic_compare_exchange_n( &popup_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+}
+
+/* Called with the framebuffer lock held. Only a visible startup popup may
+ * request EGL after a failed framebuffer allocation. */
+static int popup_needs_presenter( void *hwnd )
+{
+    return hwnd && fb_failure_tick && !wine_nx_gl_window && !wine_nx_fb_ready &&
+           !wine_nx_fb_frames && !wine_nx_compositor_frames_fast() &&
+           !__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE ) &&
+           __atomic_load_n( &popup_hwnd, __ATOMIC_ACQUIRE ) == (uintptr_t)hwnd;
+}
+#endif
+
 int wine_nx_fb_init(void)
 {
     Result rc;
     if (wine_nx_fb_ready) return 0;
     if (wine_nx_gl_window) return -1;  /* an OpenGL surface has the screen */
+#ifdef __SWITCH2__
+    if (__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE )) return -1;
+    if (__atomic_load_n( &popup_presenter, __ATOMIC_ACQUIRE )) return -1;
+    if (fb_failure_tick && armTicksToNs( armGetSystemTick() - fb_failure_tick ) < 500000000ULL)
+        return -1;
+#endif
     startup_set( STARTUP_GRAPHICS );
     log_line( "[NXFB] fb_init: taking screen from console" );
     if (wine_nx_console_active)
@@ -879,10 +1702,25 @@ int wine_nx_fb_init(void)
                             WINE_NX_FB_W, WINE_NX_FB_H, PIXEL_FORMAT_RGBA_8888, 3 );
     if (R_FAILED( rc ))
     {
+#ifdef __SWITCH2__
+        fb_failure_tick = armGetSystemTick();
+#endif
         log_line( "[NXFB] framebufferCreate FAILED rc=0x%x", rc );
         return -1;
     }
-    framebufferMakeLinear( &wine_nx_fb );
+    rc = framebufferMakeLinear( &wine_nx_fb );
+    if (R_FAILED( rc ))
+    {
+        framebufferClose( &wine_nx_fb );
+#ifdef __SWITCH2__
+        fb_failure_tick = armGetSystemTick();
+#endif
+        log_line( "[NXFB] framebufferMakeLinear FAILED rc=0x%x", rc );
+        return -1;
+    }
+#ifdef __SWITCH2__
+    fb_failure_tick = 0;
+#endif
     wine_nx_fb_ready = 1;
     log_line( "[NXFB] framebuffer ready %dx%d", WINE_NX_FB_W, WINE_NX_FB_H );
     return 0;
@@ -946,12 +1784,22 @@ void wine_nx_screen_leave_console(void)
  * The display driver asks before giving a window surface a layer, and an
  * OpenGL surface asks before it takes the screen, so the compositor never
  * starts, and never draws, while a program's OpenGL has the screen. */
+static int start_window_presenter(void);
 int wine_nx_compositor_enabled(void)
+{
+#ifdef __SWITCH2__
+    if (!wine_nx_compositor_mode) return __atomic_load_n( &popup_presenter, __ATOMIC_ACQUIRE ) == 1;
+#else
+    if (!wine_nx_compositor_mode) return 0;
+#endif
+    return start_window_presenter();
+}
+
+static int start_window_presenter(void)
 {
     static int cursor_synced;
     int x, y, visible;
 
-    if (!wine_nx_compositor_mode) return 0;
     /* The console shares the NWindow. Leave it from this Wine thread, as the
      * framebuffer does, not from the presenter. */
     if (!wine_nx_compositor_running()) wine_nx_screen_leave_console();
@@ -968,6 +1816,29 @@ int wine_nx_compositor_enabled(void)
     return 1;
 }
 
+#ifdef __SWITCH2__
+int wine_nx_present_popup( void *hwnd )
+{
+    int start, ready = 0;
+    if (startup_successful_presents()) return 0;
+    /* Serialize screen ownership with GL/Vulkan. The presenter itself
+     * needs the framebuffer lock for console and cursor handoff. */
+    pthread_mutex_lock( &popup_mutex );
+    pthread_mutex_lock( &wine_nx_fb_mutex );
+    start = popup_needs_presenter( hwnd );
+    if (start) __atomic_store_n( &popup_presenter, -1, __ATOMIC_RELEASE );
+    pthread_mutex_unlock( &wine_nx_fb_mutex );
+    if (start)
+    {
+        ready = start_window_presenter();
+        __atomic_store_n( &popup_presenter, ready, __ATOMIC_RELEASE );
+        log_line( "[NXFB] startup popup %p EGL presenter ready=%d", hwnd, ready );
+    }
+    pthread_mutex_unlock( &popup_mutex );
+    return ready;
+}
+#endif
+
 /* An OpenGL window surface takes the screen. libnx's framebuffer and EGL cannot
  * both queue buffers to the default NWindow, so the framebuffer is closed, or
  * the compositor gives the screen up, while the surface exists; GDI keeps
@@ -976,17 +1847,28 @@ int wine_nx_compositor_enabled(void)
 void *wine_nx_gl_acquire_window(void)
 {
     startup_set( STARTUP_GRAPHICS );
+#ifdef __SWITCH2__
+    pthread_mutex_lock( &popup_mutex );
+#endif
     int compositor = wine_nx_compositor_enabled();
     NWindow *window = NULL;
 
     pthread_mutex_lock( &wine_nx_fb_mutex );
-    if (!wine_nx_gl_window && !wine_nx_fb_lock_depth)
+    if (!wine_nx_gl_window && !wine_nx_fb_lock_depth
+#ifdef __SWITCH2__
+        && !__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE )
+#endif
+       )
     {
         if (compositor)
             ;  /* suspended below, without this lock, as it waits for the presenter */
         else if (wine_nx_fb_ready)
         {
             framebufferClose( &wine_nx_fb );
+#ifdef __SWITCH2__
+            Result layer_rc = nwindowReleaseVi2Layer( nwindowGetDefault() );
+            log_line( "[NXFB] framebuffer VI2 release rc=%#x", layer_rc );
+#endif
             wine_nx_fb_ready = 0;
             wine_nx_fb_pending_bits = NULL;
             wine_nx_fb_pending_stride = 0;
@@ -1002,6 +1884,14 @@ void *wine_nx_gl_acquire_window(void)
     }
     pthread_mutex_unlock( &wine_nx_fb_mutex );
     if (window && compositor) wine_nx_compositor_suspend();
+#ifdef __SWITCH2__
+    if (window && compositor && __atomic_load_n( &popup_presenter, __ATOMIC_ACQUIRE ) == 1)
+    {
+        Result rc = nwindowReleaseVi2Layer( window );
+        log_line( "[NXFB] popup VI2 release rc=%#x", rc );
+    }
+    pthread_mutex_unlock( &popup_mutex );
+#endif
     if (window) nwindowSetDimensions( window, WINE_NX_FB_W, WINE_NX_FB_H );
     log_line( "[NXGL] %s", window ? "screen handed to an OpenGL surface" : "screen busy; OpenGL surface refused" );
     return window;
@@ -1074,7 +1964,10 @@ void wine_nx_vk_screen_idle( int now )
 {
     int release = 0;
 
-    pthread_mutex_lock( &wine_nx_fb_mutex );
+    /* A timer tick can retry later. Never block SD writeback behind a
+     * renderer that owns the framebuffer during swapchain setup. */
+    if (now) pthread_mutex_lock( &wine_nx_fb_mutex );
+    else if (pthread_mutex_trylock( &wine_nx_fb_mutex )) return;
     if (wine_nx_vk_screen && !wine_nx_vk_swapchains &&
         (now || armTicksToNs( armGetSystemTick() - wine_nx_vk_idle_tick ) >= WINE_NX_VK_IDLE_NS))
     {
@@ -1298,11 +2191,7 @@ unsigned int wine_nx_pad_key_state;
 /* When a program last read the controller through XInput (xinput_unix.c). */
 extern u64 wine_nx_xinput_last_poll;
 
-/* How long + and - must be held together before the program is closed. */
-#define WINE_NX_QUIT_CHORD_NS 1000000000ull
-
 void wine_nx_leave_process( const char *why );
-void wine_nx_request_quit( const char *why );
 
 /* One mouse for win32u, in native 1280x720 display coordinates: the right
  * analog stick moves the cursor, A holds the left button and B the right,
@@ -1355,7 +2244,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
     stick = padGetStickPos( &wine_nx_pad, 1 );
     /* A program reading the controller through XInput gets it whole: no keys,
      * clicks or cursor come from it meanwhile. The touchscreen still points. */
-    xinput_poll = wine_nx_xinput_last_poll;
+    xinput_poll = __atomic_load_n( &wine_nx_xinput_last_poll, __ATOMIC_RELAXED );
     gamepad = !wine_nx_pad_emulation ||
               (xinput_poll && (xinput_poll >= now || armTicksToNs( now - xinput_poll ) < 1000000000ull));
     moved = 0;
@@ -1519,11 +2408,7 @@ int wine_nx_pointer_poll( int *x, int *y, unsigned int *buttons )
      * this poll runs on the display driver's thread, outside it. */
     {
         static u64 chord_since;
-        const u64 chord = HidNpadButton_Plus | HidNpadButton_Minus;
-
-        if ((all_held & chord) != chord) chord_since = 0;
-        else if (!chord_since) chord_since = now;
-        else if (armTicksToNs( now - chord_since ) >= WINE_NX_QUIT_CHORD_NS) leave = 1;
+        leave = quit_chord_held( all_held, now, &chord_since );
     }
     pthread_mutex_unlock( &wine_nx_pointer_mutex );
     if (leave) wine_nx_request_quit( "+ and - held" );
@@ -1634,8 +2519,15 @@ static int call_pe_entry_point( void *entry )
     return (int)ret;
 }
 
+#ifdef __SWITCH2__
+static void clear_engine_unlock(void);
+#endif
 static void park_forever(void)
 {
+#ifdef __SWITCH2__
+    clear_engine_unlock();
+    nx_cpu_stop(1);
+#endif
     log_line( "[EXIT] parked after runtime handoff; close from HOME" );
     for (;;) svcSleepThread( 1000000000LL );
 }
@@ -1694,7 +2586,7 @@ static void runtime_tick_std_streams(void)
 {
     unsigned int i;
 
-    pthread_mutex_lock( &std_stream_mutex );
+    if (pthread_mutex_trylock( &std_stream_mutex )) return;
     for (i = 0; i < sizeof(std_streams) / sizeof(std_streams[0]); i++)
         std_stream_lines_tick( &std_streams[i].lines, STD_STREAM_IDLE_TICKS, std_stream_log, &std_streams[i] );
     pthread_mutex_unlock( &std_stream_mutex );
@@ -1787,7 +2679,7 @@ static void runtime_report_interpreter(void)
                                 __atomic_load_n( &wine_nx_usb_cache_hits, __ATOMIC_RELAXED ) : 0;
         unsigned int gl_frames = &wine_nx_gl_swaps ? __atomic_load_n( &wine_nx_gl_swaps, __ATOMIC_RELAXED ) : 0;
         unsigned int frames = __atomic_load_n( &wine_nx_fb_frames, __ATOMIC_RELAXED ) + gl_frames +
-                              wine_nx_compositor_frames() +
+                              wine_nx_compositor_frames_fast() +
                               (&wine_nx_vk_presents ? __atomic_load_n( &wine_nx_vk_presents, __ATOMIC_RELAXED ) : 0);
         unsigned long long read_ms = &wine_nx_file_read_100ns
                                      ? __atomic_load_n( &wine_nx_file_read_100ns, __ATOMIC_RELAXED ) / 10000 : 0;
@@ -1928,10 +2820,17 @@ static void runtime_report_interpreter(void)
          * buffers and translated code. Under a 32-bit address space it is only
          * the heap region (1 GiB, or 2 GiB without the alias region). Free is
          * what malloc holds unused plus what it has not taken from the heap. */
+#ifdef __SWITCH2__
+        unsigned long long heap_free = heapGetFreeSize();
+        unsigned long long heap_size = heapGetTotalSize();
+        unsigned long long heap_used = heap_size > heap_free ? heap_size - heap_free : 0;
+#else
         struct mallinfo heap = mallinfo();
         extern char *fake_heap_start, *fake_heap_end;
         unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
         unsigned long long heap_free = heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0);
+        unsigned long long heap_used = heap.uordblks;
+#endif
 
         /* read_mb is what the program asked for and sd_mb what the card gave:
          * apart they say whether a run is reading a lot or reading the same
@@ -1955,16 +2854,20 @@ static void runtime_report_interpreter(void)
                   wine_nx_sd_flush_jump, wine_nx_sd_flush_path, wine_nx_sd_flush_end,
                   wine_nx_sd_flush_close, wine_nx_sd_flush_timer,
                   __atomic_load_n( &wine_nx_sd_hits, __ATOMIC_RELAXED ), wine_nx_sd_cache_mb(), syscalls, frames,
-                  (unsigned long long)heap.uordblks >> 20, heap_free >> 20, systop, native, gl, audio, usb );
+                  heap_used >> 20, heap_free >> 20, systop, native, gl, audio, usb );
         {
             extern void wine_nx_thread_report( void );
             extern void horizon_memory_pool_stats( char *buffer, size_t size );
             char pool_stats[256];
             horizon_memory_pool_stats( pool_stats, sizeof(pool_stats) );
-            log_line( "%s", pool_stats );
+            if (pool_stats[0]) log_line( "%s", pool_stats );
             {
                 extern void horizon_memory_account( char *buffer, size_t size );
 
+#ifdef __SWITCH2__
+                if (__atomic_load_n( &limit_ue_pipelines, __ATOMIC_ACQUIRE ))
+                    log_line( "[VKPSO-LIMIT] waits=%u", __atomic_load_n( &pipeline_waits, __ATOMIC_RELAXED ) );
+#endif
                 horizon_memory_account( pool_stats, sizeof(pool_stats) );
                 if (pool_stats[0]) log_line( "%s", pool_stats );
             }
@@ -2011,6 +2914,7 @@ static void runtime_report_interpreter(void)
  * stand for a program already over, so waiting for it returns); a game that
  * is already drawing and asks for a helper is refused as before. */
 #define CHAIN_FILE WINE_NX_RUNTIME_ROOT "/run-next-chain.txt"
+#define RUN_NEXT_FILE WINE_NX_RUNTIME_ROOT "/run-next.txt"
 #define CHAIN_DEPTH_MAX 3
 static pthread_mutex_t chain_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char chain_child[512];          /* the program asked for, as the runtime names files */
@@ -2019,16 +2923,37 @@ static char chain_owner[512];          /* whose settings this program runs with,
 static char chain_args[768];           /* the arguments it was chained with */
 static char chain_target[512];         /* the program running now */
 static unsigned int chain_depth;
+#ifdef __SWITCH2__
+static int chain_restart_queued;
+#endif
+static char shipping_owner[512];
+
+static const char *profile_target( const char *target )
+{
+    return shipping_owner[0] && !strcmp( target, chain_target ) ? shipping_owner : target;
+}
 
 int wine_nx_note_child_program( const char *unix_name, const WCHAR *command, unsigned int chars )
 {
-    int taken;
+    int taken, same;
 
     char args[sizeof(chain_child_args)] = "";
     unsigned int i = 0, n = 0;
     int quoted = 0;
 
     if (!unix_name || !unix_name[0] || unix_name[1] == ':' || strlen( unix_name ) >= sizeof(chain_child)) return 0;
+#ifdef __SWITCH2__
+    /* A crash reporter is a concurrent helper. Running it after the game
+     * has exited loses its parent and can displace a real launcher target.
+     * Use the ordinary completed-child handles without scheduling a chain. */
+    const char *child_leaf = strrchr(unix_name,'/');
+    child_leaf = child_leaf ? child_leaf+1 : unix_name;
+    if (!strcasecmp(child_leaf,"crashpad_handler_64.exe") || !strcasecmp(child_leaf,"crashpad_handler.exe"))
+    {
+        log_line("[CHAIN] skipped concurrent helper %s",child_leaf);
+        return 1;
+    }
+#endif
     /* Past the program's own name, quoted or not, are its arguments. Text that
      * is not plain is not carried over rather than carried over wrongly. */
     for (; command && i < chars && (quoted || (command[i] != ' ' && command[i] != '\t')); i++)
@@ -2041,19 +2966,30 @@ int wine_nx_note_child_program( const char *unix_name, const WCHAR *command, uns
     }
     args[n] = 0;
     pthread_mutex_lock( &chain_mutex );
-    snprintf( chain_child, sizeof(chain_child), "%s", unix_name );
-    snprintf( chain_child_args, sizeof(chain_child_args), "%s", args );
-    taken = chain_depth < CHAIN_DEPTH_MAX && strcasecmp( unix_name, chain_target ) && !startup_successful_presents();
+    same = !strcasecmp( unix_name, chain_target );
+    taken = !same && chain_depth < CHAIN_DEPTH_MAX && !startup_successful_presents();
+#ifdef __SWITCH2__
+    /* A startup dialog may relaunch its executable in another mode. Allow
+     * one such handoff, with representable arguments, before rendering. */
+    if (same && !chain_depth && args[0] && !quoted && !startup_successful_presents() &&
+        strlen( unix_name ) + n + 4 < 1024) taken = 1;
+    if (chain_restart_queued) taken = 0;
+#endif
+    if (taken)
+    {
+        memcpy( chain_child, unix_name, strlen( unix_name ) + 1 );
+        memcpy( chain_child_args, args, n + 1 );
+    }
     pthread_mutex_unlock( &chain_mutex );
-    log_line( "[CHAIN] the program asked to start %s (%s); it follows if this one ends without drawing",
-              unix_name, taken ? "taken" : "refused: one process" );
+    log_line( "[CHAIN] %s %s args=%u depth=%u %s", same ? "restart" : "child", unix_name,
+              n, chain_depth, taken ? "accepted pending exit" : "refused" );
     return taken;
 }
 
 /* The program whose settings apply: the launcher's, for a program it started. */
 static const char *settings_owner( const char *target )
 {
-    return chain_owner[0] && !strcmp( target, chain_target ) ? chain_owner : target;
+    return chain_owner[0] && !strcmp( target, chain_target ) ? chain_owner : profile_target( target );
 }
 
 /* A file of one line, replacing what was there. */
@@ -2066,6 +3002,44 @@ static int write_line( const char *path, const char *text )
     ok = fprintf( file, "%s\n", text ) > 0;
     return !fclose( file ) && ok;
 }
+
+/* Commit the launch target last. Both files are consumed once at startup. */
+static int queue_chain_locked(void)
+{
+    char line[sizeof(chain_owner) + sizeof(chain_child_args) + 16];
+
+    snprintf( line, sizeof(line), "%u\t%s\t%s", chain_depth + 1,
+              chain_owner[0] ? chain_owner : profile_target( chain_target ), chain_child_args );
+    if (write_line( CHAIN_FILE, line ) && write_line( RUN_NEXT_FILE, chain_child )) return 1;
+    remove( CHAIN_FILE );
+    return 0;
+}
+
+#ifdef __SWITCH2__
+/* A worker may exit while the main thread is waiting on it. Save a clean
+ * self-restart before parking so it also survives a host-process exit. */
+static void queue_self_restart(void)
+{
+    extern unsigned int wine_nx_program_exited, wine_nx_program_exit_code;
+
+    if (!__atomic_load_n( &wine_nx_program_exited, __ATOMIC_ACQUIRE ) ||
+        wine_nx_program_exit_code || manual_quit() || startup_successful_presents()) return;
+    pthread_mutex_lock( &chain_mutex );
+    if (!chain_restart_queued && !chain_depth && chain_child_args[0] &&
+        !strcasecmp( chain_child, chain_target ) && !access( chain_child, F_OK ))
+    {
+        if (!access( RUN_NEXT_FILE, F_OK ) || errno != ENOENT)
+            log_line( "[CHAIN] leaving existing or inaccessible launch request alone" );
+        else
+        {
+            chain_restart_queued = queue_chain_locked();
+            log_line( "[CHAIN] self-restart %s", chain_restart_queued ? "queued for next launch" : "write failed" );
+            if (chain_restart_queued) wine_nx_sd_cache_flush();
+        }
+    }
+    pthread_mutex_unlock( &chain_mutex );
+}
+#endif
 
 static int read_first_line( const char *path, char *line, size_t size )
 {
@@ -2346,19 +3320,49 @@ static const char runtime_environment[] =
     "TEMP=C:\\windows\\temp\0"
     "TMP=C:\\windows\\temp\0"
     "USERNAME=steamuser\0"
+#ifdef __SWITCH2__
+    "WINE_NX_NO_LOCAL_SCM=1\0"
+#endif
     "WINEUSERNAME=steamuser\0"
     "USERPROFILE=C:\\users\\steamuser\0"
+#ifdef __SWITCH2__
+    "WINE_NX_MF_SYSTEM_MEMORY=2\0"
+    "VKD3D_CONFIG=single_queue\0"
+#endif
     "VKD3D_SHADER_CACHE_PATH=C:\\users\\steamuser\\AppData\\Local\\Autorun\0"
     "windir=C:\\windows\0"
     "WINE_D3D_CONFIG=cs_spin_count=64,explicit_buffer_flush=1\0"
     "WINE_NX_GRAPHICS_PATH=\0";
+
+#ifdef __SWITCH2__
+/* PE32 CLR programs share one Wine Mono policy under FEX. Suspend at
+ * managed safe points instead of interrupting translated native callbacks.
+ * Use SGen's runtime allocator to avoid translating the managed fast
+ * path that updates the thread-local allocation buffer around collections.
+ * Include the final NUL of each block in the environment size. */
+static size_t managed_environment( int diagnostics, char *buffer, size_t size )
+{
+    static const char managed[] = "WINE_NX_FEX_MANAGED_X86=1\0"
+                                  "MONO_GC_PARAMS=major=marksweep,nursery-size=16m\0"
+                                  "MONO_GC_DEBUG=no-managed-allocator\0"
+                                  "MONO_THREADS_SUSPEND=coop";
+    static const char trace[] = "MONO_LOG_LEVEL=debug\0MONO_LOG_MASK=gc";
+    size_t used = sizeof(managed) + (diagnostics ? sizeof(trace) : 0);
+
+    if (size < used) return 0;
+    memcpy( buffer, managed, sizeof(managed) );
+    if (diagnostics) memcpy( buffer + sizeof(managed), trace, sizeof(trace) );
+    return used;
+}
+#endif
 
 static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
 {
     struct launcher_kv kv = {{0}, 0};
     char path[768], configured[64];
     size_t used = 0;
-    const char *tso = "0", *multiblock = "1", *maxinst = "1000";
+    const char *tso = "0", *multiblock = "1", *maxinst = "1000", *smc = "none";
+    const char *vector_tso = "0", *copy_tso = "0", *half_barrier = "0", *reduced_x87 = "0";
     int i;
 
     if (!runtime_fex) return 0;
@@ -2374,6 +3378,16 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
             used = sizeof(wide_host);
         }
     }
+#ifdef __SWITCH2__
+    if (runtime_managed_x86)
+    {
+        size_t bytes = managed_environment( !runtime_log_failures_only, buffer + used, size - used );
+        if (!bytes) return 0;
+        used += bytes;
+        log_line( "[MONO] PE32 CLR requested cooperative suspension, serial major GC, 16 MiB nursery, runtime allocator, GC trace=%u",
+                  !runtime_log_failures_only );
+    }
+#endif
     if (target[1] != ':' &&
         launcher_program_settings_path( RUNTIME_DIR, settings_owner( target ), path, sizeof(path) ) &&
         !launcher_kv_load( &kv, path ))
@@ -2382,14 +3396,24 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
         kv.size = 0;
         kv.text[0] = 0;
     }
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    /* Consume before entering Wine. Even a failed boot restores normal settings. */
+    int single_block = !unlink(RUNTIME_DIR "/fex-single-block-once.txt");
+    if (single_block) log_line("[FEX-BOOT] single-block translation trial for this launch");
+#endif
     for (i = 0; i < NX_FEX_OPTION_COUNT; i++)
     {
         const struct nx_fex_option *option = nx_fex_options + i;
-        const char *value = nx_fex_option_default( option );
+        const char *value;
         int length;
 
-        if (launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) &&
-            nx_fex_option_choice( option, configured ) >= 0) value = configured;
+        value = nx_fex_program_value( option,
+                launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) ? configured : NULL,
+                runtime_guest_image.size != 0, runtime_managed_x86 );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+        if (single_block && option->id == NX_FEX_MULTIBLOCK) value="0";
+        if (single_block && option->id == NX_FEX_MAXINST) value="250";
+#endif
         if (option->id == NX_FEX_DISABLE_L2)
         {
             char experiment[16];
@@ -2398,16 +3422,24 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
                 if (!strcmp(experiment,"1")) value="0";
                 else if (!strcmp(experiment,"0")) value="1";
             }
-            log_line("[FEX-CACHE] L2=%s dynamic-L1 remains configured; disk cache unchanged", !strcmp(value,"0") ? "enabled" : "disabled");
+            log_line("[FEX-CACHE] L2=%s", !strcmp(value,"0") ? "enabled" : "disabled");
         }
+        if (option->id == NX_FEX_DYNAMIC_L1)
+            log_line("[FEX-CACHE] L1=%s", !strcmp(value,"0") ? "fixed" : "dynamic");
         length = snprintf( buffer + used, size - used, "%s=%s", option->name, value );
         if (length < 0 || (size_t)length + 1 > size - used) return 0;
         used += length + 1;
         if (option->id == NX_FEX_TSO) tso = option->values[nx_fex_option_choice( option, value )];
+        else if (option->id == NX_FEX_VECTOR_TSO) vector_tso = value;
+        else if (option->id == NX_FEX_MEMCPY_TSO) copy_tso = value;
+        else if (option->id == NX_FEX_HALF_BARRIER) half_barrier = value;
+        else if (option->id == NX_FEX_X87_REDUCED) reduced_x87 = value;
         else if (option->id == NX_FEX_MULTIBLOCK) multiblock = option->values[nx_fex_option_choice( option, value )];
         else if (option->id == NX_FEX_MAXINST) maxinst = option->values[nx_fex_option_choice( option, value )];
+        else if (option->id == NX_FEX_SMC) smc = value;
     }
-    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s", tso, multiblock, maxinst );
+    log_line( "[FEX] TSO=%s multiblock=%s maxinst=%s smc=%s vector_tso=%s memcpy_tso=%s half_barrier=%s reduced_x87=%s",
+              tso, multiblock, maxinst, smc, vector_tso, copy_tso, half_barrier, reduced_x87 );
     return used;
 }
 
@@ -2435,6 +3467,42 @@ static HANDLE runtime_open_std_file( const char *path, ACCESS_MASK access, ULONG
  * saved login, handed over here in the environment and taken out of it by the
  * starter before the program runs. The registry then names Valve's library
  * (runtime_prepare_legacy_steam or runtime_register_engine64). */
+#ifdef __SWITCH2__
+/* One transient unlock for the selected executable. No passphrase or extra
+ * session file survives the prompt. Clear on cancellation and redirection. */
+static struct steam_auth *launch_auth;
+static char launch_exe[512];
+
+static void clear_engine_unlock(void)
+{
+    if (launch_auth) { steam_auth_clear(launch_auth); free(launch_auth); }
+    launch_auth = NULL;
+    launch_exe[0] = 0;
+}
+
+static unsigned unlock_engine_once(const char *exe,const char *pass)
+{
+    clear_engine_unlock();
+    if (!exe || !*exe || strlen(exe)>=sizeof(launch_exe)) return 3401;
+    launch_auth=calloc(1,sizeof(*launch_auth));
+    if (!launch_auth) return 3401;
+    unsigned error=steam_session_load(RUNTIME_DIR,pass,launch_auth);
+    if (error) clear_engine_unlock();
+    else strcpy(launch_exe,exe);
+    return error;
+}
+
+static struct steam_auth *take_engine_unlock(const char *exe)
+{
+    struct steam_auth *result=NULL;
+    if (launch_auth && exe && !strcmp(launch_exe,exe)) {
+        result=launch_auth;
+        launch_auth=NULL;
+    }
+    clear_engine_unlock();
+    return result;
+}
+#endif
 static int runtime_engine_active;
 static char runtime_engine_ntdll[1100];
 static char runtime_engine_client[256];
@@ -2450,8 +3518,8 @@ void wine_nx_steam_start_trace( const char *event, unsigned int first, unsigned 
     {
         if (!__atomic_compare_exchange_n( &steam_start_trace_budget, &remaining, remaining - 1,
                                           1, __ATOMIC_RELAXED, __ATOMIC_RELAXED )) continue;
-        log_line( "[STEAM START TRACE] %s a=%08x b=%08x c=%08x status=%08x",
-                  event, first, second, third, status );
+        log_line( "[STEAM START TRACE] seq=%u tid=%u %s a=%08x b=%08x c=%08x status=%08x",
+                  129 - remaining, (unsigned int)GetCurrentThreadId(), event, first, second, third, status );
         return;
     }
 }
@@ -2481,11 +3549,24 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
                   sixty_four ? "x64" : "x86" );
         return 0;
     }
-    if (!(auth = calloc( 1, sizeof(*auth) ))) return 0;
-    if (!steam_session_automatic( RUNTIME_DIR ) || steam_session_load_automatic( RUNTIME_DIR, auth ) ||
-        !auth->refresh_token[0] || !auth->account_name[0] || !auth->steam_id)
+    unsigned int session_status = 0;
+#ifdef __SWITCH2__
+    auth = take_engine_unlock(target);
+    if (auth) log_line("[STEAM ENGINE] vault unlocked for this launch");
+#endif
+    if (!auth)
     {
-        log_line( "[STEAM ENGINE] no saved Steam login that opens without a passphrase; the engine is not started" );
+        if (!steam_session_automatic( RUNTIME_DIR ))
+        {
+            log_line( "[STEAM ENGINE] no launch sign-in available" );
+            goto done;
+        }
+        if (!(auth = calloc( 1, sizeof(*auth) ))) return 0;
+        session_status = steam_session_load_automatic( RUNTIME_DIR, auth );
+    }
+    if (session_status || !auth->refresh_token[0] || !auth->account_name[0] || !auth->steam_id)
+    {
+        log_line( "[STEAM ENGINE] automatic sign-in could not load a complete session, status=%u", session_status );
         goto done;
     }
     {
@@ -2497,17 +3578,24 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
             goto done;
         }
     }
+    unsigned settle_ms = 3000;
+#ifdef __SWITCH2__
+    settle_ms = steam_engine_settle_ms(folder);
+    log_line("[STEAM ENGINE] appinfo cache=%s settle_ms=%u",
+             settle_ms == 3000 ? "present" : "unavailable", settle_ms);
+    nx_crash_startup_delay(settle_ms);
+#endif
     length = snprintf( buffer, size,
                        "CORKDECK_ENGINE_PRELOAD=%s\\%s%c"
                        "CORKDECK_ENGINE_VALVE=%s%c"
                        "CORKDECK_ENGINE_GAME=%s%c"
                        "CORKDECK_ENGINE_LOG=%s%c"
-                       "CORKDECK_ENGINE_SETTLE_MS=3000%c"
+                       "CORKDECK_ENGINE_SETTLE_MS=%u%c"
                        "CORKDECK_ENGINE_ACCOUNT=%s%c"
                        "CORKDECK_ENGINE_STEAMID=%llu%c"
                        "CORKDECK_ENGINE_TOKEN=%s%c",
                        dos_folder, sixty_four ? STEAM_ENGINE_STARTER64 : STEAM_ENGINE_STARTER, 0,
-                       dos_folder, 0, base ? base + 1 : target, 0, log_dos, 0, 0,
+                       dos_folder, 0, base ? base + 1 : target, 0, log_dos, 0, settle_ms, 0,
                        auth->account_name, 0, (unsigned long long)auth->steam_id, 0, auth->refresh_token, 0 );
     if (length < 0 || (size_t)length >= size) { log_line( "[STEAM ENGINE] login does not fit the environment" ); goto done; }
     used = length;
@@ -2523,8 +3611,16 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
               sixty_four ? "steamclient64.dll" : "steamclient.dll" );
     snprintf( runtime_engine_ntdll, sizeof(runtime_engine_ntdll), "%s/%s/ntdll.dll", folder,
               sixty_four ? STEAM_ENGINE_NTDLL_FOLDER64 : STEAM_ENGINE_NTDLL_FOLDER );
+#ifdef __SWITCH2__
+    if (app_id)
+    {
+        int depots = steam_engine_library_open( folder, target, app_id );
+        log_line( "[STEAM LIBRARY] app=%u depots=%d mount=%s", app_id, depots,
+                  depots ? "ready" : "unchanged" );
+    }
+#endif
     runtime_engine_active = 1;
-    if (!access( RUNTIME_DIR "/steam-start-trace.flag", F_OK ))
+    if (!unlink( RUNTIME_DIR "/steam-start-trace-once.flag" ) || !access( RUNTIME_DIR "/steam-start-trace.flag", F_OK ))
     {
         __atomic_store_n( &steam_start_trace_budget, 128, __ATOMIC_RELAXED );
         log_line( "[STEAM START TRACE] arm app=%u machine=%04x pid=%u", app_id,
@@ -2533,8 +3629,7 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
     log_line( "[STEAM ENGINE] Valve's %s Steam client engine starts in this program before its entry point (%s), application %u",
               sixty_four ? "x64" : "x86", dos_folder, app_id );
 done:
-    memset( auth, 0, sizeof(*auth) );
-    free( auth );
+    if (auth) { steam_auth_clear( auth ); free( auth ); }
     return used;
 }
 
@@ -2543,7 +3638,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
                                                                    char *dos_path, size_t dos_path_size )
 {
     RTL_USER_PROCESS_PARAMETERS *params;
-    char nt_path[640], dll_path[1024], current_dir[512];
+    char nt_path[640], dll_path[4096], current_dir[512], package_path[3072] = "";
     char cmdline[1024], args_buf[896], args_path[512];
     char fex_environment[NX_FEX_OPTION_COUNT * 80], engine_environment[6144];
     size_t chars, size, i, fex_environment_size, engine_environment_size;
@@ -2561,7 +3656,6 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
 
     if (!target_to_dos_path( target, dos_path, dos_path_size )) return NULL;
     fex_environment_size = runtime_fex_environment( target, fex_environment, sizeof(fex_environment) );
-    engine_environment_size = runtime_engine_environment( target, engine_environment, sizeof(engine_environment) );
     dos_dirname( dos_path, current_dir, sizeof(current_dir) );
     snprintf( nt_path, sizeof(nt_path), "\\??\\%s", dos_path );
     if (vkd3d.installed &&
@@ -2577,8 +3671,28 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
                                          dxvk.bundled ? "" : dxvk.version,
                                          dxvk_dir, sizeof(dxvk_dir) ))
     {
-        snprintf( graphics_path, sizeof(graphics_path), "%sC:\\%s;", vkd3d_path, dxvk_dir );
-        if (dxvk.version[0])
+        const char *ec_path = "";
+#if defined(__SWITCH2__) && defined(WINE_NX_VULKAN)
+        if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 && runtime_fex &&
+            runtime_dxvk_source == DXVK_SOURCE_OFFICIAL && dxvk.bundled &&
+            (runtime_d3d == LAUNCHER_D3D_DXVK ||
+             (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D && vkd3d.bundled && *vkd3d_path)))
+        {
+            enum nx_ec_mode mode=*vkd3d_path ? NX_EC_VKD3D : NX_EC_DXVK;
+            enum nx_ec_status ec=nx_ec_begin(target,mode);
+            if (ec==NX_EC_READY) {
+                ec_path="C:\\" NX_EC_DIR ";";
+                __atomic_store_n(&ec_boot_pending,mode,__ATOMIC_RELEASE);
+                log_line("[DXVK-EC] selected ARM64EC 3.2.1%s, fallback C:\\%s",mode==NX_EC_VKD3D ? " with VKD3D" : "",dxvk_dir);
+            } else if (ec!=NX_EC_OFF) {
+                log_line("[DXVK-EC] AMD64 fallback (%s)",ec==NX_EC_PENDING_BOOT ?
+                    "unconfirmed previous boot" : ec==NX_EC_LOCAL ? "application-local graphics DLL" : "incomplete package");
+            }
+        }
+#endif
+        snprintf( graphics_path, sizeof(graphics_path), "%s%sC:\\%s;", vkd3d_path, ec_path, dxvk_dir );
+        if (*ec_path) log_line("[DXVK] AMD64 fallback version %s",dxvk.version);
+        else if (dxvk.version[0])
             log_line( "[DXVK] %s payload C:\\%s (version %s); application-local DLLs take priority",
                       main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "x86", dxvk_dir, dxvk.version );
         else
@@ -2614,8 +3728,47 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     }
     else if (runtime_d3d != LAUNCHER_D3D_WINE)
         log_line( "[DXVK] selected payload is not installed; using Wine Direct3D" );
-    snprintf( dll_path, sizeof(dll_path), "%s;%sC:\\windows\\system32;C:\\windows;C:\\",
-              current_dir, graphics_path );
+#ifdef __SWITCH2__
+    char package[512];
+    if (ue_package( target, package, sizeof(package) ))
+    {
+        size_t used = 0;
+        char last[128] = "";
+        for (unsigned i = 0; i < UE_LIB_COUNT; ++i)
+        {
+            char folder[768], dos[768], relative[128];
+            if (!ue_library_dir( package, i, relative, sizeof(relative) ) || !strcmp( last, relative )) continue;
+            int n = snprintf( folder, sizeof(folder), "%s/%s", package, relative );
+            if (n <= 0 || (size_t)n >= sizeof(folder)) continue;
+            if (!target_to_dos_path( folder, dos, sizeof(dos) )) continue;
+            size_t len = strlen( dos );
+            if (used + len + 2 > sizeof(package_path)) return NULL;
+            memcpy( package_path + used, dos, len );
+            used += len;
+            package_path[used++] = ';';
+            strcpy( last, relative );
+        }
+        log_line( "[DLL] Unreal package search path: %s", package_path );
+        __atomic_store_n( &limit_ue_pipelines, runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D && *vkd3d_path &&
+                             horizon_uses_kaihen_guest_vm() &&
+                             wine_nx_config_bool( &runtime_config, "ue-limit-pipelines", 1 ), __ATOMIC_RELEASE );
+        if (__atomic_load_n( &limit_ue_pipelines, __ATOMIC_ACQUIRE )) log_line( "[VKPSO] Unreal VKD3D pipeline concurrency limited to two" );
+        if (runtime_d3d == LAUNCHER_D3D_DXVK_VKD3D && *vkd3d_path &&
+            wine_nx_config_bool(&runtime_config, "ue-defer-compute", 1))
+        {
+            extern void wine_nx_ue_publish(const char *, const char *);
+            char original[1024];
+            const char *copy = WINE_USER_DIR "/AppData/Local/Autorun/ue-compute.ini";
+            if (ue_compute_copy(target,WINE_USER_DIR "/AppData/Local",copy,original,sizeof(original)))
+            {
+                wine_nx_ue_publish(original,copy);
+                log_line("[UE] prepared launch-only compute defaults");
+            }
+        }
+    }
+#endif
+    snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\",
+              current_dir, graphics_path, package_path );
     /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
      * stores it; relative paths are appended to it directly. */
     if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
@@ -2642,7 +3795,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
             launcher_settings_read( &kv, &settings );
             own = settings.own_controls;
         }
-        if (own != 0 && target[1] != ':' && launcher_keys_path( target, keys_path, sizeof(keys_path) ))
+        if (own != 0 && target[1] != ':' && launcher_keys_path( profile_target( target ), keys_path, sizeof(keys_path) ))
             read_key_map( keys_path );
         else if (own == 0) log_line( "[NXINPUT] %s: Autorun's controls, not its own", target );
     }
@@ -2651,7 +3804,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         extern char wine_nx_box64_options_path[] __attribute__((weak));
 
         if (&wine_nx_box64_options_path && target[1] != ':')
-            launcher_sibling_path( target, ".box64.txt", wine_nx_box64_options_path, 512 );
+            launcher_sibling_path( profile_target( target ), ".box64.txt", wine_nx_box64_options_path, 512 );
     }
 
     if (!launcher_command_line( dos_path, "", cmdline, sizeof(cmdline) )) return NULL;
@@ -2659,7 +3812,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     if (chain_args[0] && !strcmp( target, chain_target ) &&
         launcher_command_line( dos_path, chain_args, cmdline, sizeof(cmdline) ))
         log_line( "[ARGS] from the program that started this one; CommandLine='%s'", cmdline_str );
-    else if (target[1] != ':' && launcher_args_path( target, args_path, sizeof(args_path) ) &&
+    else if (target[1] != ':' && launcher_args_path( profile_target( target ), args_path, sizeof(args_path) ) &&
         read_first_line( args_path, args_buf, sizeof(args_buf) ) &&
         launcher_command_line( dos_path, args_buf, cmdline, sizeof(cmdline) ))
     {
@@ -2683,13 +3836,18 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     chars += strlen( cmdline_str ) + 1;
     chars += strlen( dos_path ) + 1;
     chars += strlen( nt_path ) + 1;
-    chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( dxvk_hud ) - 1;
+    chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( package_path ) + strlen( dxvk_hud ) - 1;
     chars += fex_environment_size;
+    engine_environment_size = runtime_engine_environment( target, engine_environment, sizeof(engine_environment) );
     chars += engine_environment_size;
     chars += sizeof("WINE_NX_DINPUT_GAMEPAD=legacy");
     size = sizeof(*params) + chars * sizeof(WCHAR);
 
-    if (!(params = calloc( 1, size ))) return NULL;
+    if (!(params = calloc( 1, size )))
+    {
+        steam_secret_clear( engine_environment, sizeof(engine_environment) );
+        return NULL;
+    }
     params->AllocationSize = size;
     params->Size = size;
     params->Flags = PROCESS_PARAMS_FLAG_NORMALIZED;
@@ -2712,6 +3870,22 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
     {
         const char *value = entry;
 
+#ifdef __SWITCH2__
+        /* Explicitly armed, single-launch queue isolation. No persistent
+         * profile changes or environment overrides on later launches. */
+        if (!strcmp( entry, "VKD3D_CONFIG=single_queue" ))
+        {
+            if (runtime_d3d != LAUNCHER_D3D_DXVK_VKD3D || !*vkd3d_path ||
+                unlink( RUNTIME_DIR "/vkd3d-single-queue-once.flag" )) continue;
+            log_line( "[VKD3D] single_queue diagnostic enabled for this launch" );
+        }
+        if (!strcmp( entry, "WINE_NX_MF_SYSTEM_MEMORY=2" ))
+        {
+            char package[512];
+            if (!ue_package( target, package, sizeof(package) )) continue;
+            log_line( "[CODEC] Requesting 720p system memory H264 samples" );
+        }
+#endif
         if (runtime_d3d == LAUNCHER_D3D_WINE && !strncmp( entry, "DXVK_", 5 )) continue;
         if (!strncmp( entry, "DXVK_ASYNC=", 11 ) &&
             (runtime_dxvk_source != DXVK_SOURCE_GPLASYNC || !dxvk.installed)) continue;
@@ -2724,6 +3898,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         {
             for (i = 0; i < 5; i++) *cursor++ = (unsigned char)*value++;
             for (i = 0; graphics_path[i]; i++) *cursor++ = (unsigned char)graphics_path[i];
+            for (i = 0; package_path[i]; i++) *cursor++ = (unsigned char)package_path[i];
         }
         if (!strncmp( entry, "WINE_NX_GRAPHICS_PATH=", 22 ))
         {
@@ -2746,7 +3921,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         for (i = 0; i < sizeof(dinput_legacy); i++) *cursor++ = (unsigned char)dinput_legacy[i];
         log_line( "[NXINPUT] DirectInput gamepad mode: legacy (Z/Rz right stick, digital LT/RT)" );
     }
-    memset( engine_environment, 0, sizeof(engine_environment) );
+    steam_secret_clear( engine_environment, sizeof(engine_environment) );
     *cursor++ = 0;
     params->EnvironmentSize = (cursor - (WCHAR *)params->Environment) * sizeof(WCHAR);
 
@@ -3153,6 +4328,7 @@ static void runtime_prepare_legacy_steam( const char *target )
     int result;
 
     if (target[1] == ':') return;
+    if (launcher_is_local_game( RUNTIME_DIR, settings_owner( target ) )) return;
     result = steam_legacy_prepare( RUNTIME_DIR, target, IMAGE_FILE_MACHINE_I386, &context );
     if (result == STEAM_LOCAL_NONE) return;
     if (result != STEAM_LOCAL_READY)
@@ -3192,6 +4368,7 @@ static void runtime_register_engine64( void )
         path[i] = (unsigned char)runtime_engine_client[i];
     path[i] = 0;
     result = steam_legacy_registry_register_as( path, &failure, 1 );
+    wine_nx_steam_start_trace( "registration", (unsigned int)GetCurrentProcessId(), result, 64, failure );
     log_line( "[STEAM ENGINE] 64-bit client %s registration=%s status=%08x", runtime_engine_client,
               result == STEAM_LEGACY_REGISTRY_READY ? "ready"
               : result == STEAM_LEGACY_REGISTRY_CONFLICT ? "kept another client's value" : "failed",
@@ -3230,37 +4407,78 @@ static int launcher_machine( const char *path, unsigned short *machine )
 #ifdef WINE_NX_BOX64_INTERPRETER
 extern NTSTATUS wine_nx_init_wow64_peb( RTL_USER_PROCESS_PARAMETERS *, void * );
 extern NTSTATUS wine_nx_prepare_wow64_ntdll( HMODULE, HMODULE );
-extern NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *, void **, BOOL );
+extern NTSTATUS wine_nx_loader_prepare_wow64( HMODULE *, void **, BOOL, const struct nx_guest_image * );
 
 static void *runtime_wow64_initialize;
 extern void (*wine_nx_wow64_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
 
-static NTSTATUS runtime_init_x86_context( TEB *teb, void *entry, void *arg )
+#include "signal_arm64_start.h"
+
+static NTSTATUS runtime_init_x86_context( TEB *teb, void *entry, void *arg, BOOL suspend )
 {
-    I386_CONTEXT *ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
-    XMM_SAVE_AREA32 fx = {0};
-    if (!ctx || !get_wow_teb(teb) || !pLdrSystemDllInitBlock ||
-        !pLdrSystemDllInitBlock->pRtlUserThreadStart || (ULONG_PTR)entry > 0xffffffff ||
-        (ULONG_PTR)arg > 0xffffffff) return STATUS_INVALID_PARAMETER;
+    struct thread_data *data = get_thread_data();
+    I386_CONTEXT *ctx;
+    CONTEXT native = { .ContextFlags = CONTEXT_ALL };
+
+    if (!data || !teb || data->teb != teb || !teb->TlsSlots[WOW64_TLS_CPURESERVED] ||
+        !(ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )) || !get_wow_teb(teb) ||
+        !pLdrSystemDllInitBlock || !pLdrSystemDllInitBlock->pRtlUserThreadStart ||
+        (ULONG_PTR)entry > 0xffffffff || ((ULONG_PTR)arg > 0xffffffff && arg != peb))
+        return STATUS_INVALID_PARAMETER;
+    /* Only the mapping between the low guest alias and its host view is
+     * platform-specific. Wine owns the register layout and suspend handshake. */
     memset( ctx, 0, sizeof(*ctx) );
-    ctx->ContextFlags = CONTEXT_I386_ALL;
-    ctx->Eax = PtrToUlong(entry); ctx->Ebx = PtrToUlong(arg);
-    ctx->Esp = get_wow_teb(teb)->Tib.StackBase - 16;
-    ctx->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
-    ctx->SegCs = 0x23; ctx->SegDs = ctx->SegEs = ctx->SegGs = ctx->SegSs = 0x2b;
-    ctx->SegFs = 0x53; ctx->EFlags = 0x202;
-    ctx->FloatSave.ControlWord = 0x27f; ctx->FloatSave.TagWord = 0xffff;
-    fx.ControlWord = 0x27f; fx.MxCsr = 0x1f80;
-    memcpy( ctx->ExtendedRegisters, &fx, sizeof(fx) );
+    entry = (void *)(uintptr_t)nx_image_guest( runtime_guest_image, (uintptr_t)entry );
+    arg = (void *)(uintptr_t)nx_image_guest( runtime_guest_image, (uintptr_t)arg );
+    init_arm64_thread_context( data, teb, entry, arg, suspend, &native );
     return STATUS_SUCCESS;
 }
+
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+/* FEX spills the WoW64 context before entering a guest service. Internal
+ * native allocations may still see the previous saved guest context. */
+unsigned wine_nx_saved_worker_context( unsigned *eip, unsigned *esp )
+{
+    struct thread_data *data = get_thread_data();
+    I386_CONTEXT *ctx;
+    if (!data || !data->teb || !data->teb->TlsSlots[WOW64_TLS_CPURESERVED]) return 0;
+    if (!(ctx = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) return 0;
+    *eip = ctx->Eip;
+    *esp = ctx->Esp;
+    return HandleToULong( data->teb->ClientId.UniqueThread );
+}
+#endif
 
 static void runtime_start_x86_thread( PRTL_THREAD_START_ROUTINE entry, void *arg, BOOL suspend, TEB *teb )
 {
     NTSTATUS status;
-    if (suspend || !runtime_wow64_initialize) status = STATUS_NOT_SUPPORTED;
-    else status = runtime_init_x86_context( teb, (void *)entry, arg );
-    log_line( "[WOW64 THREAD] entry=%p TEB32=%p status=%08x", entry, get_wow_teb(teb), status );
+#ifdef __SWITCH2__
+    nx_native_worker( HandleToULong( teb->ClientId.UniqueThread ), "WoW64 entry", (uintptr_t)entry );
+#endif
+    if (!runtime_wow64_initialize) status = STATUS_NOT_SUPPORTED;
+    else status = runtime_init_x86_context( teb, (void *)entry, arg, suspend );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    if (!status && runtime_managed_x86)
+    {
+        I386_CONTEXT *ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
+        nx_crash_managed_worker_start( HandleToULong( teb->ClientId.UniqueThread ), ctx->Eax,
+                                       (uintptr_t)teb->Tib.StackLimit, (uintptr_t)teb->Tib.StackBase,
+                                       get_wow_teb(teb)->Tib.StackLimit, get_wow_teb(teb)->Tib.StackBase );
+    }
+#endif
+    if (!status && runtime_guest_image.size)
+    {
+        I386_CONTEXT *ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
+#ifdef __SWITCH2__
+        nx_crash_guest_worker_start();
+#endif
+        log_line( "[GUEST-IMAGE] worker entry=%p guest=%08x arg=%p guest_arg=%08x esp=%08x",
+                  entry, ctx->Eax, arg, ctx->Ebx, ctx->Esp );
+    }
+    log_line( "[WOW64 THREAD] entry=%p TEB32=%p status=%08x suspended=%d", entry, get_wow_teb(teb), status, suspend );
+#ifdef __SWITCH2__
+    nx_native_worker( HandleToULong( teb->ClientId.UniqueThread ), "WoW64 initialized", (unsigned int)status );
+#endif
     if (!status) call_pe_entry_point( runtime_wow64_initialize );
 }
 
@@ -3286,7 +4504,7 @@ static NTSTATUS runtime_start_wow64( void *module, void *entry,
     status = wine_nx_loader_bootstrap( main_nt_name );
     log_line( "[WOW64] native loader bootstrap status=%08x", status );
     if (status) return status;
-    status = wine_nx_loader_prepare_wow64( &native, &initialize, runtime_fex );
+    status = wine_nx_loader_prepare_wow64( &native, &initialize, runtime_fex, &runtime_guest_image );
     log_line( "[WOW64] native DLLs status=%08x", status );
     if (status) return status;
     status = map_pe_image( runtime_engine_ntdll[0] ? runtime_engine_ntdll : WINE_NX_RUNTIME_SYSWOW64 "/ntdll.dll",
@@ -3303,7 +4521,15 @@ static NTSTATUS runtime_start_wow64( void *module, void *entry,
     status = init_thread_stack( teb, 0x7fffffff, main_image_info.MaximumStackSize,
                                  main_image_info.CommittedStackSize );
     if (status) return status;
-    status = runtime_init_x86_context( teb, entry, wow_peb );
+    if (runtime_guest_image.size)
+    {
+        /* Only the i386 loader sees the preferred address. Native ntdll and
+         * its PEB continue using the real mapping for section bookkeeping. */
+        wow_peb->ImageBaseAddress = runtime_guest_image.guest;
+        entry = (void *)(uintptr_t)nx_image_guest( runtime_guest_image, (uintptr_t)entry );
+        log_line( "[GUEST-IMAGE] PEB32=%08x entry=%p", wow_peb->ImageBaseAddress, entry );
+    }
+    status = runtime_init_x86_context( teb, entry, wow_peb, FALSE );
     if (status) return status;
     ctx = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
     runtime_wow64_initialize = initialize;
@@ -3360,7 +4586,7 @@ static NTSTATUS runtime_create_registry_path( const char *path, HANDLE *key )
         InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
         /* Persistent, like the key on Windows: a volatile parent created here
          * would refuse every non-volatile key later made below Software\Microsoft. */
-        status = NtCreateKey( &next, KEY_CREATE_SUB_KEY | KEY_SET_VALUE, &attr, 0, NULL,
+        status = NtCreateKey( &next, KEY_CREATE_SUB_KEY | KEY_SET_VALUE | KEY_QUERY_VALUE, &attr, 0, NULL,
                               REG_OPTION_NON_VOLATILE, NULL );
         key_name[i] = end;
         if (status) return status;
@@ -3405,7 +4631,23 @@ static NTSTATUS runtime_prepare_arm64ec(void)
     if (!status) status = wine_nx_prepare_arm64ec_ntdll( ntdll );
     log_line( "[AMD64] ARM64EC ntdll=%p status=%08x", ntdll, status );
     if (status) return status;
-    status = init_thread_stack( teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize );
+#ifdef __SWITCH2__
+    extern void wine_nx_set_ec_ntdll_range( void *, SIZE_T );
+    wine_nx_set_ec_ntdll_range( ntdll, size );
+    /* The ARM64EC loader recurses through imports before Box64 runs. The
+     * Switch syscall dispatcher also uses the caller's stack. Precommit
+     * both main-thread stacks independently of the executable name. */
+    if (horizon_uses_kaihen_guest_vm())
+    {
+        status = horizon_init_graphics_stack( teb, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize );
+        if (!status) log_line( "[AMD64] startup stacks native=%p..%p emulator=%p..%p",
+                              teb->Tib.StackLimit, teb->Tib.StackBase,
+                              (void *)teb->ChpeV2CpuAreaInfo->EmulatorStackLimit,
+                              (void *)teb->ChpeV2CpuAreaInfo->EmulatorStackBase );
+    }
+    else
+#endif
+        status = init_thread_stack( teb, 0, main_image_info.MaximumStackSize, main_image_info.CommittedStackSize );
     if (status) return status;
     log_line( "[AMD64] loader ready: TEB=%p stack=%p CPU area=%p", teb, teb->Tib.StackBase,
               teb->ChpeV2CpuAreaInfo );
@@ -3453,6 +4695,64 @@ static NTSTATUS install_script_set_string( const char *key_path, const char *nam
     NtClose( key );
     return status;
 }
+
+#ifdef __SWITCH2__
+/* A minimal prefix never ran wineboot. Populate missing OS metadata for
+ * programs checking Windows feature availability through the registry. */
+static void runtime_seed_windows_version(void)
+{
+    static const char version[] = "\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion";
+    static const char product[] = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\ProductOptions";
+    static const struct { const char *path, *name, *text; DWORD number; } values[] =
+    {
+        {product, "ProductType", "WinNT", 0},
+        {version, "CurrentBuild", "19045", 0},
+        {version, "CurrentBuildNumber", "19045", 0},
+        {version, "CurrentMinorVersionNumber", NULL, 0},
+        {version, "CurrentMajorVersionNumber", NULL, 10},
+        {version, "CurrentVersion", "6.3", 0}, /* legacy string on Windows 10 */
+        {version, "ProductName", "Windows 10 Pro", 0},
+        {version, "DisplayVersion", "22H2", 0}
+    };
+    HANDLE key = NULL;
+    unsigned int i, added = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    for (i = 0; i < ARRAY_SIZE(values); i++)
+    {
+        WCHAR name[64], text[64];
+        UNICODE_STRING value = {0};
+        ULONG bytes;
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        if (!i || values[i].path != values[i-1].path)
+        {
+            if (key) NtClose( key );
+            if ((status = runtime_create_registry_path( values[i].path, &key ))) break;
+        }
+        value.Buffer = name;
+        value.MaximumLength = sizeof(name);
+        value.Length = ntdll_umbstowcs( values[i].name, strlen(values[i].name), name, ARRAY_SIZE(name) ) * sizeof(WCHAR);
+        status = NtQueryValueKey( key, &value, KeyValuePartialInformation, &info, sizeof(info), &bytes );
+        if (!status || status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL)
+        {
+            status = STATUS_SUCCESS;
+            continue;
+        }
+        if (status != STATUS_OBJECT_NAME_NOT_FOUND) break;
+        if (values[i].text)
+        {
+            DWORD n = ntdll_umbstowcs( values[i].text, strlen(values[i].text), text, ARRAY_SIZE(text)-1 );
+            text[n] = 0;
+            status = install_script_set_value( key, values[i].name, REG_SZ, text, (n+1)*sizeof(WCHAR) );
+        }
+        else status = install_script_set_value( key, values[i].name, REG_DWORD, &values[i].number, sizeof(DWORD) );
+        if (status) break;
+        added++;
+    }
+    if (key) NtClose( key );
+    log_line( "[WINVER] Windows 10 build 19045 defaults added=%u status=%08x", added, status );
+}
+#endif
 
 /* Whether the mark kept for this installation is the one given. */
 static int install_script_marked( const char *install_dir, const char *mark )
@@ -3539,6 +4839,59 @@ static int install_script_copy_file( const char *from, const char *to )
     return ok;
 }
 
+#ifdef __SWITCH2__
+#include "wine_prefix_install.h"
+
+static void runtime_install_framework( int wide )
+{
+    static const char key_name[] = "\\Registry\\Machine\\Software\\Microsoft\\.NETFramework";
+    static const char *const roots[] = {"C:\\windows\\Microsoft.NET\\Framework\\",
+                                        "C:\\windows\\Microsoft.NET\\Framework64\\"};
+    static const char owner[] = "CorkDeckMonoRoot";
+    struct { ULONG title, type, bytes; WCHAR data[64]; } info;
+    WCHAR name[32], previous[64];
+    UNICODE_STRING value = {0};
+    ULONG bytes;
+    HANDLE key;
+    NTSTATUS status;
+    int change = 1;
+
+    if (access( wide ? WINE_NX_RUNTIME_WINDOWS "/mono/mono-2.0/bin/libmono-2.0-x86_64.dll"
+                     : WINE_NX_RUNTIME_WINDOWS "/mono/mono-2.0/bin/libmono-2.0-x86.dll", R_OK )) return;
+    if (runtime_create_registry_path( key_name, &key )) return;
+    value.Buffer = name;
+    value.MaximumLength = sizeof(name);
+    value.Length = ntdll_umbstowcs( "InstallRoot", 11, name, ARRAY_SIZE(name) ) * sizeof(WCHAR);
+    status = NtQueryValueKey( key, &value, KeyValuePartialInformation, &info, sizeof(info), &bytes );
+    NtClose( key );
+    /* Horizon currently shares the registry between both architectures.
+     * Only switch an InstallRoot we originally provisioned ourselves. */
+    if (!status)
+    {
+        if (info.type != REG_SZ || !install_script_marked( owner, "WineMono" )) return;
+        int current;
+        for (current = 0; current < 2; current++)
+        {
+            const char *root = roots[current];
+            DWORD n = ntdll_umbstowcs( root, strlen( root ), previous, ARRAY_SIZE(previous)-1 );
+            previous[n] = 0;
+            if (info.bytes == (n+1)*sizeof(WCHAR) && !memcmp( info.data, previous, info.bytes )) break;
+        }
+        if (current == 2) return;
+        change = wide != current;
+    }
+    else if (status != STATUS_OBJECT_NAME_NOT_FOUND) return;
+    if (!runtime_install_framework_files( wide )) return;
+    status = STATUS_SUCCESS;
+    if (change)
+    {
+        status = install_script_set_string( INSTALL_SCRIPT_MARKS, owner, "WineMono" );
+        if (!status) status = install_script_set_string( key_name, "InstallRoot", roots[wide] );
+    }
+    log_line( "[MONO] Framework root=%s status=%08x", roots[wide], (unsigned int)status );
+}
+#endif
+
 struct install_script_copy
 {
     unsigned int copied, kept, failed, seen;
@@ -3583,10 +4936,78 @@ static void install_script_copy_folder( const char *from, const char *to, unsign
 
 static struct app_settings runtime_settings;
 
+/* Local registrations have no Steam marker. Only consider an unambiguous
+ * install script beside the executable, without searching parent folders. */
+static int local_install_script_path( const char *base, char *path, size_t size )
+{
+    DIR *dir = opendir( base );
+    struct dirent *entry;
+    int found = 0;
+
+    if (!dir) return 0;
+    while ((entry = readdir( dir )))
+    {
+        const char *name = entry->d_name;
+        size_t digits = strspn( name, "0123456789" );
+        if (strcasecmp( name, "installscript.vdf" ) &&
+            (!digits || digits > 10 || strcasecmp( name + digits, "_install.vdf" ))) continue;
+        if (found || snprintf( path, size, "%s/%s", base, name ) >= (int)size)
+        {
+            found = 0;
+            break;
+        }
+        found = 1;
+    }
+    closedir( dir );
+    return found;
+}
+
+static void runtime_seed_local_install( const struct steam_script_plan *plan, const char *exe, const char *dir )
+{
+    const struct steam_script_op *values[2];
+    unsigned count = steam_local_install_values( plan, exe, dir, values ), added = 0;
+    NTSTATUS status;
+    HANDLE key;
+
+    if (!count) return;
+    status = runtime_create_registry_path( values[0]->key, &key );
+    if (!status)
+    {
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const struct steam_script_op *op = values[i];
+            WCHAR wide[520];
+            UNICODE_STRING name = {0};
+            KEY_VALUE_PARTIAL_INFORMATION info;
+            ULONG size;
+            DWORD chars;
+
+            name.Buffer = wide;
+            name.MaximumLength = sizeof(wide);
+            name.Length = ntdll_umbstowcs( op->name, strlen(op->name), wide, ARRAY_SIZE(wide) ) * sizeof(WCHAR);
+            status = NtQueryValueKey( key, &name, KeyValuePartialInformation, &info, sizeof(info), &size );
+            if (!status || status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL)
+            {
+                status = STATUS_SUCCESS;
+                continue;
+            }
+            if (status != STATUS_OBJECT_NAME_NOT_FOUND) break;
+            chars = ntdll_umbstowcs( op->text, strlen(op->text), wide, ARRAY_SIZE(wide) - 1 );
+            wide[chars] = 0;
+            status = install_script_set_value( key, op->name, REG_SZ, wide, (chars + 1) * sizeof(WCHAR) );
+            if (status) break;
+            ++added;
+        }
+        NtClose( key );
+    }
+    log_line( "[INSTALL SCRIPT] local install metadata matched=%u added=%u status=%08x",
+              count, added, (unsigned int)status );
+}
+
 static void runtime_apply_install_script( const char *target )
 {
     static const char user_sid[] = "S-1-5-21-0-0-0-1000";
-    char base[512], path[600], script[600], install_dir[512], language[32] = "", mark[20], line[128];
+    char base[512], path[600], script[600], install_dir[512], language[32] = "", mark[32], line[128];
     struct steam_script_places places = {0};
     struct steam_script_plan *plan = NULL;
     struct install_script_copy copy = {0};
@@ -3596,21 +5017,32 @@ static void runtime_apply_install_script( const char *target )
     struct stat st;
     FILE *file;
     size_t size;
+    int local, repair;
 
     /* The installation's folder: the one Steam's files were put in, which the
      * program may be some folders below. */
     if (target[1] == ':' || strlen( target ) >= sizeof(base)) return;
+    local = launcher_is_local_game( RUNTIME_DIR, settings_owner( target ) );
+#ifndef __SWITCH2__
+    if (local) return;
+#endif
     strcpy( base, target );
     for (depth = 0; ; depth++)
     {
         if (depth >= 8 || !(slash = strrchr( base, '/' ))) return;
         *slash = 0;
+        if (local) break;
         snprintf( path, sizeof(path), "%s/autorun-steam-install.ini", base );
         if (!access( path, F_OK )) break;
     }
-    snprintf( path, sizeof(path), "%s/installscript.vdf", base );
+    if (local)
+    {
+        if (!local_install_script_path( base, path, sizeof(path) )) return;
+    }
+    else snprintf( path, sizeof(path), "%s/installscript.vdf", base );
     if (stat( path, &st ) || !S_ISREG( st.st_mode ))
     {
+        if (local) return;
         /* Steam's metadata names the script, often after the application:
          * Mirror's Edge's is 17410_install.vdf. The installation marker keeps
          * that name; one made before it did is tried by the usual one. */
@@ -3650,7 +5082,7 @@ static void runtime_apply_install_script( const char *target )
     /* The language the game was installed in, as the local Steam library of
      * the program's folder was told it. */
     snprintf( path, sizeof(path), "%.*s/autorun-steam.ini", (int)(path_basename( target ) - target - 1), target );
-    if ((file = fopen( path, "r" )))
+    if (!local && (file = fopen( path, "r" )))
     {
         while (fgets( line, sizeof(line), file ))
         {
@@ -3663,7 +5095,7 @@ static void runtime_apply_install_script( const char *target )
      * or with no Steamworks at all) the installation marker still says which
      * language was downloaded. */
     snprintf( path, sizeof(path), "%s/autorun-steam-install.ini", base );
-    if (!language[0] && (file = fopen( path, "r" )))
+    if (!local && !language[0] && (file = fopen( path, "r" )))
     {
         while (fgets( line, sizeof(line), file ))
         {
@@ -3688,14 +5120,26 @@ static void runtime_apply_install_script( const char *target )
     places.root_drive = "C:";
     places.user_sid = user_sid;
     places.language = language[0] ? language : "english";
-    snprintf( mark, sizeof(mark), "%016llx",
+    /* Version the prefix layout independently of individual NRO builds. */
+#ifdef __SWITCH2__
+    const char *layout = "ec2-";
+#else
+    const char *layout = "";
+#endif
+    snprintf( mark, sizeof(mark), "%s%016llx", layout,
               (unsigned long long)steam_install_script_mark( text, size, &places ) );
-    if (install_script_marked( install_dir, mark )) goto done;
+    repair = !local && (install_script_marked( install_dir, mark ) ||
+                        (*layout && install_script_marked( install_dir, mark + strlen(layout) )));
 
     if (!(plan = malloc( sizeof(*plan) ))) goto done;
     if (!steam_install_script_plan( text, size, &places, plan ))
     {
         log_line( "[INSTALL SCRIPT] %s could not be read as a script", script );
+        goto done;
+    }
+    if (local)
+    {
+        runtime_seed_local_install( plan, path_basename( target ), install_dir );
         goto done;
     }
     for (i = 0; i < plan->count; i++)
@@ -3704,6 +5148,26 @@ static void runtime_apply_install_script( const char *target )
         char from[768], to[768];
         HANDLE key;
 
+        /* A completed script can lose a value or a default file on a prefix
+         * update. Seed only missing outputs. Keep explicit user settings. */
+        if (repair && (op->kind == STEAM_SCRIPT_STRING || op->kind == STEAM_SCRIPT_DWORD))
+        {
+            WCHAR wide[520];
+            UNICODE_STRING value = {0};
+            ULONG bytes;
+            if (strlen( op->name ) >= ARRAY_SIZE(wide)) { failed++; continue; }
+            if (runtime_create_registry_path( op->key, &key )) { failed++; continue; }
+            value.Buffer = wide;
+            value.Length = ntdll_umbstowcs( op->name, strlen( op->name ), wide, ARRAY_SIZE(wide) ) * sizeof(WCHAR);
+            value.MaximumLength = sizeof(wide);
+            status = NtQueryValueKey( key, &value, KeyValuePartialInformation, NULL, 0, &bytes );
+            NtClose( key );
+            if (status != STATUS_OBJECT_NAME_NOT_FOUND)
+            {
+                if (status && status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW) failed++;
+                continue;
+            }
+        }
         switch (op->kind)
         {
         case STEAM_SCRIPT_KEY:
@@ -3739,7 +5203,8 @@ static void runtime_apply_install_script( const char *target )
     }
     failed += copy.failed;
     /* Marked when all of it is in place; what failed is tried again next time. */
-    if (!failed && (status = install_script_set_string( INSTALL_SCRIPT_MARKS, install_dir, mark )))
+    if (!failed && !install_script_marked( install_dir, mark ) &&
+        (status = install_script_set_string( INSTALL_SCRIPT_MARKS, install_dir, mark )))
         log_line( "[INSTALL SCRIPT] the mark was not kept: status %08x", (unsigned int)status );
     log_line( "[INSTALL SCRIPT] %s: %u registry entries written, %u files copied to the user's folders, "
               "%u already there, %u entries left out, %u failed (language %s)",
@@ -3748,6 +5213,38 @@ done:
     free( plan );
     free( text );
 }
+
+/* A PE32 CLR application can generate and patch executable pages without
+ * needing the fixed-address alias. Only inspect the directory, never JIT
+ * memory or the managed payload. Recompute the flag on each launch. */
+static int managed_x86_image( const IMAGE_NT_HEADERS32 *nt, SIZE_T size )
+{
+    const IMAGE_DATA_DIRECTORY *clr;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR ||
+        nt->FileHeader.SizeOfOptionalHeader < FIELD_OFFSET( IMAGE_OPTIONAL_HEADER32,
+            DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR + 1] )) return 0;
+    clr = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
+    return clr->VirtualAddress && clr->Size >= 0x48 && clr->VirtualAddress < size &&
+           clr->Size <= size - clr->VirtualAddress;
+}
+
+#ifdef __SWITCH2__
+static int managed_amd64_image( const IMAGE_NT_HEADERS64 *nt, SIZE_T size )
+{
+    const IMAGE_DATA_DIRECTORY *clr;
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR ||
+        nt->FileHeader.SizeOfOptionalHeader < FIELD_OFFSET( IMAGE_OPTIONAL_HEADER64,
+            DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR + 1] )) return 0;
+    clr = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
+    return clr->VirtualAddress && clr->Size >= 0x48 && clr->VirtualAddress < size &&
+           clr->Size <= size - clr->VirtualAddress;
+}
+
+#endif
 
 static int runtime_describe_image( void *module, SIZE_T size, void **entry )
 {
@@ -3765,6 +5262,9 @@ static int runtime_describe_image( void *module, SIZE_T size, void **entry )
     }
 
     guest32 = nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    runtime_managed_x86 = guest32 && managed_x86_image( nt32, size );
+    if (runtime_managed_x86 && runtime_fex)
+        log_line( "[MONO] PE32 CLR image detected, automatic FEX policy checks writable code" );
 #define IMAGE_FIELD(name) (guest32 ? nt32->OptionalHeader.name : nt->OptionalHeader.name)
     imports = guest32 ? &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] :
                         &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -3806,10 +5306,43 @@ static int runtime_describe_image( void *module, SIZE_T size, void **entry )
             &nt32->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] :
             &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
 
-        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) && !relocs->Size &&
+        runtime_guest_image = (struct nx_guest_image){0};
+        if ((ULONG_PTR)module != (ULONG_PTR)IMAGE_FIELD(ImageBase) &&
+            (!relocs->Size || (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)) &&
             !(IMAGE_FIELD(DllCharacteristics) & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
-            log_line( "[IMAGE] this program cannot be moved: no relocations, linked for 0x%llx, mapped at %p.",
-                      (unsigned long long)IMAGE_FIELD(ImageBase), module );
+        {
+#ifdef __SWITCH2__
+            if (guest32 && runtime_fex && horizon_uses_kaihen_guest_vm() &&
+                nt->FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+                access( RUNTIME_DIR "/disable-guest-image.txt", F_OK ) != 0)
+            {
+                void *start, *limit;
+                struct nx_guest_image a = { nt32->OptionalHeader.ImageBase, (uintptr_t)module, nt32->OptionalHeader.SizeOfImage };
+                horizon_get_address_space_limits( &start, &limit );
+                if (!nx_image_valid(a) || (uintptr_t)module != a.host || a.size > size ||
+                    (uint64_t)a.guest + a.size > (uintptr_t)start || IMAGE_FIELD(AddressOfEntryPoint) >= a.size)
+                {
+                    log_line( "[GUEST-IMAGE] unsafe range guest=%x host=%p size=%x view=%lx floor=%p",
+                              a.guest, module, a.size, (unsigned long)size, start );
+                    return 0;
+                }
+                runtime_guest_image = a;
+#ifdef WINE_NX_FEX
+                nx_crash_guest_image(a.guest, a.size);
+                __atomic_store_n(&guest_image_trace, 1, __ATOMIC_RELAXED);
+#endif
+                log_line( "[GUEST-IMAGE] guest=%08x host=%08x size=%x floor=%p", a.guest, a.host, a.size, start );
+            }
+            else
+#endif
+            {
+                log_line( "[IMAGE] this program cannot be moved: no relocations, linked for 0x%llx, mapped at %p.",
+                          (unsigned long long)IMAGE_FIELD(ImageBase), module );
+#ifdef __SWITCH2__
+                if (guest32) return 0;
+#endif
+            }
+        }
     }
     /* Fixed-address images still need their preferred guest address. */
     {
@@ -4224,6 +5757,9 @@ static int clear_heap_attributes( void )
  * still refuse to clean up. */
 static int leave_cleanly( void )
 {
+#ifdef __SWITCH2__
+    clear_engine_unlock();
+#endif
     int left = memory_left_behind( 0 ), after;
 
     lan_log_stop(); /* Optional read-only diagnostics must release its socket/thread. */
@@ -4271,12 +5807,17 @@ static int launcher_schedule_restart(void)
  * a quit is under way: the thread it is called on ends, or, for the one that
  * started the program, unwinds to main. */
 static volatile int quit_go;        /* the parked threads may end */
-static volatile int quit_parked;    /* how many of them are waiting to hear */
 /* libnx has no pthread_detach, so a thread's stack is given back only when it is
  * joined. Each one that ends leaves itself here to be joined. */
 #define QUIT_JOIN_MAX 256
 static pthread_t quit_joinable[QUIT_JOIN_MAX];
 static volatile int quit_joinable_count;
+#ifdef __SWITCH2__
+/* Release parked workers in small groups so that dozens of libounce
+ * pthread destructors do not all contend for the same locks at once. */
+static int quit_release_limit;
+static unsigned int quit_deferred_handle;
+#endif
 
 /* A thread that has stopped where it can be ended waits here. It ends only once
  * every one of the program's threads has arrived: a thread ended while another
@@ -4291,13 +5832,22 @@ void wine_nx_quit_point( void )
     if (!wine_nx_quit_requested) return;
     /* A nested server request can reach a quit point while Wine holds the
      * virtual-memory lock. Let the operation leave its critical section. */
-    if (wine_nx_in_uninterrupted_section()) return;
+    if (wine_nx_in_uninterrupted_section())
+    {
+#ifdef __SWITCH2__
+        /* Don't take a log or SD lock inside a Wine critical section. */
+        __atomic_store_n( &quit_deferred_handle, threadGetCurHandle(), __ATOMIC_RELAXED );
+#endif
+        return;
+    }
     if (!quit_jump_ready || !log_main_thread_set || !pthread_equal( pthread_self(), log_main_thread ))
     {
         int waited;
 
         wine_nx_thread_parked( 1 );
-        __atomic_add_fetch( &quit_parked, 1, __ATOMIC_SEQ_CST );
+#ifdef __SWITCH2__
+        if (!manual_quit()) log_line( "[QUIT] parked worker handle=%x", threadGetCurHandle() );
+#endif
         /* Bounded: if the thread that started the program never gets to decide,
          * this one goes back to what it was doing rather than wait for ever. */
         for (waited = 0; wine_nx_quit_requested && !quit_go && waited < 1600; waited++)
@@ -4306,46 +5856,111 @@ void wine_nx_quit_point( void )
         {
             int slot = __atomic_fetch_add( &quit_joinable_count, 1, __ATOMIC_SEQ_CST );
 
+#ifdef __SWITCH2__
+            if (manual_quit())
+                while (slot < QUIT_JOIN_MAX && slot >= __atomic_load_n( &quit_release_limit, __ATOMIC_ACQUIRE ))
+                    svcSleepThread( 2000000LL );
+#endif
             if (slot < QUIT_JOIN_MAX) quit_joinable[slot] = pthread_self();
             if (wine_nx_thread_unregister) wine_nx_thread_unregister();
             pthread_exit( NULL );
         }
-        __atomic_sub_fetch( &quit_parked, 1, __ATOMIC_SEQ_CST );
         wine_nx_thread_parked( 0 );
         return;
     }
+#ifdef __SWITCH2__
+    if (manual_quit()) nx_cpu_stop(1);
+    else log_line( "[QUIT] main thread reached shutdown barrier handle=%x", threadGetCurHandle() );
+#endif
+    int parked = -1;
     /* The thread that started the program waits here, inside the system call it
      * was making, for the others to park. */
     for (i = 0; i < 500; i++)
     {
-        left = wine_nx_threads_program();
-        if ((int)left <= __atomic_load_n( &quit_parked, __ATOMIC_SEQ_CST )) break;
+        parked = wine_nx_threads_parked( &left );
+        if (parked == (int)left) break;
         wine_nx_threads_wake();
         svcSleepThread( 10000000LL );
     }
     log_line( "[QUIT] %d of the program's %u threads parked after %d ms",
-              __atomic_load_n( &quit_parked, __ATOMIC_SEQ_CST ), left, i * 10 );
-    if ((int)left > __atomic_load_n( &quit_parked, __ATOMIC_SEQ_CST ))
+              parked, left, i * 10 );
+    if (parked != (int)left)
     {
+#ifdef __SWITCH2__
+        if (manual_quit())
+        {
+            /* Never tear down images beneath a worker that failed to park. */
+            hen_health_phase( 9 );
+            wine_nx_threads_report_unparked();
+            log_line( "[QUIT] workers still active, closing host without loader reuse" );
+            wine_nx_sd_cache_flush();
+            hen_health_stop();
+            svcExitProcess();
+        }
+#endif
         /* Not all of them: nothing has ended, so the program carries on. */
         wine_nx_threads_report_unparked();
         __atomic_store_n( (int *)&wine_nx_quit_requested, 0, __ATOMIC_SEQ_CST );
         log_line( "[QUIT] not all of them stopped; the program keeps running" );
         return;
     }
+#ifdef __SWITCH2__
+    if (manual_quit())
+    {
+        /* End periodic work before releasing workers that own Wine state. */
+        __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELEASE );
+        hen_health_phase( 2 );
+    }
+#endif
     __atomic_store_n( (int *)&quit_go, 1, __ATOMIC_SEQ_CST );
-    for (i = 0; i < 200 && wine_nx_threads_program(); i++) svcSleepThread( 10000000LL );
-    log_line( "[QUIT] %u of the program's threads left after letting them end", wine_nx_threads_program() );
+    for (i = 0; i < 200 && wine_nx_threads_program(); i++)
+    {
+#ifdef __SWITCH2__
+        if (manual_quit())
+        {
+            __atomic_store_n( &quit_release_limit, (i + 1) * 4, __ATOMIC_RELEASE );
+            if (!(i % 20)) hen_health_phase( 20 + i / 20 );
+        }
+#endif
+        svcSleepThread( 10000000LL );
+    }
+#ifdef __SWITCH2__
+    __atomic_store_n( &quit_release_limit, QUIT_JOIN_MAX, __ATOMIC_RELEASE );
+#endif
+#ifdef __SWITCH2__
+    if (manual_quit()) hen_health_phase( 12 );
+    else
+#endif
+        log_line( "[QUIT] %u of the program's threads left after letting them end", wine_nx_threads_program() );
     quit_jump_ready = 0;
     longjmp( quit_jump, 1 );
 }
 
 /* + and - held together. The threads take it from here. */
-void wine_nx_request_quit( const char *why )
+static void request_shutdown( const char *why, int manual )
 {
+#ifdef __SWITCH2__
+    static int claimed;
+    if (__atomic_exchange_n( &claimed, 1, __ATOMIC_ACQ_REL )) return;
+    if (manual)
+    {
+        __atomic_store_n( &manual_quit_tick, armGetSystemTick(), __ATOMIC_RELEASE );
+        hen_health_phase( 1 );
+        __atomic_store_n( &wine_nx_quit_requested, 1, __ATOMIC_RELEASE );
+        /* The caller can be the timeout thread. Do not log or wait here. */
+        return;
+    }
+#else
+    (void)manual;
+#endif
     if (__atomic_exchange_n( (int *)&wine_nx_quit_requested, 1, __ATOMIC_SEQ_CST )) return;
     log_line( "[QUIT] %s; ending %u threads to return to the launcher", why, wine_nx_threads_other() );
     wine_nx_threads_wake();
+}
+
+void wine_nx_request_quit( const char *why )
+{
+    request_shutdown( why, 1 );
 }
 
 /* Wine calls this where it used to park after the program it ran terminated.
@@ -4353,14 +5968,32 @@ void wine_nx_request_quit( const char *why )
 void wine_nx_leave_process( const char *why )
 {
     log_line( "[EXIT] %s; returning to the launcher", why );
+#ifdef __SWITCH2__
+    queue_self_restart();
+#endif
     /* The same road as the chord: the threads stop, this one parks with them if
      * it is not the one that started the program, and that one takes over. */
-    wine_nx_request_quit( why );
+    request_shutdown( why, 0 );
+#ifdef __SWITCH2__
+    {
+        extern void horizon_wake_shutdown_waiters(void);
+        horizon_wake_shutdown_waiters();
+    }
+#endif
     wine_nx_quit_point();
     /* Only here when the threads would not all stop, or there is no way back to
-     * main: close as before, which the loader survives but does not like. */
+     * main. On Switch 2 let Horizon close the process's resources together. */
+#ifdef __SWITCH2__
+    log_line( "[QUIT] last worker deferred inside critical section=%x",
+              __atomic_load_n( &quit_deferred_handle, __ATOMIC_RELAXED ) );
+    wine_nx_threads_report_unparked();
+#endif
     log_line( "[EXIT] the launcher cannot be reached from here; closing" );
+#ifndef __SWITCH2__
     leave_cleanly();
+#else
+    nx_cpu_stop(1);
+#endif
     svcExitProcess();
     __builtin_unreachable();
 }
@@ -4474,16 +6107,15 @@ static void release_thread_local_pages( void )
 #define COMPONENTS_VERSION 1
 #define COMPONENTS_SETUP   WINE_NX_RUNTIME_WINDOWS "/autorun-setup.exe"
 #define COMPONENTS_DONE    WINE_NX_RUNTIME_ROOT "/registry/components-1.done"
-static int runtime_components_run;
+static char runtime_after_components[512];
 
-/* The exit code the program gave NtTerminateProcess (dlls/ntdll/unix/process.c);
- * ~0 while it has not ended by itself. */
+/* NtTerminateProcess accepts every DWORD, including mscoree's -1. Keep the
+ * legacy value for setup/chain decisions but track actual exits separately. */
 unsigned int wine_nx_program_exit_code = ~0u;
+unsigned int wine_nx_program_exited;
 
-/* The components setup takes the program's place when it has not run on this
- * card; the program goes to run-next.txt, which the runtime started again
- * afterwards picks up. Only when this runtime can start itself again, so the
- * program is not left waiting for the next time Autorun is opened. */
+/* Keep the selected program in memory until setup has exited. A crash during
+ * setup must leave the next startup free to open the library. */
 static void run_components_first( char *target, size_t size )
 {
     const char *name = strrchr( target, '/' );
@@ -4496,27 +6128,100 @@ static void run_components_first( char *target, size_t size )
                   "%s goes first", name ? name + 1 : target );
         return;
     }
-    if (!write_line( WINE_NX_RUNTIME_ROOT "/run-next.txt", target ))
-    {
-        log_line( "[SETUP] could not write run-next.txt; the components setup waits for the next program" );
-        return;
-    }
+    snprintf( runtime_after_components, sizeof(runtime_after_components), "%s", target );
     log_line( "[SETUP] first program on this card: setting up Windows components before %s",
               name ? name + 1 : target );
     snprintf( target, size, "%s", COMPONENTS_SETUP );
-    runtime_components_run = 1;
 }
 
 static void session_finish( void );
 static void report_finish( void );
 static void report_recover( void );
 
+#ifdef __SWITCH2__
+/* libounce runs its normal finalizers before calling the NRO exit function. */
+static NX_NORETURN void exit_host_process( int result )
+{
+    (void)result;
+    svcExitProcess();
+}
+
+/* An NRO normally hands its heap back to the loader. If resources are
+ * still lent, request libounce's application exit instead. Its applet
+ * cleanup replaces our fallback when it can notify the system. */
+static int finish_host_application( const char *reason )
+{
+    __nx_applet_exit_mode = 1;
+    envSetExitFuncPtr( exit_host_process );
+    log_step( reason );
+    wine_nx_sd_cache_flush();
+    return 0;
+}
+
+static int finish_manual_quit( unsigned int failed_code_unmaps )
+{
+    /* Return through main so libounce can notify HOS of a normal app exit.
+     * The SDK installs the application exit callback during applet cleanup.
+     * If it cannot, never hand the interrupted Vulkan heap to the loader. */
+    if (failed_code_unmaps)
+    {
+        hen_health_phase( 11 );
+        hen_health_stop();
+        exit_host_process( 0 );
+    }
+    hen_health_phase( 7 );
+    if (!hen_health_stop()) exit_host_process( 0 );
+    socketExit();
+    if (!stop_stall_watch()) exit_host_process( 0 );
+    return finish_host_application( "manual quit complete, returning through libounce application exit" );
+}
+#endif
+
 static int return_to_launcher( void )
 {
-    int i, still_lent = 0;
+#ifdef __SWITCH2__
+    clear_engine_unlock();
+#endif
+    int i, workers_stopped, still_lent = 0;
+    unsigned int failed_code_unmaps = 0;
 
+#ifdef __SWITCH2__
+    nx_cpu_stop(1);
+    if (manual_quit()) hen_health_phase( 13 );
+#endif
     lan_log_stop(); /* Join diagnostics before runtime teardown and loader restart. */
+#ifdef __SWITCH2__
+    if (manual_quit())
+    {
+        hen_health_phase( 3 );
+        /* Stop periodic registry, profiling and screen work before closing
+         * the services it calls. Keep the input watchdog and UDP alive. */
+        __atomic_store_n( &log_flusher_quit, 1, __ATOMIC_RELEASE );
+    }
+    else if (!hen_health_stop())
+    {
+        log_line( "[EXIT] health worker unresponsive; closing host process" );
+        exit_host_process( 0 );
+    }
+#endif
+#ifdef __SWITCH2__
+    if (!wine_nx_threads_program())
+    {
+        extern void wine_nx_media_shutdown(void);
+        wine_nx_media_shutdown();
+    }
+#endif
     wine_nx_perf_stop();
+#ifdef __SWITCH2__
+    if (manual_quit())
+    {
+        log_line( "[QUIT] manual Switch 2 exit, flushing pending writes" );
+        wine_nx_sd_cache_flush();
+        hen_health_phase( 4 );
+        stop_log_flusher();
+        hen_health_phase( 5 );
+    }
+#endif
     session_finish();
 
     /* Only reached with the program's threads already gone. Both of these wait
@@ -4524,9 +6229,15 @@ static int return_to_launcher( void )
      * to stop at, and while it runs it holds the heap pages of its stack. */
     {
         /* dlls/win32u/winnx_drv.c: polls the sticks and presents the screen. */
-        extern void wine_nx_input_thread_stop( void ) __attribute__((weak));
+        extern int wine_nx_input_thread_stop( void ) __attribute__((weak));
 
-        if (&wine_nx_input_thread_stop) wine_nx_input_thread_stop();
+        if (&wine_nx_input_thread_stop && !wine_nx_input_thread_stop())
+        {
+#ifdef __SWITCH2__
+            log_line( "[EXIT] input/display worker still running; closing the host process" );
+            exit_host_process( 0 );
+#endif
+        }
     }
     wine_nx_compositor_stop();
     wine_nx_profile_stop();
@@ -4538,8 +6249,17 @@ static int return_to_launcher( void )
 #endif
     release_thread_local_pages();
     /* Mesa's worker threads outlive the program that made work for them. */
-    run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
+    workers_stopped = run_closing_step( stop_mesa_workers, 5, "ending the graphics library's worker threads" );
     for (i = 0; i < 200 && wine_nx_threads_other(); i++) svcSleepThread( 10000000LL );
+#ifdef __SWITCH2__
+    if (!workers_stopped || wine_nx_threads_other())
+    {
+        log_line( "[EXIT] worker teardown incomplete; closing the host process" );
+        exit_host_process( 0 );
+    }
+#else
+    (void)workers_stopped;
+#endif
     /* A thread that has unregistered is not finished: it still runs its own
      * teardown, which touches memory that is about to be taken away. Its stack
      * is given back as it really ends, so wait for the lent regions to settle
@@ -4561,11 +6281,17 @@ static int return_to_launcher( void )
         int i, count = __atomic_load_n( &quit_joinable_count, __ATOMIC_SEQ_CST );
         int joined = 0;
 
+#ifdef __SWITCH2__
+        if (count > QUIT_JOIN_MAX) exit_host_process( 0 );
+#endif
         if (count > QUIT_JOIN_MAX) count = QUIT_JOIN_MAX;
         for (i = 0; i < count; i++)
             if (!pthread_join( quit_joinable[i], NULL )) joined++;
         log_line( "[QUIT] %d of %d ended threads joined, %d regions lent", joined, count,
                   memory_left_behind( 0 ) );
+#ifdef __SWITCH2__
+        if (joined != count) exit_host_process( 0 );
+#endif
     }
     {
         /* dlls/win32u/font.c: the console's fonts are shared memory this process
@@ -4576,6 +6302,15 @@ static int return_to_launcher( void )
         if (&wine_nx_release_shared_fonts) wine_nx_release_shared_fonts();
     }
     {
+#ifdef __SWITCH2__
+#ifdef WINE_NX_BOX64_DYNAREC
+        if (!wine_nx_threads_program()) {
+            extern int nx_cache_finish(void);
+            log_line("[BOX64-CACHE] saved=%d",nx_cache_finish());
+        }
+#endif
+        if (!nx_jit_stop()) exit_host_process( 0 );
+#endif
         /* Translated code lives in kernel code memory over heap pages, which are
          * lent to it while the arena lives. Nothing runs guest code any more. */
         extern unsigned int wine_nx_box64_release_arenas( unsigned long long *bytes )
@@ -4585,6 +6320,13 @@ static int return_to_launcher( void )
         if (&wine_nx_box64_release_arenas)
         {
             unsigned int closed = wine_nx_box64_release_arenas( &bytes );
+#ifdef __SWITCH2__
+            if (closed == ~0u) exit_host_process(0);
+#ifdef WINE_NX_BOX64_DYNAREC
+            extern void wine_nx_box64_free_links(void);
+            wine_nx_box64_free_links();
+#endif
+#endif
 
             log_line( "[QUIT] %u code arenas given back, %lluMB, %d regions lent",
                       closed, bytes >> 20, memory_left_behind( 0 ) );
@@ -4598,6 +6340,15 @@ static int return_to_launcher( void )
         if (&horizon_release_thread_stacks)
         {
             unsigned int joined = horizon_release_thread_stacks();
+#ifdef __SWITCH2__
+            extern unsigned int wine_nx_worker_join_error;
+            if (__atomic_load_n( &wine_nx_worker_join_error, __ATOMIC_ACQUIRE ))
+            {
+                log_line( "[EXIT] worker join failed, keeping guest mappings intact" );
+                wine_nx_sd_cache_flush();
+                exit_host_process( 0 );
+            }
+#endif
 
             log_line( "[QUIT] %u stacks of ended threads given back, %d regions lent",
                       joined, memory_left_behind( 0 ) );
@@ -4608,6 +6359,9 @@ static int return_to_launcher( void )
         extern void wine_nx_xinput_stop_vibration(void);
         wine_nx_xinput_stop_vibration();
     }
+#ifdef __SWITCH2__
+    if (!wine_nx_fex_active && horizon_uses_kaihen_guest_vm()) wine_nx_fex_exception_detach();
+#endif
     if (wine_nx_fex_active)
     {
         size_t retained = wine_nx_fex_jit_release();
@@ -4615,8 +6369,14 @@ static int return_to_launcher( void )
         log_line( "[FEX] code memory retained at exit: %zu bytes", retained );
     }
 #endif
-    socketExit();
-    stop_log_flusher();
+#ifdef __SWITCH2__
+    if (manual_quit()) hen_health_phase( 8 );
+    else
+#endif
+    {
+        socketExit();
+        stop_log_flusher();
+    }
 #ifdef WINE_NX_SWAP_POC
     if (game_swap_open)
     {
@@ -4630,14 +6390,25 @@ static int return_to_launcher( void )
         /* Wine's code mappings outlive its threads; the loader must not find them. */
         extern void horizon_release_code_mappings( unsigned int *released, unsigned int *failed )
             __attribute__((weak));
-        unsigned int released = 0, failed = 0;
+        unsigned int released = 0;
 
         if (&horizon_release_code_mappings)
         {
-            horizon_release_code_mappings( &released, &failed );
-            log_line( "[QUIT] %u code mappings given back, %u refused", released, failed );
+            horizon_release_code_mappings( &released, &failed_code_unmaps );
+            log_line( "[QUIT] %u code mappings given back, %u refused", released, failed_code_unmaps );
         }
     }
+#ifdef __SWITCH2__
+    if (manual_quit())
+    {
+        /* No heap reset or driver refcount draining for a game interrupted
+         * inside Vulkan. Horizon owns the remaining process resources. */
+        hen_health_phase( 6 );
+        report_finish();
+        wine_nx_sd_cache_flush();
+        return finish_manual_quit( failed_code_unmaps );
+    }
+#endif
     /* Name whatever is left: at this point there should be nothing but the
      * pages the loader itself lent out before this program started. */
     release_lent_memory();
@@ -4661,47 +6432,48 @@ static int return_to_launcher( void )
          * reason enough not to go that way, and the log says which. With
          * switch/wine/loader-anyway.txt the loader is handed the process as it
          * is, to find out what it will still take. */
-        if (mine && !runtime_loader_anyway)
+        if ((mine || failed_code_unmaps) && !runtime_loader_anyway)
         {
-            log_step( "pages are still lent out; the loader must not take the process back" );
+            log_step( "cleanup left memory in use; the loader cannot safely reuse this process" );
             log_memory_map( "exit" );
             still_lent = 1;
         }
     }
-    if (runtime_components_run)
+    if (runtime_after_components[0] && wine_nx_program_exit_code != ~0u)
     {
         char done[64];
 
         /* Marked whatever it answered, so a step that cannot work does not
          * run before every program; the log and the mark say how it went. */
         snprintf( done, sizeof(done), "version %d, exit code 0x%x", COMPONENTS_VERSION, wine_nx_program_exit_code );
-        write_line( COMPONENTS_DONE, done );
-        log_line( wine_nx_program_exit_code ? "[SETUP] Windows components set up, but a step failed (%s)"
-                                            : "[SETUP] Windows components set up (%s)", done );
+        if (!write_line( COMPONENTS_DONE, done ))
+            log_line( "[FAIL] could not record the Windows setup result (%s)", done );
+        else
+        {
+            log_line( "[SETUP] Windows components setup: %s", done );
+            if (!write_line( RUN_NEXT_FILE, runtime_after_components ))
+                log_line( "[FAIL] could not queue %s after Windows setup", runtime_after_components );
+        }
     }
     /* A launcher that asked for another program and ended is followed by it. */
     pthread_mutex_lock( &chain_mutex );
     if (chain_child[0] && wine_nx_program_exit_code != ~0u && !startup_successful_presents() &&
         chain_depth < CHAIN_DEPTH_MAX && strcasecmp( chain_child, chain_target ) && !access( chain_child, F_OK ))
     {
-        char line[sizeof(chain_owner) + sizeof(chain_child_args) + 16];
-
-        snprintf( line, sizeof(line), "%u\t%s\t%s", chain_depth + 1,
-                  chain_owner[0] ? chain_owner : chain_target, chain_child_args );
-        if (write_line( CHAIN_FILE, line ) && write_line( WINE_NX_RUNTIME_ROOT "/run-next.txt", chain_child ))
+        if (queue_chain_locked())
             log_line( "[CHAIN] the program ended without drawing; starting %s next", chain_child );
-        else remove( CHAIN_FILE );
     }
     pthread_mutex_unlock( &chain_mutex );
     /* A program waiting in run-next.txt (after the components setup) is started
      * by the runtime started again, whether or not the launcher would be. */
     report_finish();
-    if (!still_lent && (runtime_reopen_launcher || !access( WINE_NX_RUNTIME_ROOT "/run-next.txt", F_OK )) &&
+    if (!still_lent && (runtime_reopen_launcher || !access( RUN_NEXT_FILE, F_OK )) &&
         envHasNextLoad() && own_nro[0] && R_SUCCEEDED( envSetNextLoad( own_nro, own_nro ) ))
     {
         log_step( "starting this program again for the launcher" );
         return 0;
     }
+#ifndef __SWITCH2__
     /* The loader cannot have the process back, and the user wants the shell
      * after a program: the system starts the application afresh instead, which
      * gives everything back the sure way. Only an application may ask that. */
@@ -4714,6 +6486,12 @@ static int return_to_launcher( void )
         rc = appletRestartProgram( NULL, 0 );
         log_line( "[EXIT] the system did not restart the application: rc=0x%x", rc );
     }
+#else
+    /* A dirty heap cannot be handed back to hbloader. End its host process
+     * after libounce cleanup and preserve any queued Windows launch on disk. */
+    if (still_lent)
+        return finish_host_application( "memory still in use, requesting libounce application exit" );
+#endif
     __nx_applet_exit_mode = 1;
     log_step( "closing this program; the console goes back to the menu" );
     return 0;
@@ -4726,6 +6504,9 @@ static long long session_start;
 static char session_log_dir[600];
 static struct { char name[168]; unsigned long long base, size; } session_images[320];
 static unsigned int session_image_count;
+#ifdef __SWITCH2__
+static void note_mapped_file_probe( const char *leaf );
+#endif
 
 void wine_nx_note_image( const WCHAR *name, unsigned int chars, void *base, SIZE_T size )
 {
@@ -4738,6 +6519,28 @@ void wine_nx_note_image( const WCHAR *name, unsigned int chars, void *base, SIZE
     session_images[slot].name[i] = 0;
     session_images[slot].base = (ULONG_PTR)base;
     session_images[slot].size = size;
+#ifdef __SWITCH2__
+    if (i + skip == chars) note_mapped_file_probe( path_basename( session_images[slot].name ) );
+    nx_hot_image(session_images[slot].name,(uintptr_t)base,size);
+    nx_crash_image(session_images[slot].name,(uintptr_t)base,size);
+#ifdef WINE_NX_BOX64_DYNAREC
+    const char *leaf=session_images[slot].name;
+    for (const char *c=leaf;*c;c++) if (*c=='/' || *c=='\\') leaf=c+1;
+#ifdef WINE_NX_VULKAN
+    if (!strcasecmp(leaf,"winevulkan.dll")) {
+        extern void nx_vk_map(uintptr_t,size_t);
+        nx_vk_map((uintptr_t)base,size);
+    }
+#endif
+    if (!strcasecmp(leaf,"ucrtbase.dll")) {
+        extern void nx_crt_map(uintptr_t,size_t);
+        nx_crt_map((uintptr_t)base,size);
+    } else if (!strcasecmp(leaf,"kernelbase.dll") || !strcasecmp(leaf,"ntdll.dll") || !strcasecmp(leaf,"kernel32.dll")) {
+        extern void nx_leaf_map(uintptr_t,size_t,int);
+        nx_leaf_map((uintptr_t)base,size,!strcasecmp(leaf,"kernel32.dll") ? 2 : !strcasecmp(leaf,"kernelbase.dll"));
+    }
+#endif
+#endif
 }
 
 static unsigned int runtime_catalog_id( const char *path )
@@ -4768,6 +6571,16 @@ static const char *session_image_origin( const char *name, const char *program_d
     return "elsewhere";
 }
 
+static const char *runtime_end_reason( unsigned int frames, const char *fault )
+{
+    if (__atomic_load_n( &runtime_fault_kind, __ATOMIC_ACQUIRE )) return fault;
+    if (__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE )) return "Steam application load error 6:0000065432";
+    if (!__atomic_load_n( &wine_nx_program_exited, __ATOMIC_ACQUIRE )) return "closed from outside";
+    if (!frames && wine_nx_program_exit_code == ~0u && __atomic_load_n( &runtime_mono_missing, __ATOMIC_ACQUIRE ))
+        return "Wine Mono is not installed";
+    return frames ? "closed by the application" : "ended without showing a frame";
+}
+
 /* Written when the program is over: the entry's session, and the modules it
  * loaded with where each came from. */
 static void session_finish( void )
@@ -4777,6 +6590,9 @@ static void session_finish( void )
     unsigned int i, count = __atomic_load_n( &session_image_count, __ATOMIC_RELAXED );
     FILE *file;
 
+#ifdef __SWITCH2__
+    if (runtime_engine_active) log_line( "[STEAM LIBRARY] game directory lookups=%u", steam_engine_library_close() );
+#endif
     if (!session_start || runtime_log_failures_only) return;
     if (count > ARRAY_SIZE(session_images)) count = ARRAY_SIZE(session_images);
     if (count)
@@ -4798,9 +6614,7 @@ static void session_finish( void )
     session.frames = startup_successful_presents();
     snprintf( session.build, sizeof(session.build), "%s", CORKDECK_VERSION );
     snprintf( session.note, sizeof(session.note), "%s",
-              __atomic_load_n( &runtime_fault_kind, __ATOMIC_ACQUIRE ) ? "stopped by a fault (see the log)"
-              : wine_nx_program_exit_code == ~0u ? "closed from outside"
-              : session.frames ? "closed by the application" : "ended without showing a frame" );
+              runtime_end_reason( session.frames, "stopped by a fault (see the log)" ) );
     if (!app_record_add_session( RUNTIME_DIR, session_app, &session ))
         log_line( "[SESSION] could not write the session of entry %u", session_app );
     session_start = 0;
@@ -4815,6 +6629,8 @@ static void session_finish( void )
  *         settings.txt   the settings it ran with and where each came from
  *         modules.txt    what it loaded (when it ended by itself)
  *         snapshot-a.log, snapshot-b.log   the last state written for the network
+ *         native.log     first native exception and termination call on Switch 2
+ *         crash-tail.log  last 16 KiB of stack events after an interrupted run
  *
  * Nothing more is written while the program runs: the log goes where it always
  * went, and is copied when the run ends. A run that ended with nobody to copy
@@ -4845,8 +6661,40 @@ static int report_copy( const char *from, const char *dir, const char *name )
     return !fclose( out ) && ok;
 }
 
+#ifdef __SWITCH2__
+/* The next game's recorder truncates the shared stack log. Retain complete
+ * trailing records only, and ignore stale logs from before this session. */
+static void report_crash_tail( const char *dir, long long start )
+{
+    const char *source = RUNTIME_LOGS "/crash-stacks.log";
+    char path[760], data[16384], *first = data;
+    struct stat st;
+    FILE *in, *out;
+    size_t size;
+
+    if (stat( source, &st ) || st.st_mtime < start || st.st_size <= 0) return;
+    if (!(in = fopen( source, "rb" ))) return;
+    if (st.st_size > (off_t)sizeof(data) && fseek( in, -(long)sizeof(data), SEEK_END ))
+    { fclose( in ); return; }
+    size = fread( data, 1, sizeof(data), in );
+    fclose( in );
+    if (st.st_size > (off_t)sizeof(data))
+    {
+        if (!(first = memchr( data, '\n', size ))) return;
+        first++;
+    }
+    while (size && data[size - 1] != '\n') size--;
+    if (first >= data + size) return;
+    snprintf( path, sizeof(path), "%s/crash-tail.log", dir );
+    if (!(out = fopen( path, "wb" ))) return;
+    fwrite( first, 1, data + size - first, out );
+    fclose( out );
+}
+#endif
+
 static void report_session( const char *dir, long long start, unsigned int app, const char *program, const char *ended,
-                            unsigned int seconds, unsigned int exit_code, unsigned int frames, int exit_known )
+                            unsigned int seconds, unsigned int exit_code, unsigned int frames, int exit_known,
+                            const char *version, const char *build )
 {
     char path[760];
     FILE *file;
@@ -4857,7 +6705,7 @@ static void report_session( const char *dir, long long start, unsigned int app, 
              ended, seconds );
     if (exit_known) fprintf( file, "exit-code=0x%08x\nframes=%u\n", exit_code, frames );
     else fprintf( file, "exit-code=unknown\nframes=unknown\n" );
-    fprintf( file, "build=CorkDeck %s (%s)\n", CORKDECK_VERSION, WINE_NX_RUNTIME_BUILD );
+    fprintf( file, "build=CorkDeck %s (%s)\n", version, build );
     fclose( file );
 }
 
@@ -4885,10 +6733,110 @@ static void report_begin( const char *name, const char *log_path )
     report_start = (long long)now;
     report_app = session_app;
     report_copy( RUNTIME_DIR "/corkdeck/last-settings.txt", report_dir, "settings.txt" );
-    snprintf( line, sizeof(line), "%s\t%s\t%u\t%lld\t%s", report_dir, report_log, report_app, report_start, name );
+    /* A different NRO may be the one that files this report after a crash. */
+    snprintf( line, sizeof(line), "%s\t%s\t%u\t%lld\t%s\t%s\t%s", report_dir, report_log, report_app, report_start,
+              name, CORKDECK_VERSION, WINE_NX_RUNTIME_BUILD );
     if (!write_line( REPORTS_RUNNING, line )) log_line( "[REPORT] could not write %s", REPORTS_RUNNING );
     log_line( "[REPORT] this run is filed in %s", report_dir );
 }
+
+#ifdef __SWITCH2__
+/* Keep failed opens in memory until a frameless exit. Never retain folder
+ * names or file contents. Attribute probes stay limited to program files. */
+static pthread_mutex_t probe_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct startup_probe
+{
+    char leaf[196];
+    unsigned status, ms, repeats;
+    int disposition;
+} startup_probes[32];
+static unsigned probe_first, probe_count, mapped_probes, dropped_probes;
+
+/* Loader searches often try several directories before mapping a DLL.
+ * Retire only the most recent matching name miss, preserving other errors. */
+static void note_mapped_file_probe( const char *leaf )
+{
+    size_t len = strlen( leaf );
+    if (len < 5 || strcasecmp( leaf + len - 4, ".dll" ) || runtime_log_failures_only ||
+        startup_successful_presents()) return;
+    pthread_mutex_lock( &probe_mutex );
+    if (probe_count)
+    {
+        struct startup_probe *p = &startup_probes[(probe_first + probe_count - 1) % ARRAY_SIZE(startup_probes)];
+        if (p->status == (unsigned)STATUS_OBJECT_NAME_NOT_FOUND && !strcasecmp( p->leaf, leaf ))
+        {
+            --probe_count;
+            ++mapped_probes;
+        }
+    }
+    pthread_mutex_unlock( &probe_mutex );
+}
+
+void wine_nx_failed_file_probe( const WCHAR *name, unsigned len, unsigned status, int disposition )
+{
+    struct startup_probe *p;
+    char leaf[sizeof(p->leaf)];
+    unsigned first = len, prefix = 0;
+    DWORD bytes;
+    u64 started, now;
+
+    if (!name || !len || runtime_log_failures_only || startup_successful_presents()) return;
+    started = __atomic_load_n( &startup_started, __ATOMIC_ACQUIRE );
+    if (!started) return;
+    now = armGetSystemTick();
+    while (first && name[first-1] != '/' && name[first-1] != '\\' && name[first-1] != ':') --first;
+    if (first == len) return;
+    if (len - first > 64)
+    {
+        first = len - 64;
+        memcpy( leaf, "...", 3 );
+        prefix = 3;
+    }
+    RtlUnicodeToUTF8N( leaf + prefix, sizeof(leaf) - prefix - 1, &bytes, name + first,
+                       (len - first) * sizeof(WCHAR) );
+    bytes += prefix;
+    for (unsigned i = prefix; i < bytes; ++i)
+        if ((unsigned char)leaf[i] < 32 || leaf[i] == 127) leaf[i] = '?';
+    leaf[bytes] = 0;
+    if (disposition < 0 && (bytes < 5 || (strcasecmp( leaf + bytes - 4, ".exe" ) &&
+                                           strcasecmp( leaf + bytes - 4, ".dll" )))) return;
+
+    pthread_mutex_lock( &probe_mutex );
+    /* Coalesce consecutive retries and keep the latest timestamp. */
+    p = probe_count ? &startup_probes[(probe_first + probe_count - 1) % ARRAY_SIZE(startup_probes)] : NULL;
+    if (!p || p->status != status || p->disposition != disposition || strcmp( p->leaf, leaf ))
+    {
+        if (probe_count == ARRAY_SIZE(startup_probes))
+        {
+            probe_first = (probe_first + 1) % ARRAY_SIZE(startup_probes);
+            ++dropped_probes;
+            --probe_count;
+        }
+        p = &startup_probes[(probe_first + probe_count++) % ARRAY_SIZE(startup_probes)];
+        strcpy( p->leaf, leaf );
+        p->status = status;
+        p->disposition = disposition;
+        p->repeats = 0;
+    }
+    p->repeats++;
+    p->ms = armTicksToNs( now - started ) / 1000000;
+    pthread_mutex_unlock( &probe_mutex );
+}
+
+static void report_file_probes(void)
+{
+    if (pthread_mutex_trylock( &probe_mutex )) return;
+    if (mapped_probes || dropped_probes)
+        log_line( "[FILE-SEARCH] mapped_after_miss=%u dropped=%u", mapped_probes, dropped_probes );
+    for (unsigned i = 0; i < probe_count; ++i)
+    {
+        const struct startup_probe *p = &startup_probes[(probe_first + i) % ARRAY_SIZE(startup_probes)];
+        log_line( "[FILE-PROBE] name=%s status=%08x op=%s disp=%d ms=%u count=%u", p->leaf, p->status,
+                  p->disposition < 0 ? "attributes" : "open", p->disposition, p->ms, p->repeats );
+    }
+    pthread_mutex_unlock( &probe_mutex );
+}
+#endif
 
 /* The run ended and the runtime is still here to say how. */
 static void report_finish( void )
@@ -4896,11 +6844,19 @@ static void report_finish( void )
     unsigned int frames = startup_successful_presents(), seconds;
     const char *ended;
 
+#ifdef __SWITCH2__
+    if (!frames && !runtime_log_failures_only)
+    {
+        extern void wine_nx_report_startup_errors(void) __attribute__((weak));
+        extern void wine_nx_report_startup_links(void) __attribute__((weak));
+        if (wine_nx_report_startup_errors) wine_nx_report_startup_errors();
+        if (wine_nx_report_startup_links) wine_nx_report_startup_links();
+        report_file_probes();
+    }
+#endif
     if (!report_dir[0]) return;
     seconds = (unsigned int)(time( NULL ) - report_start);
-    ended = __atomic_load_n( &runtime_fault_kind, __ATOMIC_ACQUIRE ) ? "stopped by a fault (see game.log)"
-            : wine_nx_program_exit_code == ~0u ? "closed from outside"
-            : frames ? "closed by the application" : "ended without showing a frame";
+    ended = runtime_end_reason( frames, "stopped by a fault (see game.log)" );
     log_line( "[REPORT] filing this run: %s after %u s", ended, seconds );
     pthread_mutex_lock( &log_mutex );
     if (log_file) fflush( log_file );
@@ -4915,7 +6871,8 @@ static void report_finish( void )
     report_copy( RUNTIME_DIR "/corkdeck/last-modules.txt", report_dir, "modules.txt" );
     report_copy( RUNTIME_LOGS "/remote-snapshot-a.log", report_dir, "snapshot-a.log" );
     report_copy( RUNTIME_LOGS "/remote-snapshot-b.log", report_dir, "snapshot-b.log" );
-    report_session( report_dir, report_start, report_app, startup_name, ended, seconds, wine_nx_program_exit_code, frames, 1 );
+    report_session( report_dir, report_start, report_app, startup_name, ended, seconds, wine_nx_program_exit_code, frames, 1,
+                    CORKDECK_VERSION, WINE_NX_RUNTIME_BUILD );
     remove( REPORTS_RUNNING );
     report_dir[0] = 0;
 }
@@ -4923,7 +6880,8 @@ static void report_finish( void )
 /* At the application's start: a run that nobody filed is filed now. */
 static void report_recover( void )
 {
-    char line[1500], *field[5], *at = line;
+    char line[1500], *field[7], *at = line, previous[64] = "unknown";
+    const char *version = "unknown", *build = previous;
     struct stat st;
     struct app_session session = {0};
     long long start;
@@ -4931,33 +6889,50 @@ static void report_recover( void )
     int i;
 
     if (!read_first_line( REPORTS_RUNNING, line, sizeof(line) )) return;
-    for (i = 0; i < 5; i++)
+    for (i = 0; i < 7; )
     {
-        field[i] = at;
-        if (i < 4)
-        {
-            if (!(at = strchr( at, '\t' ))) break;
-            *at++ = 0;
-        }
+        field[i++] = at;
+        if (!(at = strchr( at, '\t' ))) break;
+        *at++ = 0;
     }
     remove( REPORTS_RUNNING );
     if (i < 5 || strncmp( field[0], REPORTS_DIR "/", sizeof(REPORTS_DIR) )) return;
+    if (i == 7 && *field[5] && *field[6])
+    {
+        version = field[5];
+        build = field[6];
+    }
+    else
+    {
+        /* Older markers lack the build. Only trust the interrupted game's header. */
+        FILE *file = fopen( field[1], "r" );
+        if (file)
+        {
+            char header[512];
+            for (i = 0; i < 32 && fgets( header, sizeof(header), file ); i++)
+                if (!strncmp( header, "[BUILD] nx-", 11 ) && sscanf( header, "[BUILD] %63s", previous ) == 1) break;
+            fclose( file );
+        }
+    }
     app = (unsigned int)strtoul( field[2], NULL, 10 );
     start = strtoll( field[3], NULL, 10 );
     /* How long it ran is not known; the log's last write is the closest there is. */
     if (!stat( field[1], &st ) && (long long)st.st_mtime > start && (long long)st.st_mtime - start < 7 * 24 * 3600)
         seconds = (unsigned int)((long long)st.st_mtime - start);
     report_copy( field[1], field[0], "game.log" );
+#ifdef __SWITCH2__
+    report_crash_tail( field[0], start );
+#endif
     report_copy( RUNTIME_LOGS "/remote-snapshot-a.log", field[0], "snapshot-a.log" );
     report_copy( RUNTIME_LOGS "/remote-snapshot-b.log", field[0], "snapshot-b.log" );
     report_session( field[0], start, app, field[4], "ended without a word: closed from the HOME menu, or the application crashed whole",
-                    seconds, 0, 0, 0 );
+                    seconds, 0, 0, 0, version, build );
     if (app)
     {
         session.start = start;
         session.seconds = seconds;
         session.exit_code = ~0u;
-        snprintf( session.build, sizeof(session.build), "%s", CORKDECK_VERSION );
+        snprintf( session.build, sizeof(session.build), "%s", strcmp( version, "unknown" ) ? version : build );
         snprintf( session.note, sizeof(session.note), "closed from HOME or crashed whole" );
         app_record_add_session( RUNTIME_DIR, app, &session );
     }
@@ -5001,12 +6976,16 @@ static void runtime_resolve_settings( const char *target, USHORT machine )
     FILE *applied;
     int id;
 
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     limits.vulkan = 1;
 #endif
     limits.lsfg_installed = !access( RUNTIME_DIR "/lsfg/Lossless.dll", R_OK );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    limits.fex_installed = nx_fex_staged_available(RUNTIME_DIR, machine);
+#else
     limits.fex_installed = !access( machine == IMAGE_FILE_MACHINE_AMD64 ? WINE_SYSTEM_DIR "/libarm64ecfex.dll"
                                                                          : WINE_SYSTEM_DIR "/libwow64fex.dll", R_OK );
+#endif
     limits.has_own_keys = target[1] != ':' && launcher_keys_path( settings_owner( target ), keys, sizeof(keys) ) &&
                           !access( keys, R_OK );
     app_settings_resolve( &runtime_settings, &runtime_config, runtime_profile_read ? &runtime_profile_kv : NULL,
@@ -5082,6 +7061,7 @@ static void log_line_plain( const char *line )
     log_line( "%s", line );
 }
 
+#ifndef __SWITCH2__
 static unsigned int launcher_install_forwarder( const char **step )
 {
     struct wine_nx_forwarder request =
@@ -5118,6 +7098,7 @@ static unsigned int launcher_install_game_forwarder( const struct wine_nx_forwar
     wine_nx_forwarder_report = log_line_plain;
     return wine_nx_forwarder_install( request, step );
 }
+#endif
 
 static int runtime_forwarded_game( char *target, size_t size )
 {
@@ -5180,6 +7161,7 @@ int main( int argc, char **argv )
     unsigned int attach_status = STATUS_INVALID_IMAGE_FORMAT;
     int autorun, resumed_program = 0, forwarded_game;
     const char *launch_error = NULL;
+    const char *guest_memory_error = NULL;
     int low_window_available;
     USHORT target_machine;
     int sd_cache = wine_nx_sd_cache_install();  /* before any file on the card is opened */
@@ -5228,6 +7210,12 @@ int main( int argc, char **argv )
     mkdir( WINE_USER_DIR "/Saved Games", 0777 );
     mkdir( WINE_USER_DIR "/Videos", 0777 );
     mkdir( RUNTIME_LOGS, 0777 );
+    if (!steam_update_recover(RUNTIME_DIR)) {
+        printf("Steam update recovery failed. Check the SD card and restart CorkDeck.\n");
+        consoleUpdate(NULL);
+        svcSleepThread(4000000000LL);
+        return 1;
+    }
     remote_snapshot_enabled = read_bool_file( RUNTIME_DIR "/remote-snapshot.txt" ) > 0;
     remote_snapshot_run = armGetSystemTick();
     lan_log_set_live_reader( runtime_live_read );
@@ -5241,13 +7229,20 @@ int main( int argc, char **argv )
     if (log_file)
     {
         setvbuf( log_file, log_file_buffer, _IOFBF, sizeof(log_file_buffer) );
+#ifdef __SWITCH2__
+        log_flusher_running = start_switch2_flusher();
+        if (!log_flusher_running) log_line( "[FAIL] native log flusher unavailable" );
+#else
         log_flusher_running = !pthread_create( &log_flusher_thread, NULL, log_flusher, NULL );
+#endif
         /* Above the program's threads (59) and below the audio feeder (56), so
          * it is read even when they are all busy waiting. */
-        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ) &&
-            R_FAILED( threadStart( &stall_watch_thread ) ))
-            threadClose( &stall_watch_thread );
-        else stall_watch_running = 1;
+        if (R_SUCCEEDED( threadCreate( &stall_watch_thread, stall_watch, NULL, NULL, 0x8000, 0x38, -2 ) ))
+        {
+            if (R_FAILED( threadStart( &stall_watch_thread ) )) threadClose( &stall_watch_thread );
+            else stall_watch_running = 1;
+        }
+        if (!stall_watch_running) log_line( "[FAIL] could not start the stall watcher" );
     }
     /* First, before anything else: which build this is and which file it was
      * started from. Without it a log from an older NRO on the card reads just
@@ -5329,13 +7324,17 @@ int main( int argc, char **argv )
     log_line( "[INIT] on-screen keyboard opens on text focus: %s", wine_nx_swkbd_auto_enabled ? "yes" : "no" );
     if (runtime_config_moved && wine_nx_config_save( &runtime_config, CONFIG_FILE ))
         log_line( "[CONFIG] settings written to %s", CONFIG_FILE );
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
     /* This runtime links mesa-switch (switch-dev image); vulkan-probe.txt
      * reports what its NVK offers, for Vulkan and DXVK (vulkan_probe.c). */
     {
         int vulkan_probe = config_bool( "vulkan-probe", 0, "vulkan-probe.txt", 0 );
 
+#ifdef __SWITCH2__
+        log_line( "[INIT] OunceVK OpenGL and Vulkan; Vulkan probe %s",
+#else
         log_line( "[INIT] Mesa from mesa-switch: OpenGL through nvc0, Vulkan through NVK; Vulkan probe %s",
+#endif
                   vulkan_probe ? "on" : "off" );
         if (vulkan_probe)
         {
@@ -5360,11 +7359,11 @@ int main( int argc, char **argv )
         launch_error = "The shortcut's game is unavailable. Connect its USB drive or use Locate executable in the game's Library settings.";
         forwarded_game = -1;
     }
-    if (!forwarded_game && read_first_line( WINE_NX_RUNTIME_ROOT "/run-next.txt", target, sizeof(target) ) && target[0])
+    if (!forwarded_game && read_first_line( RUN_NEXT_FILE, target, sizeof(target) ) && target[0])
     {
         char chain[sizeof(chain_owner) + sizeof(chain_args) + 16], *owner, *args;
 
-        remove( WINE_NX_RUNTIME_ROOT "/run-next.txt" );
+        remove( RUN_NEXT_FILE );
         /* One use, like the file it came with: who started this program. */
         if (read_first_line( CHAIN_FILE, chain, sizeof(chain) ) && (owner = strchr( chain, '\t' )))
         {
@@ -5374,10 +7373,39 @@ int main( int argc, char **argv )
             snprintf( chain_owner, sizeof(chain_owner), "%s", owner );
             snprintf( chain_args, sizeof(chain_args), "%s", args ? args : "" );
             snprintf( chain_target, sizeof(chain_target), "%s", target );
+            resumed_program = 1;
         }
         remove( CHAIN_FILE );
-        autorun = resumed_program = 1;
-        log_line( "[SETUP] resuming %s", target );
+        if (resumed_program || !access( COMPONENTS_DONE, F_OK ))
+        {
+            autorun = resumed_program = 1;
+            log_line( "[SETUP] resuming %s", target );
+        }
+        else
+        {
+            log_line( "[SETUP] previous Windows setup was interrupted; opening the library" );
+            snprintf( target, sizeof(target), "%s", DEFAULT_TARGET );
+        }
+    }
+#ifdef __SWITCH2__
+    if (!horizon_guest_mappings_available())
+    {
+        guest_memory_error = horizon_guest_mapping_error();
+        log_line( "[FAIL] Windows startup: %s", guest_memory_error );
+        if (forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0]))
+        {
+            launch_error = guest_memory_error;
+            forwarded_game = -1;
+            resumed_program = 0;
+        }
+    }
+#endif
+    if ((forwarded_game > 0 || resumed_program || (!forwarded_game && argc > 1 && argv[1] && argv[1][0])) &&
+        steam_update_blocked( RUNTIME_DIR, (forwarded_game || resumed_program) ? target : argv[1] ))
+    {
+        launch_error = "Update incomplete. Use Manage > Check for updates before playing.";
+        forwarded_game = -1;
+        resumed_program = autorun = 0;
     }
     /* A program started without the launcher -- from its forwarder, resumed
      * after the components setup, or named on the command line -- needs the
@@ -5416,20 +7444,27 @@ int main( int argc, char **argv )
             .emummc = runtime_on_emummc(),
             .build = "CorkDeck " CORKDECK_VERSION " (" WINE_NX_RUNTIME_BUILD ")",
             .machine_of = launcher_machine,
+#ifdef __SWITCH2__
+            .unlock_engine = unlock_engine_once,
+            .retry_guest_memory = retry_guest_memory,
+#endif
 #ifdef WINE_NX_USB_STORAGE
             .list_usb = wine_nx_usb_list,
 #endif
             .address_space_bits = runtime_address_space_bits(),
             .low_window = low_window_available,
             .four_cores_available = wine_nx_four_cores_available(),
-            .own_forwarder = runtime_title_id() == wine_nx_forwarder_title_id( RUNTIME_DIR "/wine-nx-runtime.nro", NULL ),
             .reopen_launcher = runtime_reopen_launcher,
             .dxvk_on_add = runtime_dxvk_on_add,
+#ifndef __SWITCH2__
+            .own_forwarder = runtime_title_id() == wine_nx_forwarder_title_id( RUNTIME_DIR "/wine-nx-runtime.nro", NULL ),
             .install_forwarder = launcher_install_forwarder,
             .install_game_forwarder = launcher_install_game_forwarder,
+#endif
             .launch_error = launch_error,
+            .guest_memory_error = guest_memory_error,
             .schedule_restart = envHasNextLoad() ? launcher_schedule_restart : NULL,
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
             .vulkan = 1,
 #endif
             .verbose = wine_nx_runtime_verbose,
@@ -5453,11 +7488,28 @@ int main( int argc, char **argv )
         log_line( "[LAUNCHER] bringing the screen up: the launcher" );
         wine_nx_runtime_network_fast( 1 );
         /* Before anything in the launcher opens an HTTPS connection. */
+        mkdir( RUNTIME_DIR "/corkdeck", 0777 );
         if (!corkdeck_ca_install( CORKDECK_CA_BUNDLE ))
             log_line( "[NET] the certificate list could not be written; HTTPS will fail" );
+#ifdef CORKDECK_BUILTIN_UPDATER
         options.check_updates = !strcasecmp( own_nro, RUNTIME_DIR "/wine-nx-runtime.nro" ) ||
                                 !strcasecmp( own_nro, "/switch/wine/wine-nx-runtime.nro" );
+#endif
+#ifdef __SWITCH2__
+        if (!options.launch_error && !unlink( LOAD_DIALOG_NOTICE ))
+            options.launch_error = "Steam could not start the game (application load error 6:0000065432). "
+                                   "CorkDeck ended the session because the Windows error dialog could not be displayed.";
+#endif
         chosen = wine_nx_launcher_run( &options, target, sizeof(target) );
+#ifdef __SWITCH2__
+        /* SDL has destroyed its renderer and window. The old VI2 layer
+         * retains a single-use GPU session even after EGL shuts down. */
+        if (chosen)
+        {
+            Result layer_rc = nwindowReleaseVi2Layer( nwindowGetDefault() );
+            log_line( "[NXFB] launcher VI2 release rc=%#x", layer_rc );
+        }
+#endif
         lan_log_network_pause();
         wine_nx_runtime_network_fast( 0 );
         lan_log_network_resume();
@@ -5489,7 +7541,9 @@ int main( int argc, char **argv )
         if (!chosen)
         {
             log_line( "[LAUNCHER] closed without starting a program" );
+#ifdef CORKDECK_BUILTIN_UPDATER
             if (options.update_restart) launcher_schedule_restart();
+#endif
             if (options.reboot_requested)
             {
                 Result rc = bpcInitialize();
@@ -5508,7 +7562,26 @@ int main( int argc, char **argv )
         autorun = 1;
     }
 
+    if (steam_update_blocked( RUNTIME_DIR, target ))
+    {
+        log_line( "[STEAM] refusing to start a partially updated game" );
+        leave_cleanly();
+        return 0;
+    }
     run_components_first( target, sizeof(target) );
+#ifdef __SWITCH2__
+    if (!chain_owner[0])
+    {
+        char shipping[sizeof(target)];
+        if (launcher_shipping_target( target, shipping, sizeof(shipping), launcher_machine ) == shipping)
+        {
+            strcpy( shipping_owner, target );
+            strcpy( target, shipping );
+            strcpy( chain_target, shipping );
+            log_line( "[LAUNCHER] Direct Win64 launch: %s (profile %s)", target, shipping_owner );
+        }
+    }
+#endif
 
     /* From here a thread may be asked to end; this one comes back here. */
     if (setjmp( quit_jump )) return return_to_launcher();
@@ -5529,8 +7602,8 @@ int main( int argc, char **argv )
         runtime_fex = 0;
 #endif
         runtime_four_cores = 1;
-        horizon_fast_sync_enabled = 0;
-#ifdef WINE_NX_MESA_SWITCH
+        horizon_fast_sync_enabled = LAUNCHER_DEFAULT_FAST_SYNC;
+#ifdef WINE_NX_VULKAN
         wine_nx_graphics_configure( 0, 1 );
         wine_nx_upscaling_configure( 0, 0.4f );
 #endif
@@ -5569,7 +7642,7 @@ int main( int argc, char **argv )
             runtime_fex = settings.fex;
 #endif
             runtime_four_cores = settings.four_cores;
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
             extern void wine_nx_vulkan_set_host_reserve( unsigned int mib );
             int reserve_mib = launcher_kv_get_int( &kv, "vulkan-host-reserve-mib", 0 );
 
@@ -5630,7 +7703,7 @@ int main( int argc, char **argv )
                       settings.verbose < 0 ? "global" : settings.verbose ? "on" : "off",
                       settings.profile < 0 ? "global" : settings.profile ? "on" : "off",
                       settings.framebuffer < 0 ? "global" : settings.framebuffer ? "framebuffer" : "compositor",
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
                       settings.d3d == LAUNCHER_D3D_WINE ? "Wine" :
                       settings.d3d == LAUNCHER_D3D_DXVK ? "DXVK" : "DXVK + VKD3D" );
 #else
@@ -5645,6 +7718,14 @@ int main( int argc, char **argv )
         runtime_target_machine( target, &machine );
         runtime_resolve_settings( target, machine );
     }
+#ifdef __SWITCH2__
+    /* The decoder checks the actual H.264 stream and NV12 output type,
+     * and keeps the software path when the hardware rejects a stream. */
+    {
+        extern int wine_nx_hw_video;
+        wine_nx_hw_video = 1;
+    }
+#endif
     {
         /* Its own language: Wine's locale before NLS starts, and the word the
          * local Steamworks library gives the game. */
@@ -5666,6 +7747,17 @@ int main( int argc, char **argv )
     wine_nx_runtime_verbose = app_settings_get( &runtime_settings, APP_SET_VERBOSE ) > 0;
     runtime_profile = app_settings_get( &runtime_settings, APP_SET_PROFILER ) > 0;
     wine_nx_compositor_mode = !app_settings_get( &runtime_settings, APP_SET_WINDOWS );
+#ifdef __SWITCH2__
+    /* Zink can keep VI2 busy after EGL detaches. Close the framebuffer
+     * synchronously before Vulkan takes over. Respect explicit choices. */
+    if (wine_nx_compositor_mode && runtime_d3d != LAUNCHER_D3D_WINE &&
+        runtime_settings.values[APP_SET_WINDOWS].layer[APP_LAYER_PROFILE] < 0 &&
+        runtime_settings.values[APP_SET_WINDOWS].source != APP_LAYER_EXPERIMENT)
+    {
+        wine_nx_compositor_mode = 0;
+        log_line( "[NXVK] Framebuffer startup windows for Vulkan handoff" );
+    }
+#endif
     wine_nx_pad_emulation = app_settings_get( &runtime_settings, APP_SET_PAD_AS_KEYBOARD ) > 0;
     {
         extern int wine_nx_xinput_vibration_enabled;
@@ -5695,10 +7787,12 @@ int main( int argc, char **argv )
     game_log_session_dir = session_log_dir;
     game_log_session_start = session_start;
     if (!runtime_log_failures_only) open_game_log( target );
+    startup_checkpoint( "Launch settings resolved; initializing host runtime" );
     wine_nx_perf_start( app_settings_get( &runtime_settings, APP_SET_PERF_COUNTERS ) > 0 ? NX_PERF_CONTINUOUS : 0 );
     log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
     log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
     log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
+    startup_checkpoint( "Configuring CPU affinity and worker policy" );
     wine_nx_thread_configure_cores( runtime_four_cores );
     wine_nx_thread_configure_policy( (int)runtime_setting_number( APP_SET_WORKER_POLICY, 4 ) );
     {
@@ -5709,6 +7803,7 @@ int main( int argc, char **argv )
         {
             extern void wine_nx_wait_configure(int);
             int waits = app_settings_get( &runtime_settings, APP_SET_WAIT_DIAGNOSTICS ) > 0;
+            if (!unlink(RUNTIME_DIR "/wait-trace-once.flag")) waits = 1;
             wine_nx_wait_configure(waits);
             log_line("[WAIT-PENDING] diagnostics=%s", waits ? "enabled" : "disabled");
         }
@@ -5725,12 +7820,13 @@ int main( int argc, char **argv )
             log_line( "[INIT] views of files read on demand (lazy-file-views): only the parts a program touches come from the card" );
     }
     log_line( "[INIT] verbose traces %s (verbose.txt)", wine_nx_runtime_verbose ? "on" : "off" );
-    log_line( "[INIT] profiler %s (profile.txt)", runtime_profile ? "on" : "off" );
+    log_line( "[INIT] sampling profiler %s", runtime_profile ? "on" : "off" );
     log_line( "[INIT] windows shown by %s", wine_nx_compositor_mode ? "the OpenGL compositor" : "the framebuffer" );
     log_line( "[TARGET] %s", target );
     snprintf( chain_target, sizeof(chain_target), "%s", target );
     if (chain_owner[0]) log_line( "[CHAIN] started by %s (step %u), with its settings", chain_owner, chain_depth );
 
+    startup_checkpoint( "Reading the executable's machine type" );
     status = runtime_target_machine( target, &target_machine );
     if (status || (status = horizon_set_process_machine( target_machine )))
     {
@@ -5738,6 +7834,38 @@ int main( int argc, char **argv )
         park_forever();
     }
     main_image_info.Machine = target_machine;
+#ifdef __SWITCH2__
+    if (horizon_uses_kaihen_guest_vm())
+        nx_clocks_start( &runtime_config, log_flusher_running );
+#endif
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    /* Use the existing per-thread exception entry for the Box64 loader too.
+     * The default handler shares one stack and touches the interrupted stack
+     * before switching away. This does not select the FEX translator. */
+    if (horizon_uses_kaihen_guest_vm() && target_machine == IMAGE_FILE_MACHINE_AMD64)
+    {
+        if (wine_nx_fex_exception_attach())
+            log_line("[FAIL] using shared exception stack for the main thread");
+        else log_line("[CPU] dedicated exception stack ready");
+    }
+    if (runtime_fex && horizon_uses_kaihen_guest_vm())
+    {
+        const char *reason = NULL;
+        int error = 0;
+        if (app_settings_get(&runtime_settings, APP_SET_TRANSLATOR) != 1)
+            reason = "no matching staged CPU module";
+        else if (!access(RUNTIME_DIR "/disable-fex.txt", F_OK) || !access(RUNTIME_DIR "/disable-jit.txt", F_OK))
+            reason = "disabled by runtime override";
+        else if ((error = wine_nx_fex_exception_attach())) reason = "thread attachment";
+        else if ((error = wine_nx_fex_jit_probe())) reason = "staged JIT preflight";
+        if (reason)
+        {
+            runtime_fex = 0;
+            log_line("[CPU] FEX unavailable (%s, rc=%d), using Box64", reason, error);
+        }
+        else log_line("[FEX] 2612.1 kaiHEN staged JIT preflight passed, ABI 4");
+    }
+#endif
     if (runtime_fex)
     {
 #ifdef WINE_NX_FEX
@@ -5751,12 +7879,16 @@ int main( int argc, char **argv )
             log_line( "[FAIL] FEX CPU module missing or unsupported target: %04x (%s)", target_machine, cpu_module );
             return return_to_launcher();
         }
+        startup_checkpoint( "Initializing FEX exception handling" );
         if (wine_nx_fex_exception_attach())
         {
             log_line( "[FAIL] FEX exception setup failed" );
             return return_to_launcher();
         }
         wine_nx_fex_active = 1;
+#ifdef __SWITCH2__
+        __atomic_store_n(&fex_boot_trace, 1, __ATOMIC_RELAXED);
+#endif
 #else
         log_line( "[FAIL] this runtime was built without FEX" );
         return return_to_launcher();
@@ -5764,7 +7896,11 @@ int main( int argc, char **argv )
     }
     startup_set( STARTUP_TRANSLATOR );
     log_line( "[CPU] %s", target_machine == IMAGE_FILE_MACHINE_ARM64 ? "Native ARM64" :
+#ifdef __SWITCH2__
+                         runtime_fex ? "FEX-2612.1" : "Box64" );
+#else
                          runtime_fex ? "FEX-2609" : "Box64" );
+#endif
 #ifdef WINE_NX_AMD64
     if (target_machine == IMAGE_FILE_MACHINE_AMD64)
     {
@@ -5801,32 +7937,50 @@ int main( int argc, char **argv )
         }
     }
 #endif
+    startup_checkpoint( "Initializing the Wine platform and syscall bridge" );
     wine_nx_runtime_platform_init();
     log_line( "[INIT] Wine paths/unix bridge ready" );
+    startup_checkpoint( "Initializing Wine virtual memory" );
     virtual_init();
     log_line( "[INIT] virtual memory ready" );
-    /* After the launcher, where X may have turned it on or off, and after the
-     * guest's reservations: libnx puts the sampler's stack at random in its
-     * stack region, which on the 32-bit forwarder is where images go. Started
-     * before them, a native mapping made before the image took 0x2762000,
-     * inside the 0x400000-0x28f1000 Guitar Hero III cannot be moved from. */
+    /* The symbol index ships with the runtime. Only the resolved profiler
+     * setting permits pausing game threads. Start after guest reservations. */
     if (runtime_profile)
     {
         extern void wine_nx_profile_start( void );
         wine_nx_profile_start();
     }
+    startup_checkpoint( "Creating the Wine server process" );
     server_init_process( virtual_alloc_first_thread_data() );
     log_line( "[INIT] server process initialized" );
 
+    startup_checkpoint( "Initializing the Windows environment and locale" );
     wine_nx_runtime_environment_init();
     log_line( "[INIT] Wine NLS/environment ready" );
+#ifdef __SWITCH2__
+    /* Capture mapping failures before a Windows thread exists. */
+    if (horizon_uses_kaihen_guest_vm() && !runtime_log_failures_only)
+        hen_health_start( RUNTIME_DIR "/hen-health.txt", report_dir, WINE_NX_RUNTIME_BUILD );
+#endif
+    startup_checkpoint( "Mapping the Windows executable" );
     status = map_pe_image( target, &module, &view_size );
     if (status || !runtime_describe_image( module, view_size, &entry ))
     {
-        log_line( "[FAIL] map target status=%08x", status );
+        log_line( "[FAIL] map target status=%08x", status ? status : STATUS_INVALID_IMAGE_FORMAT );
+#ifdef __SWITCH2__
+        /* No guest thread can reach a quit point here. Unwind on the main
+         * thread instead of leaving the input watchdog to force termination. */
+        request_shutdown( "executable mapping failed", 1 );
+        return return_to_launcher();
+#else
         park_forever();
+#endif
     }
     main_module = module;
+#ifdef __SWITCH2__
+    nx_hot_image(target,(uintptr_t)module,view_size);
+#endif
+    startup_checkpoint( "Allocating the first Windows thread environment" );
     virtual_alloc_first_teb();
     teb = NtCurrentTeb();
     if (!teb || NtCurrentTeb() != teb || !teb->Peb)
@@ -5886,10 +8040,74 @@ int main( int argc, char **argv )
 
     /* With the image mapped, so no thread-local page can be put where it has
      * to go, and before the program runs or makes a thread of its own. */
+#ifdef __SWITCH2__
+    if (target_machine == IMAGE_FILE_MACHINE_AMD64 && runtime_address_space_bits() == 39)
+    {
+        /* Only the Win32 reservation workaround needs the placeholder stacks. */
+        extern unsigned int horizon_drop_thread_local_pages( unsigned int *found );
+        unsigned int found, dropped = horizon_drop_thread_local_pages( &found );
+        log_line( "[TLS] 39-bit x64 launch: %u low TLS pages, %u excluded, no placeholders", found, dropped );
+    }
+    else
+#endif
     if (!low_window_available) hold_thread_local_pages();
     else log_line( "[TLS] kernel TLS stays above 4 GiB; placeholder threads not needed" );
+#ifdef __SWITCH2__
+    if ((target_machine == IMAGE_FILE_MACHINE_AMD64 || target_machine == IMAGE_FILE_MACHINE_I386) &&
+        horizon_uses_kaihen_guest_vm() && !runtime_fex)
+    {
+        int jit_allowed = access(RUNTIME_DIR "/disable-jit.txt", F_OK) != 0;
+#ifdef WINE_NX_BOX64_DYNAREC
+        extern int wine_nx_box64_staged, wine_nx_box64_links_enabled;
+        extern struct nx_code_gate wine_nx_code_gate;
+        wine_nx_code_gate.legacy = access(RUNTIME_DIR "/legacy-box64-recycle.txt", F_OK) == 0;
+        wine_nx_box64_staged = jit_allowed &&
+            app_settings_get(&runtime_settings, APP_SET_BOX64_DYNAREC) > 0 &&
+            access(RUNTIME_DIR "/disable-box64-dynarec.txt", F_OK) != 0;
+        wine_nx_box64_links_enabled = wine_nx_box64_staged &&
+            app_settings_get(&runtime_settings, APP_SET_BOX64_LINKS) > 0 &&
+            access(RUNTIME_DIR "/disable-box64-links.txt", F_OK) != 0;
+        wine_nx_box64_allow_returns = access(RUNTIME_DIR "/disable-box64-callret.txt", F_OK) != 0;
+        /* Immutable for all translation passes and the lifetime of the cache. */
+        wine_nx_box64_fast_direct = wine_nx_box64_links_enabled &&
+            access(RUNTIME_DIR "/disable-box64-fast-direct.txt", F_OK) != 0;
+        wine_nx_box64_fast_ret = wine_nx_box64_links_enabled &&
+            wine_nx_box64_allow_returns &&
+            access(RUNTIME_DIR "/disable-box64-fast-ret.txt", F_OK) != 0;
+        log_line("[CPU] Box64 link budget=%u", (unsigned)NX_LINK_BUDGET);
+        log_line("[CPU] Box64 fast_direct=%d fast_ret=%d", wine_nx_box64_fast_direct, wine_nx_box64_fast_ret);
+        log_line("[CPU] kaiHEN %s Box64 dynarec=%d direct_links=%d",
+                 target_machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" : "x86",
+                 wine_nx_box64_staged, wine_nx_box64_links_enabled);
+#endif
+        /* The fallback fragment decoder only accepts long-mode instructions. */
+        if (jit_allowed && target_machine == IMAGE_FILE_MACHINE_AMD64)
+        {
+            IMAGE_NT_HEADERS64 *nt = runtime_nt_headers(module);
+            size_t offset = nt->OptionalHeader.BaseOfCode, size = nt->OptionalHeader.SizeOfCode;
+#ifdef WINE_NX_BOX64_DYNAREC
+            if (wine_nx_box64_staged) {
+                extern void nx_cache_image(const void *, size_t, uintptr_t, size_t);
+                const IMAGE_SECTION_HEADER *sec=IMAGE_FIRST_SECTION(nt);
+                for (unsigned j=0; j<nt->FileHeader.NumberOfSections; j++,sec++) {
+                    if (sec->VirtualAddress!=offset || !(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) ||
+                        (sec->Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+                    size_t n=sec->Misc.VirtualSize;
+                    if (offset<view_size && n<=view_size-offset) nx_cache_image((const char *)module+offset,n,(uintptr_t)module,view_size);
+                    break;
+                }
+            }
+#endif
+            if (offset < view_size && size <= view_size - offset)
+                nx_jit_start((const char *)module + offset, size);
+        }
+    }
+#endif
     {
         params = runtime_create_process_params( target, &main_nt_name, dos_path, sizeof(dos_path) );
+#ifdef __SWITCH2__
+        clear_engine_unlock();
+#endif
         if (!params)
         {
             log_line( "[FAIL] process parameter allocation" );
@@ -5897,6 +8115,16 @@ int main( int argc, char **argv )
         }
         runtime_init_peb_process( teb, module, params );
         log_line( "[PEB] image=%s nt=\\??\\%s", dos_path, dos_path );
+#ifdef __SWITCH2__
+        runtime_seed_windows_version();
+        if (target_machine == IMAGE_FILE_MACHINE_I386 || target_machine == IMAGE_FILE_MACHINE_AMD64)
+        {
+            int wide = target_machine == IMAGE_FILE_MACHINE_AMD64;
+            runtime_install_assemblies( wide );
+            if (runtime_managed_x86 || (wide && managed_amd64_image( runtime_nt_headers(module), view_size )))
+                runtime_install_framework( wide );
+        }
+#endif
         runtime_apply_install_script( target );
         if (target_machine == IMAGE_FILE_MACHINE_I386) runtime_prepare_legacy_steam( target );
         else if (target_machine == IMAGE_FILE_MACHINE_AMD64 && runtime_engine_active) runtime_register_engine64();
@@ -5916,6 +8144,14 @@ int main( int argc, char **argv )
                 svcSetThreadPriority( CUR_THREAD_HANDLE, 0x3b );
                 wine_nx_thread_register( 'w', HandleToULong( teb->ClientId.UniqueThread ), teb );
                 startup_set( STARTUP_GUEST );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+                if (runtime_fex)
+                {
+                    extern __thread unsigned int wine_nx_loader_calls;
+                    wine_nx_loader_calls = 96;
+                    log_line("[FEX-BOOT] entering ARM64EC loader");
+                }
+#endif
                 wine_nx_start_arm64ec_thread( (PRTL_THREAD_START_ROUTINE)entry, teb->Peb, suspend, teb );
             }
             park_forever();
@@ -5926,6 +8162,13 @@ int main( int argc, char **argv )
         {
             status = runtime_start_wow64( module, entry, params, &main_nt_name, autorun );
             log_line( "[WOW64] startup status=%08x", status );
+#ifdef __SWITCH2__
+            if (status && __atomic_load_n( &startup_stage, __ATOMIC_ACQUIRE ) == STARTUP_DLLS)
+            {
+                request_shutdown( "WoW64 startup failed", 1 );
+                return return_to_launcher();
+            }
+#endif
             park_forever();
         }
 #endif

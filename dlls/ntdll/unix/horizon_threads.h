@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Thread, mutex and keyed-event state for the in-process Horizon server and
+/* Thread and keyed-event state for the in-process Horizon server and
  * the Switch ntdll. Callers hold the lock that protects the state; nothing here
  * performs I/O, so the host tests include this header directly. */
 
@@ -16,7 +16,6 @@
 #define HORIZON_THREAD_MAX_SUSPEND           127         /* MAXIMUM_SUSPEND_COUNT */
 #define HORIZON_THREAD_ALL_ACCESS            0x001fffffu
 #define HORIZON_THREADS_STATUS_ACCESS_DENIED     0xc0000022u
-#define HORIZON_THREADS_STATUS_MUTANT_NOT_OWNED  0xc0000046u
 #define HORIZON_THREADS_STATUS_SUSPEND_EXCEEDED  0xc000004au
 
 /* Generic mapping and implied query/set rights from server/thread.c. */
@@ -112,52 +111,6 @@ static inline unsigned int horizon_thread_suspend( struct horizon_thread_state *
     if (thread->suspend >= HORIZON_THREAD_MAX_SUSPEND) return HORIZON_THREADS_STATUS_SUSPEND_EXCEEDED;
     thread->suspend++;
     return 0;
-}
-
-struct horizon_mutex_state
-{
-    unsigned int owner;  /* owning tid, 0 when free */
-    unsigned int count;  /* recursion depth */
-    int abandoned;       /* owner exited while holding it; reported to the next owner */
-};
-
-static inline int horizon_mutex_signaled( const struct horizon_mutex_state *mutex, unsigned int tid )
-{
-    return !mutex->count || mutex->owner == tid;
-}
-
-/* Returns 1 when this acquisition inherits an abandoned mutex. */
-static inline int horizon_mutex_acquire( struct horizon_mutex_state *mutex, unsigned int tid )
-{
-    int abandoned = mutex->abandoned;
-
-    mutex->abandoned = 0;
-    if (mutex->count && mutex->owner == tid) mutex->count++;
-    else
-    {
-        mutex->owner = tid;
-        mutex->count = 1;
-    }
-    return abandoned;
-}
-
-static inline unsigned int horizon_mutex_release( struct horizon_mutex_state *mutex, unsigned int tid,
-                                                  unsigned int *previous )
-{
-    *previous = mutex->count;
-    if (!mutex->count || mutex->owner != tid) return HORIZON_THREADS_STATUS_MUTANT_NOT_OWNED;
-    if (!--mutex->count) mutex->owner = 0;
-    return 0;
-}
-
-/* Called when thread tid exits. Returns 1 if it held this mutex. */
-static inline int horizon_mutex_abandon( struct horizon_mutex_state *mutex, unsigned int tid )
-{
-    if (!mutex->count || mutex->owner != tid) return 0;
-    mutex->owner = 0;
-    mutex->count = 0;
-    mutex->abandoned = 1;
-    return 1;
 }
 
 /* Keyed events pair one wait with one release of the same key on the same
@@ -273,6 +226,7 @@ struct horizon_zombie_list
     struct horizon_zombie *head;
     unsigned int pending;
     unsigned long long reaped;
+    int join_error;
 };
 
 static inline void horizon_zombie_push( struct horizon_zombie_list *list, struct horizon_zombie *node,
@@ -291,7 +245,8 @@ static inline unsigned int horizon_zombie_reap( struct horizon_zombie_list *list
 {
     struct horizon_zombie *node, *next, *head, *keep = NULL;
     pthread_t self = pthread_self();
-    unsigned int joined = 0;
+    unsigned int joined = 0, failed = 0;
+    int error = 0;
 
     pthread_mutex_lock( &list->lock );
     head = list->head;
@@ -307,9 +262,16 @@ static inline unsigned int horizon_zombie_reap( struct horizon_zombie_list *list
             keep = node;
             continue;
         }
-        pthread_join( node->thread, NULL );
+        /* A failed join leaves the stack unaccounted for. Never retry a
+         * potentially recycled pthread_t or report this stack as released. */
+        int ret = pthread_join( node->thread, NULL );
+        if (ret)
+        {
+            error = ret;
+            failed++;
+        }
+        else joined++;
         free( node );
-        joined++;
     }
 
     pthread_mutex_lock( &list->lock );
@@ -320,7 +282,8 @@ static inline unsigned int horizon_zombie_reap( struct horizon_zombie_list *list
         list->head = keep;
         keep = next;
     }
-    list->pending -= joined;
+    if (error) list->join_error = error;
+    list->pending -= joined + failed;
     list->reaped += joined;
     pthread_mutex_unlock( &list->lock );
     return joined;

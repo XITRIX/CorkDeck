@@ -2,6 +2,7 @@
 """Exercise the Horizon request handlers used by FEX context initialization."""
 from pathlib import Path
 import os
+from wine_handle_fixture import object_header, table
 import re
 import subprocess
 import tempfile
@@ -20,16 +21,14 @@ def block(text, signature):
     return text[start:end]
 
 
-definitions = '\n'.join(re.findall(r'^#define HORIZON_(?:STATUS_|CURRENT_|REQ_|PROCESS_|SERVER_HANDLE_HASH_SIZE)\w* .*', source, re.M))
-structures = '\n'.join(block(source, 'struct ' + name + '\n') + ';' for name in (
-    'horizon_server_request_header', 'horizon_server_reply_header',
-    'horizon_server_handle_entry', 'horizon_dup_handle_request', 'horizon_dup_handle_reply',
-    'horizon_compare_objects_request', 'horizon_get_object_info_request',
-    'horizon_get_object_info_reply', 'horizon_open_thread_request', 'horizon_open_process_reply',
-    'horizon_get_next_thread_request', 'horizon_get_thread_info_request', 'horizon_get_thread_info_reply',
-    'horizon_open_process_request'))
+definitions = '\n'.join(re.findall(r'^#define HORIZON_(?:STATUS_|CURRENT_|PROCESS_)\w* .*', source, re.M))
+structures = block(source, 'struct horizon_server_handle_entry\n') + ';'
 fixture = r'''
 #include <assert.h>
+#define horizon_ref_count(o) ((o)->refs)
+#define horizon_handle_count(o) ((o)->linked_handles)
+#define grab_object(o) (++(o)->refs)
+#define release_object(o) do { assert((o)->refs > 1); --(o)->refs; } while (0)
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -48,9 +47,12 @@ fixture = r'''
 #include "horizon_wow64.h"
 #undef TRACE
 #define TRACE(...) ((void)0)
+#define FIXME(...) ((void)0)
 ''' + definitions + '\n' + block(source, 'enum horizon_server_object_type\n') + ';\n' + r'''
+''' + object_header + r'''
 struct horizon_server_object {
-    unsigned refs, id, mapping_access;
+    struct object wine;
+    unsigned refs, id, mapping_access, file_access, linked_handles;
     int type, file_fd, file_peer_fd, completion_closed;
     struct horizon_server_object *thread_next;
     struct horizon_thread_state thread;
@@ -61,11 +63,13 @@ static struct horizon_server_connection connection, *horizon_server_current = &c
 static struct horizon_server_object *horizon_server_threads;
 static unsigned horizon_server_running_threads = 1;
 static struct horizon_server_handle_entry *horizon_server_handles;
-static struct horizon_server_handle_entry *horizon_server_handle_hash[HORIZON_SERVER_HANDLE_HASH_SIZE];
+static struct horizon_server_object *horizon_new_object(int type) {
+    struct horizon_server_object *o = calloc(1,sizeof(*o));
+    if (o) { o->refs=1; o->type=type; }
+    return o;
+}
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
-static unsigned next_handle = 0x100;
 static ULONG_PTR horizon_get_system_affinity_mask(void) { return 7; }
-static unsigned horizon_server_alloc_handle(void) { return next_handle += 4; }
 static union generic_reply wire_reply;
 static int horizon_server_write_reply(int fd, const void *data, size_t size, const void *extra, size_t extra_size) {
     assert(fd == 0 && size <= sizeof(wire_reply) && !extra && !extra_size);
@@ -74,7 +78,7 @@ static int horizon_server_write_reply(int fd, const void *data, size_t size, con
     return 0;
 }
 static int horizon_server_write_status(int fd, unsigned status) {
-    struct horizon_server_reply_header reply = {status, 0};
+    struct reply_header reply = {status, 0};
     return horizon_server_write_reply(fd, &reply, sizeof(reply), NULL, 0);
 }
 static pthread_mutex_t fd_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -84,24 +88,30 @@ static void server_enter_uninterrupted_section(pthread_mutex_t *mutex, sigset_t 
 static void server_leave_uninterrupted_section(pthread_mutex_t *mutex, sigset_t *signals) {
     (void)signals; pthread_mutex_unlock(mutex);
 }
-static int remove_fd_from_cache(HANDLE handle) { (void)handle; assert(0); return -1; }
-static void close_inproc_sync(HANDLE handle) { (void)handle; assert(0); }
+static int remove_fd_from_cache(HANDLE handle) { assert(handle); return -1; }
+static void close_inproc_sync(HANDLE handle) { assert(handle); }
 static unsigned server_queue_process_apc(HANDLE handle, const union apc_call *call, union apc_result *result) {
     (void)handle; (void)call; (void)result; assert(0); return STATUS_NOT_IMPLEMENTED;
 }
 '''
-helpers = block(source, 'static unsigned int horizon_token_read_access(') + '\n' + '\n'.join(block(source, name) for name in (
-    'static struct horizon_server_handle_entry **horizon_server_handle_bucket(',
+fixture += table('/* payload lifetime belongs to the thread fixture */')
+helpers = block(source, 'static unsigned int horizon_token_map_access(') + '\n' + '\n'.join(block(source, name) for name in (
+    'static unsigned int horizon_link_read_access(',
     'static struct horizon_server_handle_entry *horizon_server_find_handle_locked(',
-    'static void horizon_server_link_handle_locked(',
+    'static int horizon_server_link_handle_locked(',
     'static void horizon_server_unlink_handle_locked(',
-    'static struct horizon_server_handle_entry *horizon_server_create_handle_locked(',
     'static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(',
+    'static struct horizon_server_handle_entry *horizon_server_create_handle_locked(',
     'static unsigned int horizon_server_find_typed_object_locked(',
     'static struct horizon_server_object *horizon_server_get_thread_locked(',
     'static unsigned int horizon_process_map_access(',
+    'static unsigned int horizon_check_process_query(',
     'unsigned int horizon_query_process_affinity(',
-    'static unsigned int horizon_server_duplicate_object_handle(',
+    'unsigned int horizon_process_snapshot(',
+    'static unsigned int horizon_mapped_access(',
+    'static unsigned int horizon_reported_access(',
+    'static unsigned int horizon_server_duplicate_object_handle_locked(',
+    'static int horizon_server_handle_set_handle_info(',
     'static struct horizon_server_object *horizon_server_find_handle_object_locked(',
     'static unsigned int horizon_server_compare_object_handles(',
     'static int horizon_server_handle_dup_handle(',
@@ -111,6 +121,19 @@ helpers = block(source, 'static unsigned int horizon_token_read_access(') + '\n'
     'static int horizon_server_handle_open_process(',
     'static int horizon_server_handle_get_thread_info(',
     'static int horizon_server_handle_get_next_thread('))
+fixture += r'''
+static struct horizon_server_handle_entry *horizon_server_find_handle_locked(unsigned);
+static void horizon_server_unlink_handle_locked(struct horizon_server_handle_entry *);
+static unsigned int horizon_server_close_object_handle_locked(unsigned handle) {
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked(handle);
+    if (!entry) return STATUS_INVALID_HANDLE;
+    if (horizon_handle_flags_locked(handle,0,0) & HANDLE_FLAG_PROTECT_FROM_CLOSE)
+        return STATUS_HANDLE_NOT_CLOSABLE;
+    horizon_server_unlink_handle_locked(entry);
+    free(entry);
+    return 0;
+}
+'''
 dispatch = r'''
 unsigned int CDECL wine_server_call(void *ptr) {
     struct __server_request_info *req = ptr;
@@ -119,8 +142,8 @@ unsigned int CDECL wine_server_call(void *ptr) {
     int status;
     switch (req->u.req.request_header.req) {
 '''
-for name in ('DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD'):
-    dispatch += re.search(r'        case HORIZON_REQ_' + name + r':\n.*?            break;', source, re.S)[0]
+for name in ('SET_HANDLE_INFO', 'DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD'):
+    dispatch += re.search(r'        case REQ_' + name.lower() + r':\n.*?            break;', source, re.S)[0]
 dispatch += r'''
     default: assert(0); return STATUS_NOT_IMPLEMENTED;
     }
@@ -131,43 +154,56 @@ dispatch += r'''
 '''
 file_source = (root / 'dlls/ntdll/unix/file.c').read_text()
 query = block(file_source, 'NTSTATUS WINAPI NtQueryObject(')
-query = query[:query.index('    case ObjectNameInformation:')] + r'''
+flags_query = query[query.index('    case ObjectHandleFlagInformation:'):]
+query = query[:query.index('    case ObjectNameInformation:')] + flags_query[:flags_query.index('    default:')] + r'''
     default: return STATUS_NOT_IMPLEMENTED;
     }
     return status;
 }
 '''
+query += block(file_source, 'NTSTATUS WINAPI NtSetInformationObject(')
 server = (root / 'dlls/ntdll/unix/server.c').read_text()
 ntcalls = '\n'.join(block(server, 'NTSTATUS WINAPI ' + name + '(') for name in ('NtDuplicateObject', 'NtCompareObjects'))
 ntcalls += '\n' + block((root / 'dlls/ntdll/unix/thread.c').read_text(), 'NTSTATUS WINAPI NtGetNextThread(')
 process = (root / 'dlls/ntdll/unix/process.c').read_text()
+start = process.index('    case ProcessBasicInformation:')
+history_start = process.index('static __thread struct', process.index('/* Correlate a failed OpenProcess'))
+ntcalls += '\n' + process[history_start:process.index('} nx_process_history;', history_start)+len('} nx_process_history;')]
+basic = process[start:process.index('        break;\n', process.index('len = sizeof(PROCESS_BASIC_INFORMATION);', start))] + '        break;\n'
 affinity = process[process.index('    case ProcessAffinityMask:'):process.index('    case ProcessSessionInformation:')]
 ntcalls += r'''
 #define __SWITCH__
+#define __SWITCH2__
+static TEB teb;
+static PEB *peb;
+#define NtCurrentTeb() (&teb)
+#define get_system_affinity_mask horizon_get_system_affinity_mask
 NTSTATUS WINAPI NtQueryInformationProcess(HANDLE handle, PROCESSINFOCLASS class, void *info,
                                          ULONG size, ULONG *ret_len) {
     ULONG len = 0;
     NTSTATUS ret = 0;
     switch (class) {
-''' + affinity + r'''
+''' + basic + affinity + r'''
     default: return STATUS_INVALID_INFO_CLASS;
     }
     if (ret_len) *ret_len = len;
     return ret;
 }
 #undef __SWITCH__
+#undef __SWITCH2__
+#undef get_system_affinity_mask
 '''
 signal = (root / 'dlls/ntdll/unix/signal_arm64.c').read_text()
 contexts = '\n'.join(block(signal, name) for name in (
     'static NTSTATUS check_thread_context_access(',
     'NTSTATUS set_thread_wow64_context(', 'NTSTATUS get_thread_wow64_context('))
+private = (root / 'dlls/ntdll/unix/unix_private.h').read_text()
+contexts = block(private, 'static inline void set_context_exception_reporting_flags(') + '\n#define __SWITCH__\n' + contexts + '\n#undef __SWITCH__\n'
 context_fixture = r'''
-static TEB teb;
-#define NtCurrentTeb() (&teb)
 static WOW64_CPURESERVED cpu = {0, IMAGE_FILE_MACHINE_I386};
 static I386_CONTEXT saved;
-struct thread_data {};
-static struct thread_data thread_data;
+struct thread_data { TEB *teb; };
+static struct thread_data thread_data = { &teb };
 static struct thread_data *get_thread_data(void) { return &thread_data; }
 static void *get_cpu_area(struct thread_data *data, USHORT machine) {
     assert(data == &thread_data && machine == IMAGE_FILE_MACHINE_I386); return &saved;
@@ -207,15 +243,10 @@ BOOLEAN WINAPI RtlFreeHeap(HANDLE heap, ULONG flags, PVOID ptr) {
     assert(heap == GetProcessHeap() && !flags); free(ptr); return TRUE;
 }
 NTSTATUS WINAPI NtClose(HANDLE handle) {
-    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked(wine_server_obj_handle(handle));
-    if (!entry) return STATUS_INVALID_HANDLE;
-    horizon_server_unlink_handle_locked(entry);
-    entry->object->refs--;
-    free(entry);
-    return 0;
+    return horizon_server_close_object_handle_locked(wine_server_obj_handle(handle));
 }
 NTSTATUS WINAPI NtQueryInformationThread(HANDLE handle, THREADINFOCLASS info_class, void *data, ULONG size, ULONG *ret_len) {
-    struct horizon_get_thread_info_request request = {0};
+    struct get_thread_info_request request = {0};
     THREAD_BASIC_INFORMATION *info = data;
     assert(info_class == ThreadBasicInformation && size == sizeof(*info) && !ret_len);
     request.handle = wine_server_obj_handle(handle);
@@ -229,7 +260,85 @@ NTSTATUS WINAPI NtQueryInformationThread(HANDLE handle, THREADINFOCLASS info_cla
 '''
 tls_fixture += block((root / 'dlls/ntdll/loader.c').read_text(), 'static BOOL alloc_tls_slot(')
 
+# Run Wine's same-process duplication and flags cases through kernelbase,
+# ntdll and server dispatch. Only replace file creation with the fixture.
+kernelbase = (root / 'dlls/kernelbase/process.c').read_text()
+duplicate = block((root / 'dlls/kernel32/tests/process.c').read_text(), 'static void test_DuplicateHandle(void)')
+transfer = duplicate[duplicate.index('    r = DuplicateHandle(GetCurrentProcess(), f,'):duplicate.index('    DeleteFileA(file_name);')]
+attrs = duplicate[duplicate.index('    ok(f != INVALID_HANDLE_VALUE, "Failed to open NUL'):duplicate.index('    r = DuplicateHandle(GetCurrentProcess(), GetCurrentProcess()', duplicate.index('/* Test DUPLICATE_SAME_ATTRIBUTES */'))]
+assert transfer.count('ok(') >= 12 and attrs.count('ok(') >= 10
+flag_tests = r'''
+#define set_ntstatus(status) ((status) == STATUS_SUCCESS)
+#define GetCurrentProcess() NtCurrentProcess()
+#define CloseHandle(h) assert(!NtClose(h))
+#define ok(test,...) do { assert(test); checks++; } while(0)
+'''
+flag_tests += '\n'.join(block(kernelbase, 'BOOL WINAPI DECLSPEC_HOTPATCH ' + name + '(')
+                       for name in ('DuplicateHandle', 'GetHandleInformation', 'SetHandleInformation'))
+flag_tests += r'''
+static void test_wine_duplication(void) {
+    struct horizon_server_object file = {.refs = 1, .type = HORIZON_SERVER_OBJECT_FILE};
+    struct horizon_server_handle_entry *entry = horizon_server_create_handle_for_object_locked(&file);
+    HANDLE f = wine_server_ptr_handle(entry->handle), fmin, out;
+    DWORD info;
+    BOOL r;
+    unsigned checks = 0;
+    horizon_inherit_handle_locked(entry->handle, OBJ_INHERIT);
+    assert(GetHandleInformation(f, &info) && info == HANDLE_FLAG_INHERIT);
+    assert(SetHandleInformation(f, HANDLE_FLAG_INHERIT, 0));
+    assert(!GetHandleInformation((HANDLE)(uintptr_t)0x103, &info));
+    assert(GetHandleInformation(NtCurrentProcess(), &info) && !info);
+    assert(!SetHandleInformation(NtCurrentProcess(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+''' + transfer + r'''
+    assert(file.refs == 1 && !file.linked_handles);
+    entry = horizon_server_create_handle_for_object_locked(&file);
+    f = wine_server_ptr_handle(entry->handle);
+''' + attrs + r'''
+    assert(file.refs == 1 && !file.linked_handles);
+    printf("Wine kernel32/test_DuplicateHandle passed %u checks\n", checks);
+}
+#undef ok
+#undef CloseHandle
+#undef GetCurrentProcess
+#undef set_ntstatus
+'''
 tests = r'''
+static void test_process_snapshot(void) {
+    struct horizon_server_object threads[5] = {0};
+    struct horizon_server_object *saved = horizon_server_threads;
+    WCHAR name[] = {'a','.','e','x','e',0};
+    ULONG basic, extended, needed;
+    SYSTEM_PROCESS_INFORMATION *p;
+    SYSTEM_EXTENDED_THREAD_INFORMATION *ext;
+    for (unsigned i=0; i<5; ++i) {
+        horizon_thread_init(&threads[i].thread,4*(i+1),42,7,100+i);
+        threads[i].thread_next=i ? &threads[i-1] : NULL;
+    }
+    threads[1].thread.teb=0x4560;
+    threads[1].thread.entry=0x7890;
+    threads[2].thread.terminated=1;
+    threads[3].thread.is_system=1;
+    threads[4].thread.pid=99;
+    horizon_server_threads=&threads[4];
+    assert(horizon_process_snapshot(42,name,5,FALSE,NULL,0,&basic)==HORIZON_STATUS_INFO_LENGTH_MISMATCH);
+    assert(horizon_process_snapshot(42,name,5,TRUE,NULL,0,&extended)==HORIZON_STATUS_INFO_LENGTH_MISMATCH);
+    assert(extended>basic && !(extended%8));
+    p=malloc(extended); assert(p);
+    assert(horizon_process_snapshot(42,name,5,TRUE,p,extended-1,&needed)==HORIZON_STATUS_INFO_LENGTH_MISMATCH);
+    assert(needed==extended);
+    assert(!horizon_process_snapshot(42,name,5,FALSE,p,basic,&needed));
+    assert(needed==basic && p->dwThreadCount==2 && !p->NextEntryOffset && p->CreationTime.QuadPart==100);
+    assert(p->UniqueProcessId==ULongToHandle(42) && p->ti[1].ClientId.UniqueThread==ULongToHandle(8));
+    assert(!p->ParentProcessId);
+    assert(p->ProcessName.Length==10 && !memcmp(p->ProcessName.Buffer,name,sizeof(name)));
+    assert(!horizon_process_snapshot(42,name,5,TRUE,p,extended,&needed));
+    assert(!p->ParentProcessId);
+    ext=(void *)p->ti;
+    assert(ext[1].TebBase==(void *)0x4560 && ext[1].Win32StartAddress==(void *)0x7890);
+    assert(!memcmp(p->ProcessName.Buffer,name,sizeof(name)));
+    free(p);
+    horizon_server_threads=saved;
+}
 static void test_dynamic_tls(void) {
     struct horizon_server_object threads[4] = {0};
     struct horizon_server_object *saved_threads = horizon_server_threads;
@@ -288,9 +397,6 @@ static void test_next_thread(void) {
     HANDLE next, previous = NULL, handles[2], process_handle;
     const unsigned live_indices[] = {0, 2};
     unsigned i;
-    _Static_assert(HORIZON_REQ_GET_NEXT_THREAD == REQ_get_next_thread, "request number");
-    _Static_assert(sizeof(struct horizon_get_next_thread_request) == sizeof(struct get_next_thread_request), "request size");
-    _Static_assert(sizeof(struct horizon_open_process_reply) == sizeof(struct get_next_thread_reply), "reply size");
     connection.pid = 1;
     for (i = 0; i < 4; i++) {
         threads[i].type = HORIZON_SERVER_OBJECT_THREAD;
@@ -329,7 +435,6 @@ static void test_next_thread(void) {
         assert(entry->object == &threads[live_indices[i]] && !entry->access);
         previous = handles[i];
         horizon_server_unlink_handle_locked(entry);
-        entry->object->refs--;
         free(entry);
     }
     assert(NtGetNextThread(NtCurrentProcess(), previous, 0, 0, 1, &next) == STATUS_NO_MORE_ENTRIES && !next);
@@ -343,12 +448,10 @@ static void test_next_thread(void) {
     connection.pid = 2;
     assert(NtGetNextThread(process_handle, 0, 0, 0, 0, &next) == STATUS_NO_MORE_ENTRIES);
     horizon_server_unlink_handle_locked(entry);
-    entry->object->refs--;
     free(entry);
     for (i = 0; i < 2; i++) {
         entry = horizon_server_find_handle_locked(wine_server_obj_handle(handles[i]));
         horizon_server_unlink_handle_locked(entry);
-        entry->object->refs--;
         free(entry);
         assert(threads[live_indices[i]].refs == 1);
     }
@@ -370,7 +473,7 @@ static HANDLE duplicate(HANDLE handle, ACCESS_MASK access, ULONG options) {
     return result;
 }
 static void test_process_affinity(void) {
-    struct horizon_open_process_request request = {0};
+    struct open_process_request request = {0};
     struct horizon_server_handle_entry *entry;
     struct horizon_server_object *object;
     const unsigned rights[] = {0, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -388,11 +491,19 @@ static void test_process_affinity(void) {
     assert(horizon_query_process_affinity(HORIZON_CURRENT_PROCESS_HANDLE, NULL) == HORIZON_STATUS_ACCESS_VIOLATION);
     assert(horizon_query_process_affinity(HORIZON_CURRENT_THREAD_HANDLE, &mask) == HORIZON_STATUS_INVALID_HANDLE);
     connection.pid = request.pid = 23;
+    teb.ClientId.UniqueProcess=ULongToHandle(23);
+    PROCESS_BASIC_INFORMATION pbi={0};
+    assert(!NtQueryInformationProcess(NtCurrentProcess(),ProcessBasicInformation,&pbi,sizeof(pbi),NULL));
+    assert(pbi.UniqueProcessId==23 && nx_process_history.last_pid==23 && !nx_process_history.last_parent);
+    assert(!pbi.InheritedFromUniqueProcessId);
+    assert(NtQueryInformationProcess(NULL,ProcessBasicInformation,&pbi,sizeof(pbi),NULL)==STATUS_INVALID_HANDLE);
     for (unsigned i = 0; i < sizeof(rights) / sizeof(rights[0]); ++i) {
         request.access = rights[i];
         assert(!horizon_server_handle_open_process(&connection, (const void *)&request));
         assert(!wire_reply.reply_header.error);
         handle = wire_reply.open_process_reply.handle;
+        assert(NtQueryInformationProcess(wine_server_ptr_handle(handle),ProcessBasicInformation,
+                                         &pbi,sizeof(pbi),NULL)==(i ? STATUS_SUCCESS : STATUS_ACCESS_DENIED));
         mask = 0xcccccccc;
         assert(horizon_query_process_affinity(handle, &mask) == (i ? 0u : HORIZON_STATUS_ACCESS_DENIED));
         assert(mask == (i ? 7 : 0xcccccccc));
@@ -407,6 +518,11 @@ static void test_process_affinity(void) {
         free(object);
     }
     request.pid++;
+    assert(!horizon_server_handle_open_process(&connection, (const void *)&request));
+    assert(wire_reply.reply_header.error == HORIZON_STATUS_INVALID_CID && !wire_reply.open_process_reply.handle);
+    /* A root process has no parent handle to open. */
+    request.pid = pbi.InheritedFromUniqueProcessId;
+    request.access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
     assert(!horizon_server_handle_open_process(&connection, (const void *)&request));
     assert(wire_reply.reply_header.error == HORIZON_STATUS_INVALID_CID && !wire_reply.open_process_reply.handle);
     HANDLE alias = duplicate(NtCurrentProcess(), PROCESS_QUERY_INFORMATION, 0);
@@ -426,19 +542,36 @@ int main(void) {
     struct horizon_server_object section = {.refs = 1, .type = HORIZON_SERVER_OBJECT_MAPPING,
                                             .mapping_access = SECTION_ALL_ACCESS};
     struct horizon_server_handle_entry *entry;
-    struct horizon_open_thread_request open = {0};
+    struct open_thread_request open = {0};
     I386_CONTEXT ctx = {.ContextFlags = CONTEXT_I386_FULL};
     OBJECT_BASIC_INFORMATION info;
     HANDLE alias, read, write, clone, zero;
     ULONG size;
+    {
+        struct horizon_server_object file = {.refs=1, .type=HORIZON_SERVER_OBJECT_FILE, .file_access=FILE_READ_DATA};
+        entry = horizon_server_create_handle_for_object_locked(&file);
+        HANDLE h = wine_server_ptr_handle(entry->handle);
+        info = query_info(h);
+        assert(info.HandleCount==1 && info.PointerCount==3 && info.GrantedAccess==FILE_READ_DATA);
+        assert(file.refs==2 && !NtClose(h) && file.refs==1);
+    }
+    for (unsigned i=0; i<4; ++i) {
+        const int kinds[] = {HORIZON_SERVER_OBJECT_EVENT, HORIZON_SERVER_OBJECT_MUTEX,
+                             HORIZON_SERVER_OBJECT_SEMAPHORE, HORIZON_SERVER_OBJECT_TIMER};
+        struct horizon_server_object obj = {.refs=1, .type=kinds[i]};
+        entry = horizon_server_create_handle_for_object_locked(&obj);
+        entry->access = SYNCHRONIZE;
+        HANDLE h = wine_server_ptr_handle(entry->handle);
+        HANDLE copy = duplicate(h, 0, DUPLICATE_SAME_ACCESS);
+        info = query_info(copy);
+        assert(info.HandleCount==2 && info.GrantedAccess==SYNCHRONIZE);
+        assert(!NtClose(h) && query_info(copy).HandleCount==1 && !NtClose(copy));
+    }
+    test_wine_duplication();
+    test_process_snapshot();
     test_next_thread();
     test_dynamic_tls();
     test_process_affinity();
-    _Static_assert(HORIZON_REQ_GET_OBJECT_INFO == REQ_get_object_info, "request number");
-    _Static_assert(sizeof(struct horizon_get_object_info_request) == sizeof(struct get_object_info_request), "request size");
-    _Static_assert(sizeof(struct horizon_get_object_info_reply) == sizeof(struct get_object_info_reply), "reply size");
-    _Static_assert(offsetof(struct horizon_get_object_info_reply, access) == offsetof(struct get_object_info_reply, access), "access offset");
-    _Static_assert(offsetof(struct horizon_get_object_info_reply, handle_count) == offsetof(struct get_object_info_reply, handle_count), "count offset");
     assert(HORIZON_THREAD_ALL_ACCESS == THREAD_ALL_ACCESS);
     assert(horizon_thread_map_access(GENERIC_READ) == (STANDARD_RIGHTS_READ | THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_GET_CONTEXT));
     assert(horizon_thread_map_access(GENERIC_WRITE) == (STANDARD_RIGHTS_WRITE | THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_TERMINATE | 4));
@@ -455,11 +588,11 @@ int main(void) {
     saved.SegCs = 0x23;
     saved.EFlags = 0x202;
     info = query_info(NtCurrentThread());
-    assert(info.GrantedAccess == THREAD_ALL_ACCESS && info.PointerCount == 1 && !info.HandleCount);
+    assert(info.GrantedAccess == THREAD_ALL_ACCESS && info.PointerCount == 2 && !info.HandleCount);
     alias = duplicate(NtCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0);
     info = query_info(alias);
     assert(info.GrantedAccess == (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT));
-    assert(info.PointerCount == 2 && info.HandleCount == 1);
+    assert(info.PointerCount == 3 && info.HandleCount == 1);
     assert(!NtCompareObjects(alias, NtCurrentThread()));
     assert(!NtCompareObjects(NtCurrentThread(), alias));
     assert(!NtCompareObjects(NtCurrentThread(), NtCurrentThread()));
@@ -496,20 +629,18 @@ int main(void) {
     entry = horizon_server_create_handle_for_object_locked(&section);
     alias = wine_server_ptr_handle(entry->handle);
     info = query_info(alias);
-    assert(info.HandleCount == 1 && info.PointerCount == 2 && info.GrantedAccess == SECTION_ALL_ACCESS);
+    assert(info.HandleCount == 1 && info.PointerCount == 3 && info.GrantedAccess == SECTION_ALL_ACCESS);
     clone = duplicate(alias, 0, DUPLICATE_SAME_ACCESS);
     assert(!NtCompareObjects(alias, clone));
     assert(query_info(alias).HandleCount == 2);
     entry = horizon_server_find_handle_locked(wine_server_obj_handle(clone));
     horizon_server_unlink_handle_locked(entry);
-    entry->object->refs--;
     free(entry);
     assert(query_info(alias).HandleCount == 1);
     connection.thread = NULL;
     assert(NtQueryObject(NtCurrentThread(), ObjectBasicInformation, &info, sizeof(info), NULL) == STATUS_INVALID_HANDLE);
     while ((entry = horizon_server_handles)) {
         horizon_server_unlink_handle_locked(entry);
-        entry->object->refs--;
         free(entry);
     }
     assert(self.refs == 1 && other.refs == 1 && section.refs == 1);
@@ -519,7 +650,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='horizon-handles-') as directory:
     build = Path(directory)
     path = build / 'handles.c'
-    path.write_text(fixture + helpers + dispatch + query + ntcalls + context_fixture + contexts + tls_fixture + tests)
+    path.write_text(fixture + helpers + dispatch + query + ntcalls + context_fixture + contexts + tls_fixture + flag_tests + tests)
     subprocess.run([os.environ.get('WINE_NX_HOST_CC', '/usr/bin/clang'), '-std=gnu11',
                     '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
                     '-fsanitize=address,undefined', '-pthread', '-D__WINESRC__', '-D_WIN64',

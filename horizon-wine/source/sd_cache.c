@@ -21,12 +21,42 @@
 #include <malloc.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <strings.h>
 #include <sys/iosupport.h>
 #include <unistd.h>
 
 #include "sd_read_cache.h"
 #include "sd_stat_cache.h"
 #include "sd_write_buffer.h"
+
+#ifdef __SWITCH2__
+/* Published once before the guest starts. Retire on the first write or
+ * replacement so later reads see the application's own settings. */
+static char ue_original[1024], ue_copy[1024];
+static int ue_active, ue_used;
+int wine_nx_ue_status(void)
+{
+    return __atomic_load_n(&ue_active,__ATOMIC_ACQUIRE) |
+           (__atomic_load_n(&ue_used,__ATOMIC_RELAXED) << 1);
+}
+void wine_nx_ue_publish(const char *original, const char *copy)
+{
+    if (strlen(original)>=sizeof(ue_original) || strlen(copy)>=sizeof(ue_copy) || ue_original[0]) return;
+    strcpy(ue_original,original);
+    strcpy(ue_copy,copy);
+    __atomic_store_n(&ue_active,1,__ATOMIC_RELEASE);
+}
+static const char *ue_read_path(const char *path, int modifying)
+{
+    if (!__atomic_load_n(&ue_active,__ATOMIC_ACQUIRE) || !sd_cache_same_path(path,ue_original)) return path;
+    if (modifying)
+    {
+        __atomic_store_n(&ue_active,0,__ATOMIC_RELEASE);
+        return path;
+    }
+    return !strncmp(path,"sdmc:",5) ? ue_copy : ue_copy+5;
+}
+#endif
 
 /* Reported by the runtime's [PROGRESS] line. */
 unsigned int wine_nx_sd_reads;         /* read requests sent to the FS service */
@@ -191,12 +221,17 @@ static ssize_t sd_cache_base_read( struct _reent *r, void *fd, char *ptr, size_t
 
 static unsigned int sd_cache_room(void)
 {
+#ifdef __SWITCH2__
+    /* libounce's mimalloc heap is independent of newlib's heap bounds. */
+    unsigned long long free_mb = heapGetFreeSize() >> 20;
+#else
     extern char *fake_heap_start, *fake_heap_end;
     struct mallinfo heap = mallinfo();
     unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
     /* What malloc holds unused plus what it has not taken from the heap yet,
      * and the chunks the cache is already holding, which it can keep. */
     unsigned long long free_mb = (heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0)) >> 20;
+#endif
     unsigned long long room;
     unsigned long long chunks;
     unsigned int used;
@@ -402,6 +437,10 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
     int writable = (flags & O_ACCMODE) != O_RDONLY;
     struct sd_cache_file *file;
 
+#ifdef __SWITCH2__
+    const char *original = path;
+    path = ue_read_path(path,writable || (flags & (O_CREAT|O_TRUNC|O_APPEND)));
+#endif
     /* The open may be of a file with bytes held, or may truncate one. */
     sd_cache_flush_path( r, path );
     if (sd_cache_base->open_r( r, fd, path, flags, mode ) == -1 &&
@@ -429,6 +468,9 @@ static int sd_cache_open( struct _reent *r, void *fd, const char *path, int flag
     if (flags & O_TRUNC) sd_cache_written( sd_cache_files, &sd_cache_pool, path );
     if (flags & (O_CREAT | O_TRUNC)) sd_stat_changed( path );
     pthread_mutex_unlock( &sd_cache_mutex );
+#ifdef __SWITCH2__
+    if (path != original) __atomic_store_n(&ue_used,1,__ATOMIC_RELAXED);
+#endif
     return 0;
 }
 
@@ -478,6 +520,34 @@ static void sd_cache_report_short_read( struct _reent *r, void *fd, long long go
     wine_nx_runtime_trace( message );
 }
 
+#ifdef __SWITCH2__
+#include "sd_movie.h"
+#include "diagnostics/crash_recorder.h"
+unsigned int wine_nx_movie_reads, wine_nx_movie_errors, wine_nx_movie_active;
+unsigned long long wine_nx_movie_bytes;
+static ssize_t native_transfer(void *arg, char *dst, size_t len)
+{
+    struct sd_cache_fill_ctx *ctx = arg;
+    return sd_cache_base_read(ctx->r,ctx->fd,dst,len);
+}
+#endif
+
+/* Guest buffers can span multiple kaiHEN images. Do not hand a low
+ * Windows address to service IPC, including when a cache fill is bypassed.
+ * Native cache fills and the PE loader already supply native buffers. */
+static ssize_t sd_direct_read( struct sd_cache_fill_ctx *ctx, char *ptr, size_t len )
+{
+#ifdef __SWITCH2__
+    if (len && (uintptr_t)ptr <= UINT32_MAX)
+    {
+        ssize_t got = sd_native_read( ctx, native_transfer, ptr, len );
+        if (got < 0 && errno == ENOMEM) ctx->r->_errno = ENOMEM;
+        return got;
+    }
+#endif
+    return sd_cache_base_read( ctx->r, ctx->fd, ptr, len );
+}
+
 static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t len )
 {
     struct sd_cache_fill_ctx ctx = { r, fd };
@@ -486,7 +556,6 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
     long long got = SD_CACHE_BYPASS;
     char *copy;
     off_t pos;
-
     /* The bytes asked for may be held, in this file or another open of it. */
     if (__atomic_load_n( &sd_write_buffers, __ATOMIC_RELAXED ))
     {
@@ -495,9 +564,30 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
         else sd_cache_flush_locked( r, sd_write_find( sd_write_buffers, fd ) );
         pthread_mutex_unlock( &sd_cache_mutex );
     }
+#ifdef __SWITCH2__
+    if (len >= SD_CACHE_DIRECT)
+    {
+        pthread_mutex_lock(&sd_cache_mutex);
+        file = sd_cache_find(sd_cache_files,fd);
+        int movie = file && !file->writable && sd_movie_path(file->path);
+        pthread_mutex_unlock(&sd_cache_mutex);
+        if (movie)
+        {
+            nx_crash_movie_read();
+            __atomic_add_fetch(&wine_nx_movie_active,1,__ATOMIC_RELAXED);
+            ssize_t n = sd_native_read(&ctx,native_transfer,ptr,len);
+            __atomic_add_fetch(&wine_nx_movie_reads,1,__ATOMIC_RELAXED);
+            if (n > 0) __atomic_add_fetch(&wine_nx_movie_bytes,n,__ATOMIC_RELAXED);
+            if (n < 0) __atomic_add_fetch(&wine_nx_movie_errors,1,__ATOMIC_RELAXED);
+            __atomic_sub_fetch(&wine_nx_movie_active,1,__ATOMIC_RELAXED);
+            if ((size_t)n != len) sd_cache_report_short_read(r,fd,n,len);
+            return n;
+        }
+    }
+#endif
     if (!len || len >= SD_CACHE_DIRECT || !(copy = malloc( len )))
     {
-        ssize_t direct = sd_cache_base_read( r, fd, ptr, len );
+        ssize_t direct = sd_direct_read( &ctx, ptr, len );
 
         if (len && (size_t)direct != len) sd_cache_report_short_read( r, fd, direct, len );
         return direct;
@@ -522,7 +612,7 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
     free( copy );
     if (got == SD_CACHE_BYPASS)
     {
-        ssize_t direct = sd_cache_base_read( r, fd, ptr, len );
+        ssize_t direct = sd_direct_read( &ctx, ptr, len );
 
         if ((size_t)direct != len) sd_cache_report_short_read( r, fd, direct, len );
         return direct;
@@ -540,7 +630,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     struct sd_cache_file *file;
     ssize_t ret;
     long long at = -1;
-    int held = 0;
+    int held = 0, diagnostic = 0;
 
     /* Nothing to write is nothing to ask the card: F.E.A.R. does it often. */
     if (!len) return 0;
@@ -551,7 +641,12 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
         /* Open once, only this open can hold chunks of the path. */
         if (file->shared) sd_cache_written( sd_cache_files, &sd_cache_pool, file->path );
         else sd_cache_drop( file, &sd_cache_pool );
-        if (sd_write_hold && !file->append && !file->shared)
+        /* Runtime logs already batch normal records in stdio. A deliberate
+         * fflush on an urgent record must reach the device immediately. */
+        const char *path = file->path;
+        if (!strncmp(path,"sdmc:",5)) path += 5;
+        diagnostic = !strncmp(path,"/switch/wine/logs/",sizeof("/switch/wine/logs/")-1);
+        if (!diagnostic && sd_write_hold && !file->append && !file->shared)
         {
             off_t card = wb && wb->len ? 0 : sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );
 
@@ -581,7 +676,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     if (!held && wb && at != -1) sd_cache_base->seek_r( r, fd, at, SEEK_SET );
     if (!held) sd_stat_changed( file ? file->path : NULL );
     /* A file written a lot without the buffer says why, twice. */
-    if (!held && file && (++file->direct_writes == 1000 || file->direct_writes == 20000))
+    if (!held && !diagnostic && file && (++file->direct_writes == 1000 || file->direct_writes == 20000))
     {
         char message[384];
 
@@ -690,7 +785,17 @@ static void sd_cache_count_stat( const char *path )
     unsigned int n = __atomic_add_fetch( &wine_nx_sd_stats, 1, __ATOMIC_RELAXED );
     char message[384];
 
+#ifdef __SWITCH2__
+    if (n % 500)
+    {
+        static unsigned int probes;
+        const char *base = strrchr( path, '/' );
+        if (!base || (strcasecmp( base+1, "d3d12.dll" ) && strcasecmp( base+1, "d3d12core.dll" ))) return;
+        if (__atomic_fetch_add( &probes, 1, __ATOMIC_RELAXED ) >= 32) return;
+    }
+#else
     if (n % 500) return;
+#endif
     snprintf( message, sizeof(message), "[FS] stat %u: %s", n, path );
     wine_nx_runtime_trace( message );
 }
@@ -704,7 +809,9 @@ static int sd_cache_stat_path( struct _reent *r, const char *path, struct stat *
     int (*stat_before)( struct _reent *, const char *, struct stat * ) = sd_cache_base->stat_r;
     unsigned int generation;
     int error, ret;
-
+#ifdef __SWITCH2__
+    path = ue_read_path(path,0);
+#endif
     pthread_mutex_lock( &sd_cache_mutex );
     if (sd_stat_lookup( &sd_stat_cache, path, st, &error ))
     {
@@ -854,6 +961,10 @@ static int sd_cache_rename( struct _reent *r, const char *old_name, const char *
     int ret;
 
     pthread_mutex_lock( &sd_cache_mutex );
+#ifdef __SWITCH2__
+    ue_read_path(old_name,1);
+    ue_read_path(new_name,1);
+#endif
     sd_cache_flush_path_locked( r, old_name );
     sd_cache_flush_path_locked( r, new_name );
     sd_cache_forget_path( sd_cache_files, &sd_cache_pool, old_name );
@@ -874,6 +985,9 @@ static int sd_cache_unlink( struct _reent *r, const char *name )
 
     pthread_mutex_lock( &sd_cache_mutex );
     sd_cache_flush_path_locked( r, name );
+#ifdef __SWITCH2__
+    ue_read_path(name,1);
+#endif
     sd_cache_forget_path( sd_cache_files, &sd_cache_pool, name );
     pthread_mutex_unlock( &sd_cache_mutex );
     ret = sd_cache_base->unlink_r( r, name );

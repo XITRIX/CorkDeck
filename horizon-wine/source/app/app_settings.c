@@ -38,6 +38,14 @@ static const char *const layer_names[APP_LAYER_COUNT][APP_LANG_COUNT] =
 static const char *const reason_texts[APP_REASON_COUNT][APP_LANG_COUNT] =
 {
     [APP_REASON_NONE] = EN_RU( "", "" ),
+#ifdef __SWITCH2__
+    [APP_REASON_KAIHEN_BOX64] = EN_RU(
+        "Install the kaiHEN FEX module to enable FEX.",
+        "Для FEX установите модуль FEX для kaiHEN." ),
+    [APP_REASON_DYNAREC_OFF] = EN_RU(
+        "Turn on Box64 dynarec to use direct linking.",
+        "Для прямых переходов включите динамическую рекомпиляцию Box64." ),
+#endif
     [APP_REASON_VKD3D_NEEDS_OFFICIAL] = EN_RU(
         "DXVK + VKD3D needs an Official or GPLAsync DXVK of version 2.1 or newer, so the newest Official one is used.",
         "DXVK + VKD3D требует DXVK Official или GPLAsync версии 2.1 и новее, поэтому взята последняя Official." ),
@@ -215,6 +223,24 @@ static const struct app_setting_def defs[APP_SET_COUNT] =
         EN_RU( "Speed and compatibility differ from program to program; neither is faster everywhere.",
                "Скорость и совместимость различаются от программы к программе; ни один не быстрее везде." ) },
 
+#ifdef __SWITCH2__
+    [APP_SET_BOX64_DYNAREC] = { APP_SET_BOX64_DYNAREC, APP_GROUP_TRANSLATION, APP_TYPE_SWITCH,
+        "box64-dynarec", NULL, "box64-dynarec", 0, NULL, 1, 2, OFF_ON,
+        EN_RU( "Box64 dynarec", "Динамическая рекомпиляция Box64" ),
+        EN_RU( "Compile x86 and x64 code to ARM64 while the game runs. This usually speeds up loading and gameplay.",
+               "Преобразует код x86 и x64 в ARM64 во время игры. Обычно ускоряет загрузку и саму игру." ),
+        EN_RU( "If a game crashes, try disabling direct linking first. Turning off dynarec uses the slower fallback.",
+               "При сбоях сначала отключите прямые переходы. Без рекомпиляции игра может работать медленнее." ) },
+
+    [APP_SET_BOX64_LINKS] = { APP_SET_BOX64_LINKS, APP_GROUP_TRANSLATION, APP_TYPE_SWITCH,
+        "box64-links", NULL, "box64-links", 0, NULL, 1, 2, OFF_ON,
+        EN_RU( "Direct block linking", "Прямые переходы между блоками" ),
+        EN_RU( "Jump directly between compiled Box64 blocks to reduce CPU overhead. Requires Box64 dynarec.",
+               "Прямые переходы между блоками снижают нагрузку на процессор. Требуется рекомпиляция Box64." ),
+        EN_RU( "Turn this off for a game if it freezes or behaves incorrectly. Box64 will still compile its code.",
+               "Отключите при зависаниях или ошибках в игре. Box64 продолжит компилировать код." ) },
+#endif
+
     [APP_SET_FOUR_CORES] = { APP_SET_FOUR_CORES, APP_GROUP_TRANSLATION, APP_TYPE_SWITCH, "four-cores", NULL, "four-cores", 0, NULL, 1, 2, OFF_ON,
         EN_RU( "Fourth core", "Четвёртое ядро" ),
         EN_RU( "Lets the program's helper threads use core 3, which the console otherwise keeps for the system.",
@@ -225,8 +251,8 @@ static const struct app_setting_def defs[APP_SET_COUNT] =
                "Обычно помогает программам с несколькими занятыми потоками. На этом ядре работает и система, "
                "поэтому выигрыш не гарантирован." ) },
 
-    [APP_SET_SYNC] = { APP_SET_SYNC, APP_GROUP_TRANSLATION, APP_TYPE_CHOICE, "sync", NULL, "thread-sync", 0, NULL, 0, 2,
-        { { NULL, "standard", EN_RU( "Standard", "Стандартная" ) }, { "horizon", NULL, EN_RU( "Horizon", "Horizon" ) } },
+    [APP_SET_SYNC] = { APP_SET_SYNC, APP_GROUP_TRANSLATION, APP_TYPE_CHOICE, "sync", NULL, "thread-sync", 0, NULL, LAUNCHER_DEFAULT_FAST_SYNC, 2,
+        { { "standard", NULL, EN_RU( "Standard", "Стандартная" ) }, { "horizon", NULL, EN_RU( "Horizon", "Horizon" ) } },
         EN_RU( "Thread synchronisation", "Синхронизация потоков" ),
         EN_RU( "How the program's threads wait for each other. Standard asks the built-in Wine server; "
                "Horizon waits directly on the console's own objects.",
@@ -715,6 +741,19 @@ void app_settings_resolve( struct app_settings *out, const struct wine_nx_config
     }
     if (!limits->vulkan) apply_limit( &out->values[APP_SET_RENDERER], 0, APP_REASON_NO_VULKAN );
     if (!limits->lsfg_installed) apply_limit( &out->values[APP_SET_LSFG], 0, APP_REASON_LSFG_MISSING );
+
+#ifdef __SWITCH2__
+    /* Keep saved translator preferences intact for other consoles. */
+    if (limits->machine == 0x014c || limits->machine == 0x8664)
+    {
+        if (!limits->fex_installed)
+            apply_limit( &out->values[APP_SET_TRANSLATOR], 0, APP_REASON_KAIHEN_BOX64 );
+    }
+    else if (limits->machine)
+        apply_limit( &out->values[APP_SET_BOX64_DYNAREC], 0, APP_REASON_NOT_X86 );
+    if (!out->values[APP_SET_BOX64_DYNAREC].effective)
+        apply_limit( &out->values[APP_SET_BOX64_LINKS], 0, APP_REASON_DYNAREC_OFF );
+#endif
 
     /* Diagnostics are a developer's: without the mode there are none. */
     if (out->values[APP_SET_DEVELOPER].effective <= 0)
