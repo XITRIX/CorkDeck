@@ -329,6 +329,10 @@ extern void virtual_alloc_first_teb(void);
 extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
+#ifdef __SWITCH2__
+extern NTSTATUS horizon_init_graphics_stack( TEB *teb, SIZE_T reserve_size, SIZE_T commit_size );
+extern void virtual_detach_joined_thread( struct thread_data *data );
+#endif
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );

@@ -90,11 +90,11 @@ unsigned int steam_cm_error(const struct steam_cm *c) {
 int steam_backend_app(struct steam_backend *b, uint32_t app,
                       struct steam_app *out) {
   (void)b;
-  assert(app == 123);
+  assert(app == 123 || app == 7654);
   *out = (struct steam_app){.id = app, .windows = 1, .count = 1};
   if(language_missing){out->language_missing=1;out->count=0;out->available_languages=2;return 1;}
   strcpy(out->name,"Fixture: game");
-  out->depots[0] = (struct steam_depot){.id = 124, .source_app = app, .manifest = 999};
+  out->depots[0] = (struct steam_depot){.id = app == 123 ? 124 : 9876, .source_app = app, .manifest = 999};
   /* All of a game's files may be another application's; a small shared
    * depot beside them does not make a refused game this account's. */
   if(shared_game){out->depots[0].source_app=77;out->depots[0].size=1000;out->count=2;out->depots[1]=(struct steam_depot){.id=126,.source_app=228980,.manifest=6,.size=10};}

@@ -47,6 +47,10 @@ enum app_setting
     APP_SET_LSFG_FLOW,
     /* Translation and the processor */
     APP_SET_TRANSLATOR,
+#ifdef __SWITCH2__
+    APP_SET_BOX64_DYNAREC,
+    APP_SET_BOX64_LINKS,
+#endif
     APP_SET_FOUR_CORES,
     APP_SET_SYNC,
     APP_SET_CORE_BALANCING,
@@ -117,6 +121,10 @@ enum app_setting_reason
     APP_REASON_DIAGNOSTICS_OFF,        /* diagnostics are switched off as a whole */
     APP_REASON_NEEDS_EXTENDED,         /* affects the program: only in extended diagnostics */
     APP_REASON_EXPERIMENT_FILE,        /* a test file in the runtime folder says so */
+#ifdef __SWITCH2__
+    APP_REASON_KAIHEN_BOX64,
+    APP_REASON_DYNAREC_OFF,
+#endif
     APP_REASON_COUNT
 };
 

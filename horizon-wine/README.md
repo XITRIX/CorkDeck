@@ -81,6 +81,26 @@ open `switch/wine/updates/previous.nro` from the Homebrew Menu.
 The Windows DLLs update separately: Settings > System > Windows DLLs compares the card
 with the DLL repository's manifest and downloads only what changed.
 
+## Switch 2 Box64 returns and core diagnostics
+
+With kaiHEN and direct linking enabled, Box64 can return to a translated
+continuation inside the calling block. The ARM64 stub checks the guest
+return address and the caller's live jump-table entry. A failed check
+uses ordinary linked dispatch or the engine epilog. No return site needs
+to be rewritten after publication.
+
+Set `BOX64_DYNAREC_CALLRET=0` in the program's `.box64.txt` to use the
+previous return path. On Switch 2 both nonzero settings select the guarded
+stub. To disable it globally, create `sdmc:/switch/wine/disable-box64-callret.txt`
+and relaunch. Remove that file to restore the per-game setting. Direct
+block linking has its own independent switch.
+
+The WiFi heartbeat counts guarded native returns in `db_returns` as a
+subset of `db_links`. With `core_rc=0`, `core_mask` and `cores` describe
+the logical cores Horizon allows the process to use. `app_mask` is the
+scheduler mask selected by CorkDeck. The SD log's `[CORES]` line also
+reports main-thread affinity and whether priority 63 is available.
+
 ## History
 
 This folder was `wine-nx-probe`, from when it was a probe that loaded Wine's

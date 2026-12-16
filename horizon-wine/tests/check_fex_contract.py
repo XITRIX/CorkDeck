@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -33,6 +34,25 @@ def inspect(path, option):
     return subprocess.check_output([readobj, option, str(path)], text=True)
 
 
+def check_horizon_timers(path):
+    # Clang may introduce a virtual timer read via __builtin_readcyclecounter
+    # even when every explicit assembly site uses the physical timer.
+    data = path.read_bytes()
+    pe, = struct.unpack_from('<I', data, 0x3c)
+    count, = struct.unpack_from('<H', data, pe + 6)
+    optional_size, = struct.unpack_from('<H', data, pe + 20)
+    for index in range(count):
+        section = pe + 24 + optional_size + index * 40
+        flags, = struct.unpack_from('<I', data, section + 36)
+        if not flags & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+            continue
+        rva, size, offset = struct.unpack_from('<III', data, section + 12)
+        for i, (word,) in enumerate(struct.iter_unpack('<I', data[offset:offset + size])):
+            # MRS Xt, CNTVCT_EL0 or CNTVCTSS_EL0, ignoring the destination.
+            if word & ~31 in (0xd53be040, 0xd53be0c0):
+                raise ValueError(f'{path.name}: virtual timer read at RVA {rva + 4*i:#x}')
+
+
 def exports(path):
     result = {}
     for block in re.findall(r'^(?:  )?Export \{\n(.*?)^(?:  )?\}', inspect(path, '--coff-exports'), re.M | re.S):
@@ -48,6 +68,8 @@ libraries = {'ntdll.dll': native, 'wow64.dll': exports(args.wow64)}
 assert '__wine_switch_cpu_dll' in libraries['wow64.dll']
 for path, architecture in ((args.arm64ec, 'arm64ec'), (args.wow64fex, 'arm64')):
     validate_image(path, architecture)
+    if b'CorkDeck-kaiHEN-FEX-' in path.read_bytes():
+        check_horizon_timers(path)
     required = required_exports(architecture)
     assert required <= exports(path).keys(), required - exports(path).keys()
     imports = inspect(path, '--coff-imports')

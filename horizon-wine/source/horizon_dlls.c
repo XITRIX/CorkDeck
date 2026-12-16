@@ -577,6 +577,28 @@ static const struct horizon_dll_file *find( const struct horizon_dll_manifest *m
     return NULL;
 }
 
+/* The Switch 2 ARM64X build of kernelbase handles lstrlen(NULL) without
+ * relying on a page fault. Accept only this exact local rebuild paired with
+ * its original upstream version. A new upstream release still supersedes it.
+ * Leave the download manifest and network hash verification untouched. */
+static int compatible_kernelbase( const struct horizon_dll_file *f, const char *path, unsigned long long size )
+{
+#ifdef __SWITCH2__
+    unsigned long long done = 0;
+    int cancelled = 0;
+    char digest[65];
+
+    if (f->folder != 0 || size != 4521984 || strcasecmp( f->name, "kernelbase.dll" ) ||
+        strcmp( f->sha256, "f7655d1b4b0b088451b77bddc39aaa8075e8ecb16271bdb8a98ae1723be6b9cb" ))
+        return 0;
+    return hash_file( path, digest, NULL, &done, size, NULL, NULL, &cancelled ) && done == size &&
+           !strcmp( digest, "06d1c6ae7c4a8542555a4ed348ec321bfdfe24fdb9d66591151e4a560c2bf3a5" );
+#else
+    (void)f; (void)path; (void)size;
+    return 0;
+#endif
+}
+
 enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll_manifest *remote,
         const struct horizon_dll_manifest *local, int verify, horizon_dlls_progress progress, void *opaque,
         struct horizon_dlls_plan *plan )
@@ -614,7 +636,8 @@ enum horizon_dlls_result horizon_dlls_plan( const char *root, struct horizon_dll
         present = !stat( path, &st ) && S_ISREG( st.st_mode );
         if (!f->satisfied) f->state = HORIZON_DLL_UNSUPPORTED;
         else if (!present) f->state = HORIZON_DLL_NEW;
-        else if ((unsigned long long)st.st_size != f->size) f->state = HORIZON_DLL_CHANGED;
+        else if ((unsigned long long)st.st_size != f->size)
+            f->state = compatible_kernelbase( f, path, st.st_size ) ? HORIZON_DLL_CURRENT : HORIZON_DLL_CHANGED;
         else if (known && !verify) f->state = strcmp( known->sha256, f->sha256 ) ? HORIZON_DLL_CHANGED : HORIZON_DLL_CURRENT;
         else
         {
@@ -1628,7 +1651,8 @@ int horizon_dlls_ready( const char *root, const char *const *features, size_t fe
         const struct horizon_dll_file *f = find( &record, core[i].folder, core[i].name );
 
         join( path, sizeof(path), root, horizon_dlls_folders[core[i].folder], core[i].name );
-        if (!f || stat( path, &st ) || (unsigned long long)st.st_size != f->size)
+        if (!f || stat( path, &st ) || ((unsigned long long)st.st_size != f->size &&
+                                         !compatible_kernelbase( f, path, st.st_size )))
         {
             snprintf( why, why_size, "%s/%s is missing or not the one downloaded.",
                       horizon_dlls_folders[core[i].folder], core[i].name );

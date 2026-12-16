@@ -16,6 +16,7 @@ fixture = r'''
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+volatile int wine_nx_quit_requested;
 #define HORIZON_STATUS_SUCCESS 0
 #define HORIZON_STATUS_TIMEOUT 0x102
 #define HORIZON_STATUS_INVALID_PARAMETER 0xc000000du

@@ -78,6 +78,9 @@
 
 #ifdef __SWITCH__
 #include "../../../horizon-wine/source/performance_wine.h"
+#ifdef __SWITCH2__
+#include "../../../horizon-wine/source/game_trace.h"
+#endif
 #define munmap horizon_munmap
 #endif
 
@@ -223,6 +226,10 @@ static inline int futex_wake_one( const LONG *addr )
 
 #include "horizon_private.h"
 #include "horizon_threads.h"
+#ifdef __SWITCH2__
+#include "../../../horizon-wine/source/game_trace.h"
+#include "../../../horizon-wine/source/wait_trace.h"
+#endif
 
 C_ASSERT( sizeof(LONG) == sizeof(int) );
 
@@ -2345,7 +2352,15 @@ static NTSTATUS nx_perf_impl_NtWaitForMultipleObjects(DWORD count, const HANDLE 
 NTSTATUS WINAPI NtWaitForMultipleObjects(DWORD count, const HANDLE *handles, WAIT_TYPE type, BOOLEAN alertable, const LARGE_INTEGER *timeout)
 {
     struct nx_perf_token t = nx_perf_wine_begin(NX_PERF_WAIT);
+    uint64_t stamp = wine_nx_wait_stamp();
+#ifdef __SWITCH2__
+    uint64_t old_phase = game_push(GT_MULTI, count);
+#endif
     NTSTATUS status = nx_perf_impl_NtWaitForMultipleObjects(count, handles, type, alertable, timeout);
+#ifdef __SWITCH2__
+    game_pop(old_phase);
+#endif
+    if (stamp && NtCurrentTeb()) wine_nx_wait_record((unsigned)(uintptr_t)NtCurrentTeb()->ClientId.UniqueThread, stamp, 0);
     if (t.tick) wine_nx_perf_end(t, NX_PERF_WAIT,
         t.tid,
         (uintptr_t)__builtin_return_address(0), (int)status);
@@ -2394,7 +2409,31 @@ NTSTATUS WINAPI NtWaitForMultipleObjects(DWORD count, const HANDLE *handles, WAI
 /******************************************************************
  *		NtWaitForSingleObject (NTDLL.@)
  */
+#ifdef __SWITCH__
+static NTSTATUS nx_impl_NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout );
 NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    uint64_t stamp = wine_nx_wait_stamp();
+#ifdef __SWITCH2__
+    uint64_t old_phase = game_push(GT_SINGLE, (uintptr_t)handle);
+    unsigned skipped = nx_wait_skipped;
+    uint64_t begin = nx_game_owner ? horizon_interrupt_time() : 0;
+    uint64_t requested = !timeout || timeout->QuadPart==TIMEOUT_INFINITE ? UINT64_MAX :
+                         timeout->QuadPart<=0 ? 0-(uint64_t)timeout->QuadPart : UINT64_MAX;
+#endif
+    NTSTATUS status = nx_impl_NtWaitForSingleObject(handle, alertable, timeout);
+#ifdef __SWITCH2__
+    if (begin) nx_single_done((unsigned)(uintptr_t)handle,(horizon_interrupt_time()-begin)*100,
+                              requested,status==STATUS_TIMEOUT,nx_wait_skipped!=skipped);
+    game_pop(old_phase);
+#endif
+    if (stamp && NtCurrentTeb()) wine_nx_wait_record((unsigned)(uintptr_t)NtCurrentTeb()->ClientId.UniqueThread, stamp, 1);
+    return status;
+}
+static NTSTATUS nx_impl_NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+#else
+NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+#endif
 {
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
@@ -2492,7 +2531,13 @@ static NTSTATUS nx_perf_impl_NtDelayExecution(BOOLEAN alertable, const LARGE_INT
 NTSTATUS WINAPI NtDelayExecution(BOOLEAN alertable, const LARGE_INTEGER *timeout)
 {
     struct nx_perf_token t = nx_perf_wine_begin(NX_PERF_DELAY);
+#ifdef __SWITCH2__
+    uint64_t old_phase = game_push(GT_DELAY, 0);
+#endif
     NTSTATUS status = nx_perf_impl_NtDelayExecution(alertable, timeout);
+#ifdef __SWITCH2__
+    game_pop(old_phase);
+#endif
     if (t.tick) wine_nx_perf_end(t, NX_PERF_DELAY,
         t.tid,
         (uintptr_t)__builtin_return_address(0), (int)status);
@@ -2810,7 +2855,14 @@ NTSTATUS WINAPI NtWaitForKeyedEvent( HANDLE handle, const void *key,
 {
 #ifdef __SWITCH__
     (void)alertable;
+#ifdef __SWITCH2__
+    uint64_t old_phase = game_push(GT_KEY, (uintptr_t)key);
+    NTSTATUS result = keyed_event_rendezvous( handle, key, FALSE, timeout );
+    game_pop(old_phase);
+    return result;
+#else
     return keyed_event_rendezvous( handle, key, FALSE, timeout );
+#endif
 #else
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
@@ -2836,7 +2888,14 @@ NTSTATUS WINAPI NtReleaseKeyedEvent( HANDLE handle, const void *key,
 {
 #ifdef __SWITCH__
     (void)alertable;
+#ifdef __SWITCH2__
+    uint64_t old_phase = game_push(GT_RELEASE, (uintptr_t)key);
+    NTSTATUS result = keyed_event_rendezvous( handle, key, TRUE, timeout );
+    game_pop(old_phase);
+    return result;
+#else
     return keyed_event_rendezvous( handle, key, TRUE, timeout );
+#endif
 #else
     union select_op select_op;
     UINT flags = SELECT_INTERRUPTIBLE;
@@ -3567,7 +3626,7 @@ static BOOL is_alert_tid_valid( HANDLE tid )
     unsigned int block_idx;
 
     handle_to_index( tid, &block_idx );
-    return block_idx <= ARRAY_SIZE(tid_alert_blocks);
+    return block_idx < ARRAY_SIZE(tid_alert_blocks);
 }
 
 static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
@@ -3575,7 +3634,7 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
     unsigned int block_idx, idx = handle_to_index( tid, &block_idx );
     union tid_alert_entry *entry;
 
-    if (block_idx > ARRAY_SIZE(tid_alert_blocks))
+    if (block_idx >= ARRAY_SIZE(tid_alert_blocks))
     {
         FIXME( "tid %p is too high\n", tid );
         return NULL;
@@ -3682,7 +3741,16 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
     {
         LONG *futex = &entry->futex;
         if (!InterlockedExchange( futex, 1 ))
+        {
+#ifdef __SWITCH2__
+            if (HandleToULong(tid)==__atomic_load_n(&nx_game.tid,__ATOMIC_RELAXED))
+            {
+                unsigned sender=get_thread_data()->tid;
+                nx_alert_signal(sender, sender==nx_last_tid ? nx_last_guest : 0, horizon_interrupt_time());
+            }
+#endif
             futex_wake_one( futex );
+        }
         return STATUS_SUCCESS;
     }
 #elif defined(HAVE_KQUEUE)
@@ -3707,6 +3775,7 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 
 
 #if defined(USE_FUTEX) || defined(HAVE_KQUEUE)
+#ifndef __SWITCH2__
 static LONGLONG get_absolute_timeout( const LARGE_INTEGER *timeout )
 {
     LARGE_INTEGER now;
@@ -3716,6 +3785,7 @@ static LONGLONG get_absolute_timeout( const LARGE_INTEGER *timeout )
     return now.QuadPart - timeout->QuadPart;
 }
 
+#endif
 static LONGLONG update_timeout( ULONGLONG end )
 {
     LARGE_INTEGER now;
@@ -3743,6 +3813,44 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
+#ifdef __SWITCH2__
+        /* Relative deadlines must survive wall-clock changes and retries.
+         * A signal can arrive between kernel timeout and userspace return.
+         * Consume it atomically here instead of leaking it to the next wait. */
+        int relative=timeout && timeout->QuadPart<0;
+        int finite=timeout && timeout->QuadPart!=TIMEOUT_INFINITE;
+        uint64_t start, budget=UINT64_MAX;
+        start=horizon_interrupt_time();
+        unsigned outcome=NX_ALERT_OK, retries=0;
+
+        if (finite) budget=relative ? 0-(uint64_t)timeout->QuadPart : update_timeout(timeout->QuadPart);
+        while (!InterlockedExchange(futex,0))
+        {
+            long long ns=-1;
+            if (finite)
+            {
+                uint64_t elapsed=horizon_interrupt_time()-start;
+                uint64_t left=relative ? (elapsed<budget ? budget-elapsed : 0) : update_timeout(timeout->QuadPart);
+                ns=left>INT64_MAX/100 ? INT64_MAX : left*100;
+            }
+            int ret=ns ? horizon_futex_wait((const int *)futex,0,ns) : -1;
+            if (!ns || (ret<0 && errno==ETIMEDOUT))
+            {
+                outcome=InterlockedExchange(futex,0) ? NX_ALERT_RACE : NX_ALERT_TIMEOUT;
+                break;
+            }
+            if (ret<0 && errno!=EAGAIN && errno!=EINTR)
+            {
+                outcome=NX_ALERT_ERROR;
+                break;
+            }
+            if (__atomic_load_n(futex,__ATOMIC_ACQUIRE)) continue;
+            retries++;
+        }
+        if (nx_game_owner) nx_alert_done((uintptr_t)futex,start,horizon_interrupt_time(),budget,outcome,retries);
+        if (outcome==NX_ALERT_ERROR) return STATUS_UNSUCCESSFUL;
+        return outcome==NX_ALERT_TIMEOUT ? STATUS_TIMEOUT : STATUS_ALERTED;
+#else
         ULONGLONG end;
         int ret;
 
@@ -3771,6 +3879,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
             if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
         }
         return STATUS_ALERTED;
+#endif
     }
 #elif defined(HAVE_KQUEUE)
     {

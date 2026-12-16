@@ -61,8 +61,15 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       "Disables the JIT L2 lookup cache to save memory. Turning it off may reduce lookup stutter at a higher memory cost.",
       0, 1, 2, { "0", "1" }, { "0 - L2 enabled", "1 - L2 disabled" } },
     { NX_FEX_DYNAMIC_L1, "FEX_DYNAMICL1CACHE",
-      "Dynamically sizes each thread's JIT L1 cache to reduce memory use.",
-      0, 1, 2, { "0", "1" }, { "0 - Off", "1 - On" } },
+      "Dynamically sizes each thread's JIT L1 lookup table.",
+#ifdef __SWITCH2__
+      /* The staged backend commits the entire table with L2 disabled.
+       * Use it from startup without resizing or timing shared-cache hits. */
+      0, 0, 2,
+#else
+      0, 1, 2,
+#endif
+      { "0", "1" }, { "0 - Off", "1 - On" } },
     { NX_FEX_X87_REDUCED, "FEX_X87REDUCEDPRECISION",
       "Uses 64-bit x87 precision for speed. This may cause numerical or rendering differences in software that expects extended precision.",
       0, 1, 2, { "0", "1" }, { "0 - Full precision", "1 - Reduced" } },

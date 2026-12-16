@@ -285,6 +285,30 @@ static void test_missing(const char *dir) {
   /* The names Windows resolves by itself are not files to look for. */
   pe_fixture(exe, 1, 0, "api-ms-win-crt-runtime-l1-1-0.dll");
   assert(steam_prereq_missing(root, exe, &m) && !m.count);
+#ifdef __SWITCH2__
+  snprintf(exe, sizeof(exe), "%s/%s", dir, "TestProject/Binaries/Win64/TestProject-Win64-Shipping.exe");
+  for (char *q = exe + strlen(dir) + 1; *q; ++q)
+    if (*q == '/') { *q=0; assert(!mkdir(exe,0700)); *q='/'; }
+  pe_fixture(exe, 1, 1, "libvorbisfile_64.dll");
+  assert(steam_prereq_missing(root,exe,&m) && !m.count && m.repair==4 && m.delayed==4);
+  pe_fixture(exe, 1, 0, "steam_api64.dll");
+  assert(steam_prereq_missing(root,exe,&m) && m.count==1 && m.repair==16 && !m.delayed);
+  snprintf(p,sizeof(p),"%s/%s/steam_api64.dll",dir,UE_STEAM_DIR "/Steamv153/Win64");
+  for (char *q = p + strlen(dir) + 1; *q; ++q)
+    if (*q == '/') { *q=0; assert(!mkdir(p,0700)); *q='/'; }
+  write_file(p,"fixture",7);
+  assert(steam_prereq_missing(root,exe,&m) && !m.count && !m.repair);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv153/Win64/steam_api64.dll")==UE_STEAM_INDEX);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv../Win64/steam_api64.dll")==-1);
+  assert(ue_library_index(UE_STEAM_DIR "/Steamv153/../Win64/steam_api64.dll")==-1);
+  snprintf(p,sizeof(p),"%s/" UE_STEAM_DIR "/Steamv160",dir);
+  assert(!mkdir(p,0700));
+  strcat(p,"/Win64");
+  assert(!mkdir(p,0700));
+  strcat(p,"/steam_api64.dll");
+  write_file(p,"fixture",7);
+  assert(!ue_library_present(dir,UE_STEAM_INDEX));
+#endif
   /* One automatic attempt for each architecture is remembered. */
   assert(!steam_prereq_tried(root, 0, 0) && steam_prereq_tried(root, 0, 1) && steam_prereq_tried(root, 0, 0));
   assert(!steam_prereq_tried(root, 1, 0));

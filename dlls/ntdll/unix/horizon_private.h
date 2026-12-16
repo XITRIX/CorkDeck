@@ -16,6 +16,8 @@
 #include <stddef.h>
 
 extern unsigned int horizon_set_process_machine( unsigned short machine );
+extern BOOL horizon_guest_mappings_available(void);
+extern BOOL horizon_uses_kaihen_guest_vm(void);
 extern ULONG_PTR horizon_get_system_affinity_mask(void);
 extern unsigned int horizon_query_process_affinity( unsigned int handle, ULONG_PTR *mask );
 extern ULONG_PTR horizon_get_current_thread_affinity(void);
@@ -65,6 +67,9 @@ extern int horizon_server_sync_call( unsigned int tid, const void *request, cons
 extern int horizon_futex_wait( const int *addr, int value, long long timeout_ns );
 extern void horizon_futex_wake( const int *addr, int count );
 extern unsigned long long horizon_interrupt_time(void);
+#ifdef __SWITCH2__
+extern __thread unsigned nx_wait_sleeps, nx_wait_skipped;
+#endif
 extern void wine_nx_start_user_shared_data_clock(void);
 extern void horizon_mark_std_stream( HANDLE handle, int stream );
 extern void horizon_echo_std_write( HANDLE handle, const void *data, size_t size );

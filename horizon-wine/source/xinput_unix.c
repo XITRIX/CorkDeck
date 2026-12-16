@@ -80,7 +80,7 @@ static NTSTATUS nx_xinput_get_state_unix( void *args )
         params->connected = 1;
         params->state.dwPacketNumber = packet;
         params->state.Gamepad = gamepad;
-        wine_nx_xinput_last_poll = armGetSystemTick();
+        __atomic_store_n( &wine_nx_xinput_last_poll, armGetSystemTick(), __ATOMIC_RELAXED );
     }
     pthread_mutex_unlock( &pad_mutex );
     return STATUS_SUCCESS;

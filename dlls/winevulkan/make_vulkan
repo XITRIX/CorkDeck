@@ -759,6 +759,43 @@ class Function(Type):
             "vkAcquireNextImage2KHR": "NX_PERF_ACQUIRE", "vkCreateGraphicsPipelines": "NX_PERF_PIPELINE",
             "vkCreateComputePipelines": "NX_PERF_PIPELINE",
         }.get(self.name) if params_prefix == "params->" else None
+        # Detail = requested bytes, image format, count, offset or timeout.
+        nx_gpu_detail = {
+            "vkAllocateMemory": "params->pAllocateInfo->allocationSize",
+            "vkMapMemory": "params->size",
+            "vkMapMemory2": "params->pMemoryMapInfo->size",
+            "vkMapMemory2KHR": "params->pMemoryMapInfo->size",
+            "vkCreateBuffer": "params->pCreateInfo->size",
+            "vkCreateImage": "params->pCreateInfo->format",
+            "vkCreateShaderModule": "params->pCreateInfo->codeSize",
+            "vkCreatePipelineCache": "params->pCreateInfo->initialDataSize",
+            "vkCreateGraphicsPipelines": "params->createInfoCount",
+            "vkCreateComputePipelines": "params->createInfoCount",
+            "vkQueueSubmit": "params->submitCount",
+            "vkQueueSubmit2": "params->submitCount",
+            "vkQueueSubmit2KHR": "params->submitCount",
+            "vkQueuePresentKHR": "params->pPresentInfo->swapchainCount",
+            "vkWaitForFences": "params->timeout",
+            "vkWaitSemaphores": "params->timeout",
+            "vkWaitSemaphoresKHR": "params->timeout",
+            "vkQueueWaitIdle": "0",
+            "vkDeviceWaitIdle": "0",
+            "vkEndCommandBuffer": "0",
+            "vkBindImageMemory": "params->memoryOffset",
+            "vkBindBufferMemory": "params->memoryOffset",
+            "vkBindImageMemory2": "params->bindInfoCount",
+            "vkBindBufferMemory2": "params->bindInfoCount",
+            "vkBindImageMemory2KHR": "params->bindInfoCount",
+            "vkBindBufferMemory2KHR": "params->bindInfoCount",
+            "vkAcquireNextImageKHR": "params->timeout",
+            "vkAcquireNextImage2KHR": "params->pAcquireInfo->timeout",
+        }.get(self.name) if not conv and params_prefix == "params->" else None
+        nx_boot_trace = params_prefix == "params->" and self.name in {
+            "vkCreateSwapchainKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+            "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR", "vkQueuePresentKHR",
+            "vkCreateGraphicsPipelines", "vkCreateComputePipelines",
+            "vkWaitForPresentKHR", "vkWaitForPresent2KHR",
+        }
         needs_alloc = False
         deferred_op = None
 
@@ -786,6 +823,8 @@ class Function(Type):
             body += "    struct conversion_context *ctx = &local_ctx;\n"
         if nx_perf:
             body += f"    NX_VK_PERF_BEGIN({nx_perf});\n"
+        if nx_boot_trace:
+            body += f"    NX_VK_BOOT_BEGIN({self.name});\n"
         body += "\n"
 
         if not self.is_perf_critical():
@@ -827,12 +866,22 @@ class Function(Type):
         else:
             func_prefix = "{0}->p_".format(self.params[0].dispatch_table(params_prefix, conv))
 
+        if nx_gpu_detail:
+            body += f"    NX_GPU_BEGIN({self.name}, {nx_gpu_detail});\n"
+            if self.name == "vkCreateGraphicsPipelines":
+                body += "    NX_GPU_GRAPHICS_INFO(params->createInfoCount, params->pCreateInfos);\n"
+                body += "#ifdef __SWITCH2__\n    if (!wine_nx_vk_compile_native(nx_vk_native_graphics, params))\n#endif\n    {\n"
         # Call the host Vulkan function.
         if self.type == "void":
             body += "    {0}{1}({2});\n".format(func_prefix, self.name, params)
         else:
-            body += "    {0}result = {1}{2}({3});\n".format(params_prefix, func_prefix, self.name, params)
+            if nx_gpu_detail and self.name == "vkCreateGraphicsPipelines":
+                body += "        {0}result = {1}{2}({3});\n    }}\n".format(params_prefix, func_prefix, self.name, params)
+            else:
+                body += "    {0}result = {1}{2}({3});\n".format(params_prefix, func_prefix, self.name, params)
 
+        if nx_gpu_detail:
+            body += f"    NX_GPU_END({self.name}, params->result);\n"
         # Call any host_to_win conversion calls.
         for p in self.params:
             if p.needs_conversion(conv, self.unwrap, Direction.OUTPUT):
@@ -844,8 +893,12 @@ class Function(Type):
                 body += "    "
             body += "    free_conversion_context(ctx);\n"
 
+        if nx_perf == "NX_PERF_PIPELINE":
+            body += f"    NX_VK_PIPELINE_DETAILS({int(self.name == 'vkCreateComputePipelines')});\n"
         if nx_perf:
             body += f"    NX_VK_PERF_END({nx_perf});\n"
+        if nx_boot_trace:
+            body += f"    NX_VK_BOOT_END({self.name}, params->result);\n"
         # Finally return the result. Performance critical functions return void to allow tail calls.
         if not self.is_perf_critical():
             body += "    return STATUS_SUCCESS;\n"

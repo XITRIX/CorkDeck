@@ -776,7 +776,9 @@ D3DKMT_HANDLE d3dkmt_create_sync( int fd, D3DKMT_HANDLE *global ) { if (global) 
 D3DKMT_HANDLE d3dkmt_open_sync( D3DKMT_HANDLE global, HANDLE shared ) { return 0; }
 NTSTATUS d3dkmt_destroy_sync( D3DKMT_HANDLE local ) { return STATUS_PROCEDURE_NOT_FOUND; }
 
-#ifdef WINE_NX_MESA_SWITCH
+/* Device enumeration uses only core Vulkan 1.1. OunceVK exposes it too,
+ * independently of mesa-switch's external-memory export functions. */
+#if defined(WINE_NX_MESA_SWITCH) || (defined(__SWITCH2__) && defined(WINE_NX_VULKAN))
 struct vk_physdev_info
 {
     VkPhysicalDeviceProperties2 properties2;

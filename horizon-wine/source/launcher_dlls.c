@@ -187,6 +187,13 @@ static int worker( void *opaque )
             d->remote = fetched;
             d->have_remote = 1;
         }
+        else
+        {
+            char line[400];
+
+            snprintf( line, sizeof(line), "[DLLS] manifest request: %s", horizon_dlls_curl_last( &transports[0] ) );
+            wine_nx_runtime_trace( line );
+        }
         /* Offline, the card is still worth reading: what it has, and what it
          * had of the repository the last time it was reached. */
         replan( d, d->job == JOB_VERIFY );

@@ -20,3 +20,4 @@ struct wine_nx_fex_heap { uint64_t size, pointer, zero; };
 struct wine_nx_fex_protection { uint64_t address, enable; };
 
 #endif
+struct wine_nx_fex_boot_query { struct wine_nx_fex_query query; uint32_t step; };

@@ -51,6 +51,9 @@
 #include "horizon_private.h"
 
 #include <switch.h>
+#ifdef WINE_NX_KAIHEN_VM
+#include <kaihen.h>
+#endif
 
 #endif /* HORIZON_STANDALONE_SYNTAX */
 
@@ -60,6 +63,12 @@
 #include "horizon_msg_queue.h"
 #include "horizon_win_timers.h"
 #include "horizon_threads.h"
+#if defined(__SWITCH2__) && !defined(HORIZON_STANDALONE_SYNTAX)
+#include "../../../horizon-wine/source/game_trace.h"
+#include "../../../horizon-wine/source/wait_trace.h"
+#define NX_WAIT_TRACE 1
+__thread unsigned nx_wait_sleeps, nx_wait_skipped;
+#endif
 #include "horizon_registry.h"
 #include "horizon_read_redirect.h"
 #include "horizon_object_dirs.h"
@@ -387,7 +396,17 @@ void horizon_continue_context( const CONTEXT *context )
     ThreadExceptionDump dump = {0};
     unsigned int i;
 
-    if (horizon_uses_fex())
+    /* ARM64EC cooperative continuations target native code or the emulation
+     * dispatcher (signal_set_full_context put guest registers on the stack).
+     * Resume them directly on Switch 2, including RtlUnwindEx landing pads.
+     * A synthetic fault here can terminate a handled RPC exception. Actual
+     * interrupted JIT blocks use horizon_resume_exception instead. */
+    if (horizon_uses_fex()
+#ifdef __SWITCH2__
+        && !is_arm64ec() && context->Pc != (ULONG_PTR)pLdrInitializeThunk &&
+        context->Pc != (ULONG_PTR)pRtlUserThreadStart
+#endif
+       )
     {
         CONTEXT resume = *context;
         if (!(context->ContextFlags & (CONTEXT_ARM64_X18 & ~CONTEXT_ARM64)))
@@ -434,6 +453,7 @@ struct horizon_pipe
     size_t head;
     size_t tail;
     size_t used;
+    unsigned int messages, message_left;
     unsigned int read_waiters;  /* threads waiting in can_read, so only they are signaled */
     unsigned int write_waiters; /* threads waiting in can_write */
     unsigned int client_cores;  /* request pipes: the cores their client thread is pinned to */
@@ -446,6 +466,7 @@ struct horizon_pipe
 struct horizon_pipe_file
 {
     struct horizon_pipe *pipe;
+    struct horizon_pipe *outgoing; /* duplex only, pipe is the incoming channel */
     int write_end;
 };
 
@@ -3290,6 +3311,9 @@ struct horizon_sync_waiter
     const unsigned char *data;
     unsigned int data_size, count, status;
     int queued, notified, completed;
+#ifdef NX_WAIT_TRACE
+    struct nx_wait_edge edge;
+#endif
     pthread_cond_t cond;
     struct horizon_sync_link *links;
 };
@@ -3314,6 +3338,9 @@ struct horizon_server_object
     int type;
     unsigned int refs;
     struct horizon_sync_link *waiters;
+#ifdef __SWITCH2__
+    unsigned int event_creator, event_setter, event_resetter, event_sets, event_resets;
+#endif
     int manual_reset;
     int signaled;
     unsigned int count;
@@ -3345,10 +3372,13 @@ struct horizon_server_object
     unsigned int file_sharing;      /* FILE_SHARE_* it was opened with, when file_shared */
     int file_shared;                /* opened by create_file, whose sharing mode is known */
     int file_is_dir;
-    unsigned int pipe_flags;
+    unsigned int pipe_flags, pipe_maxinstances;
     unsigned int dir_enum_index;
     int dir_queried;                /* a directory query has run on this handle */
     char *dir_mask;
+#ifdef __SWITCH2__
+    DIR *dir_cursor;
+#endif
     int sock_nonblocking;
     int sock_bound;                 /* bind() succeeded; Windows fails a second bind */
     int sock_family;                /* what the program asked for: WS AF_INET, or AF_INET6 on IPv4 */
@@ -3455,6 +3485,7 @@ static void horizon_server_sleep_locked( long long timeout )
                         (u64)timeout * 100 );
     horizon_server_sleepers--;
 }
+static __thread struct horizon_server_connection *horizon_server_current;
 /* A thread parked at a quit safe point must not retain the object lock. */
 static void horizon_server_quit_check_locked( void )
 {
@@ -3462,9 +3493,13 @@ static void horizon_server_quit_check_locked( void )
     extern void wine_nx_quit_point( void ) __attribute__((weak));
 
     if (!&wine_nx_quit_requested || !wine_nx_quit_requested || !&wine_nx_quit_point) return;
+    /* Manual quit can unwind the caller's stack without returning here. */
+    struct horizon_server_connection *saved = horizon_server_current;
+    horizon_server_current = NULL;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     wine_nx_quit_point();
     pthread_mutex_lock( &horizon_server_objects_mutex );
+    horizon_server_current = saved;
 }
 
 static struct horizon_server_handle_entry *horizon_server_handles;
@@ -3480,7 +3515,6 @@ static struct horizon_server_handle_entry *horizon_server_handle_hash[HORIZON_SE
 static struct horizon_server_object *horizon_server_threads;
 static unsigned int horizon_server_running_threads;
 /* Each client connection is served by its own pthread. */
-static __thread struct horizon_server_connection *horizon_server_current;
 int horizon_fast_sync_enabled;
 static struct horizon_zombie_list horizon_server_zombies = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
 struct horizon_lifecycle_counters horizon_lifecycle;
@@ -3725,7 +3759,11 @@ static unsigned int section_anchors, section_failures;
  * alone cannot tell a fault handler that it hit an alias source. A bit a page
  * can, and the last unmaps say whether one had just gone away.
  */
+#ifdef __SWITCH2__
+#define HORIZON_ALIAS_PAGES (3u << 20)  /* 12 GiB heap region, at 4 KB a page */
+#else
 #define HORIZON_ALIAS_PAGES (1u << 20)  /* 4 GiB of heap, at 4 KB a page */
+#endif
 #define HORIZON_ALIAS_RECENT 64
 static unsigned char alias_source_bits[HORIZON_ALIAS_PAGES / 8];
 static const char *alias_source_base;
@@ -3740,9 +3778,16 @@ static struct
 
 static void alias_source_init(void)
 {
+#ifdef __SWITCH2__
+    /* libounce's allocator does not use newlib's fake_heap_start. */
+    u64 base;
+    if (R_SUCCEEDED( svcGetInfo( &base, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0 ) ))
+        alias_source_base = (const char *)(uintptr_t)base;
+#else
     extern char *fake_heap_start;
 
     alias_source_base = fake_heap_start;
+#endif
 }
 
 /* The page's bit index, or ~0 for an address outside the window: an anchor
@@ -3751,7 +3796,7 @@ static size_t alias_source_page( const void *addr )
 {
     size_t page;
 
-    if (!alias_source_base || (const char *)addr < alias_source_base) return ~(size_t)0;
+    if (!alias_source_base || (uintptr_t)addr < (uintptr_t)alias_source_base) return ~(size_t)0;
     page = ((uintptr_t)addr - (uintptr_t)alias_source_base) / 0x1000;
     return page < HORIZON_ALIAS_PAGES ? page : ~(size_t)0;
 }
@@ -3842,7 +3887,7 @@ static struct rb_tree mappings;
 void horizon_memory_account( char *buffer, size_t size )
 {
     unsigned long long backed = 0, lazy = 0, reserved = 0, sections = 0, low = 0;
-    unsigned int ranges = 0, backed_ranges = 0;
+    unsigned int ranges = 0, backed_ranges = 0, small_low = 0, small_high = 0;
     struct rb_entry *entry;
 
     buffer[0] = 0;
@@ -3857,6 +3902,12 @@ void horizon_memory_account( char *buffer, size_t size )
         {
             backed += mapping->size;
             backed_ranges++;
+            /* Permission splits share a backing. Count just its first range. */
+            if (!mapping->source_offset && mapping->backing->size <= 0x10000)
+            {
+                if ((uintptr_t)mapping->addr < 0x100000000ull) small_low++;
+                else small_high++;
+            }
             if ((uintptr_t)mapping->addr < 0x100000000ull) low += mapping->size;
         }
         else if (mapping->reservation && mapping->prot != PROT_NONE) lazy += mapping->size;
@@ -3864,16 +3915,23 @@ void horizon_memory_account( char *buffer, size_t size )
     }
     pthread_mutex_unlock( &mapping_mutex );
     snprintf( buffer, size, "[MEM-ACCOUNT] backed_mb=%llu backed_low4g_mb=%llu on_demand_mb=%llu reserved_mb=%llu"
-              " section_mb=%llu ranges=%u backed_ranges=%u", backed >> 20, low >> 20, lazy >> 20,
-              reserved >> 20, sections >> 20, ranges, backed_ranges );
+              " section_mb=%llu ranges=%u backed_ranges=%u small_low=%u small_high=%u", backed >> 20, low >> 20, lazy >> 20,
+              reserved >> 20, sections >> 20, ranges, backed_ranges, small_low, small_high );
 }
 
 extern unsigned int horizon_lazy_file_views, horizon_lazy_file_chunks;
 
 void horizon_memory_pool_stats( char *buffer, size_t size )
 {
-    pthread_mutex_lock( &mapping_mutex );
-    pthread_mutex_lock( &section_pages_mutex );
+    /* The log flusher must still run when a mapping operation is blocked. */
+    if (!size) return;
+    buffer[0] = 0;
+    if (pthread_mutex_trylock( &mapping_mutex )) return;
+    if (pthread_mutex_trylock( &section_pages_mutex ))
+    {
+        pthread_mutex_unlock( &mapping_mutex );
+        return;
+    }
     snprintf( buffer, size, "[MEMPOOL] arena_mb=%u arena_peak_mb=%u arena_reclaims=%llu pooled_allocs=%llu"
               " block_allocs=%llu shared_allocs=%llu backing_slots=%zu mapping_slots=%zu section_views=%llu"
               " anchors=%u anchor_mb=%llu section_failures=%u file_views_on_demand=%u file_chunks_read=%u",
@@ -3950,7 +4008,11 @@ ULONG_PTR horizon_get_system_affinity_mask(void)
     if (cached_affinity_mask) return cached_affinity_mask & wine_nx_application_core_mask;
 
     rc = svcGetInfo( &mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0 );
+#ifdef __SWITCH2__
+    mask &= 0x3f;
+#else
     mask &= 0xf;
+#endif
     if (R_FAILED(rc) || !mask)
     {
         WARN( "svcGetInfo(InfoType_CoreMask) failed %#x, falling back to applet cores.\n", rc );
@@ -3974,9 +4036,12 @@ unsigned int horizon_get_processor_count(void)
  * caches, dictionaries and thread counts from GlobalMemoryStatusEx. */
 void horizon_get_memory_info( unsigned long long *total, unsigned long long *used )
 {
+#ifndef __SWITCH2__
     extern char *fake_heap_start, *fake_heap_end;
-    unsigned long long heap_size, heap_free;
+    unsigned long long heap_size;
     struct mallinfo heap;
+#endif
+    unsigned long long heap_free;
     u64 value;
 
     *total = R_SUCCEEDED( svcGetInfo( &value, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0 ) ) ? value : 0;
@@ -3990,6 +4055,9 @@ void horizon_get_memory_info( unsigned long long *total, unsigned long long *use
      * runtime prints as heap_free_mb. Without this, GlobalMemoryStatusEx
      * reported 4 MB of AvailPageFile and Fallout New Vegas, which wants 512 MB,
      * quit with "Not enough memory to run application." */
+#ifdef __SWITCH2__
+    heap_free = heapGetFreeSize();
+#else
     heap = mallinfo();
     heap_size = fake_heap_end > fake_heap_start ? (unsigned long long)(fake_heap_end - fake_heap_start) : 0;
     heap_free = (unsigned long long)heap.fordblks +
@@ -3997,6 +4065,7 @@ void horizon_get_memory_info( unsigned long long *total, unsigned long long *use
     /* mallinfo's fields are narrower than the heap on a 32-bit address space,
      * so bound the result by the heap and by what Horizon reports. */
     if (heap_free > heap_size) heap_free = heap_size;
+#endif
     if (heap_free > *total) heap_free = *total;
     if (*total - heap_free < *used) *used = *total - heap_free;
 }
@@ -4018,6 +4087,7 @@ void horizon_pin_current_thread( ULONG_PTR requested_mask )
     extern int wine_nx_thread_distributed_hints( void ) __attribute__((weak));
     ULONG_PTR system_mask = horizon_get_system_affinity_mask();
     ULONG_PTR mask = requested_mask & system_mask;
+    int hints = !mask && wine_nx_thread_distributed_hints && wine_nx_thread_distributed_hints();
     struct horizon_pipe *pipe;
     LONG index = 0;
     int preferred;
@@ -4028,17 +4098,16 @@ void horizon_pin_current_thread( ULONG_PTR requested_mask )
         unsigned int count = horizon_get_processor_count();
 
         index = InterlockedIncrement( &next_core_index ) - 1;
-        mask = (system_mask & 8) ? system_mask : nth_core_mask( system_mask, index % count );
+        mask = (hints || (system_mask & 8)) ? system_mask : nth_core_mask( system_mask, index % count );
     }
 
     preferred = lowest_set_core( mask );
-    if (!(requested_mask & system_mask) && wine_nx_thread_distributed_hints &&
-        wine_nx_thread_distributed_hints())
+    if (hints)
     {
         /* Hints go round the application's own cores. Core 3 is shared with the
          * system and is where the background workers are sent, so a thread that
          * turns out busy does not start there; its mask still lets it run there. */
-        ULONG_PTR own = (mask & 7) ? (mask & 7) : mask;
+        ULONG_PTR own = (system_mask > 15 || !(mask & 7)) ? mask : (mask & 7);
 
         preferred = lowest_set_core( nth_core_mask( own, index % count_mask_bits( own ) ) );
     }
@@ -4262,19 +4331,12 @@ static void horizon_pipe_release( struct horizon_pipe *pipe )
     if (destroy) horizon_pipe_destroy( pipe );
 }
 
-static int horizon_pipe_close_r( struct _reent *r, void *fdptr )
+static void horizon_pipe_close_end( struct horizon_pipe *pipe, int writer )
 {
-    struct horizon_pipe_file *file = *(struct horizon_pipe_file **)fdptr;
-    struct horizon_pipe *pipe;
-
-    (void)r;
-    if (!file) return 0;
-
     struct horizon_server_connection *resume = NULL;
 
-    pipe = file->pipe;
     pthread_mutex_lock( &pipe->mutex );
-    if (file->write_end)
+    if (writer)
     {
         pipe->write_open = 0;
         /* The connection's server thread ends it when it sees the pipe closed. */
@@ -4287,9 +4349,20 @@ static int horizon_pipe_close_r( struct _reent *r, void *fdptr )
     pthread_mutex_unlock( &pipe->mutex );
     if (resume) horizon_server_resume( resume );
 
+    horizon_pipe_release( pipe );
+}
+
+static int horizon_pipe_close_r( struct _reent *r, void *fdptr )
+{
+    struct horizon_pipe_file *file = *(struct horizon_pipe_file **)fdptr;
+
+    (void)r;
+    if (!file) return 0;
+    /* Never acquire both channel mutexes together, even on simultaneous close. */
+    horizon_pipe_close_end( file->pipe, file->write_end );
+    if (file->outgoing) horizon_pipe_close_end( file->outgoing, 1 );
     free( file );
     *(struct horizon_pipe_file **)fdptr = NULL;
-    horizon_pipe_release( pipe );
     return 0;
 }
 
@@ -4324,6 +4397,74 @@ static void horizon_cond_wait_quit( pthread_cond_t *cond, pthread_mutex_t *mutex
     }
 }
 
+/* A synchronous message is committed under one channel lock, including
+ * its length. Neither a wrapped header nor concurrent writers can split it.
+ * The private Wine protocol and byte-mode pipes retain their own framing. */
+static ssize_t horizon_pipe_message_write( struct _reent *r, struct horizon_pipe *pipe,
+                                           const char *ptr, size_t len )
+{
+    uint32_t size = len;
+    if (len > HORIZON_PIPE_BUFFER_SIZE - sizeof(size))
+    {
+        horizon_set_reent_errno( r, EMSGSIZE );
+        return -1;
+    }
+    pthread_mutex_lock( &pipe->mutex );
+    while (pipe->read_open && HORIZON_PIPE_BUFFER_SIZE - pipe->used < len + sizeof(size))
+        horizon_cond_wait_quit( &pipe->can_write, &pipe->mutex );
+    if (!pipe->read_open)
+    {
+        pthread_mutex_unlock( &pipe->mutex );
+        horizon_set_reent_errno( r, EPIPE );
+        return -1;
+    }
+    for (unsigned int i = 0; i < sizeof(size); i++)
+    {
+        pipe->buffer[pipe->tail] = (unsigned char)(size >> (8*i));
+        pipe->tail = (pipe->tail + 1) % HORIZON_PIPE_BUFFER_SIZE;
+    }
+    size_t first = min( len, HORIZON_PIPE_BUFFER_SIZE - pipe->tail );
+    memcpy( pipe->buffer + pipe->tail, ptr, first );
+    memcpy( pipe->buffer, ptr + first, len - first );
+    pipe->tail = (pipe->tail + len) % HORIZON_PIPE_BUFFER_SIZE;
+    pipe->used += len + sizeof(size);
+    pthread_cond_signal( &pipe->can_read );
+    pthread_mutex_unlock( &pipe->mutex );
+    return len;
+}
+
+static ssize_t horizon_pipe_message_read( struct horizon_pipe *pipe, char *ptr, size_t len )
+{
+    pthread_mutex_lock( &pipe->mutex );
+    while (pipe->write_open && !pipe->used)
+        horizon_cond_wait_quit( &pipe->can_read, &pipe->mutex );
+    if (!pipe->used)
+    {
+        pthread_mutex_unlock( &pipe->mutex );
+        return 0;
+    }
+    if (!pipe->message_left)
+    {
+        for (unsigned int i = 0; i < sizeof(uint32_t); i++)
+        {
+            pipe->message_left |= (uint32_t)pipe->buffer[pipe->head] << (8*i);
+            pipe->head = (pipe->head + 1) % HORIZON_PIPE_BUFFER_SIZE;
+        }
+        pipe->used -= sizeof(uint32_t);
+    }
+    len = min( len, pipe->message_left );
+    size_t first = min( len, HORIZON_PIPE_BUFFER_SIZE - pipe->head );
+    memcpy( ptr, pipe->buffer + pipe->head, first );
+    memcpy( ptr + first, pipe->buffer, len - first );
+    pipe->head = (pipe->head + len) % HORIZON_PIPE_BUFFER_SIZE;
+    pipe->used -= len;
+    pipe->message_left -= len;
+    if (pipe->used) pthread_cond_signal( &pipe->can_read );
+    pthread_cond_broadcast( &pipe->can_write );
+    pthread_mutex_unlock( &pipe->mutex );
+    return len;
+}
+
 static ssize_t horizon_pipe_write_r( struct _reent *r, void *fdptr, const char *ptr, size_t len )
 {
     struct horizon_server_connection *resume;
@@ -4332,14 +4473,15 @@ static ssize_t horizon_pipe_write_r( struct _reent *r, void *fdptr, const char *
     unsigned int wake;
     size_t total = 0;
 
-    if (!file || !file->write_end)
+    if (!file || (!file->write_end && !file->outgoing))
     {
         horizon_set_reent_errno( r, EBADF );
         return -1;
     }
     if (!len) return 0;
 
-    pipe = file->pipe;
+    pipe = file->outgoing ? file->outgoing : file->pipe;
+    if (pipe->messages) return horizon_pipe_message_write( r, pipe, ptr, len );
     pthread_mutex_lock( &pipe->mutex );
     while (total < len)
     {
@@ -4399,11 +4541,15 @@ static ssize_t horizon_pipe_read_r( struct _reent *r, void *fdptr, char *ptr, si
     if (!len) return 0;
 
     pipe = file->pipe;
+    if (pipe->messages) return horizon_pipe_message_read( pipe, ptr, len );
     pthread_mutex_lock( &pipe->mutex );
     while (total < len)
     {
         size_t chunk;
 
+        /* Named byte streams return available bytes. Internal Wine request
+         * pipes still wait for the full protocol record. */
+        if (file->outgoing && total && !pipe->used) break;
         if (pipe->write_open && !pipe->used && wine_nx_wait_begin) wine_nx_wait_begin(pipe, 0, 2);
         while (pipe->write_open && !pipe->used)
         {
@@ -4467,28 +4613,8 @@ static int horizon_pipe_install_device(void)
     return horizon_pipe_device;
 }
 
-int horizon_pipe( int fd[2] )
+static void horizon_pipe_init_channel( struct horizon_pipe *pipe )
 {
-    struct horizon_pipe_file *read_file = NULL;
-    struct horizon_pipe_file *write_file = NULL;
-    struct horizon_pipe *pipe = NULL;
-    int dev;
-
-    fd[0] = -1;
-    fd[1] = -1;
-
-    if ((dev = horizon_pipe_install_device()) == -1) return -1;
-    if (!(pipe = calloc( 1, sizeof(*pipe) )) ||
-        !(read_file = calloc( 1, sizeof(*read_file) )) ||
-        !(write_file = calloc( 1, sizeof(*write_file) )))
-    {
-        free( write_file );
-        free( read_file );
-        free( pipe );
-        errno = ENOMEM;
-        return -1;
-    }
-
     pthread_mutex_init( &pipe->mutex, NULL );
     pthread_cond_init( &pipe->can_read, NULL );
     pthread_cond_init( &pipe->can_write, NULL );
@@ -4496,11 +4622,45 @@ int horizon_pipe( int fd[2] )
     pipe->refs = 2;
     pipe->read_open = 1;
     pipe->write_open = 1;
+}
 
+static int horizon_pipe_pair( int fd[2], int duplex, int messages )
+{
+    struct horizon_pipe_file *read_file = NULL;
+    struct horizon_pipe_file *write_file = NULL;
+    struct horizon_pipe *pipe = NULL, *reverse = NULL;
+    int dev;
+
+    fd[0] = -1;
+    fd[1] = -1;
+
+    if ((dev = horizon_pipe_install_device()) == -1) return -1;
+    if (!(pipe = calloc( 1, sizeof(*pipe) )) ||
+        (duplex && !(reverse = calloc( 1, sizeof(*reverse) ))) ||
+        !(read_file = calloc( 1, sizeof(*read_file) )) ||
+        !(write_file = calloc( 1, sizeof(*write_file) )))
+    {
+        free( write_file );
+        free( read_file );
+        free( reverse );
+        free( pipe );
+        errno = ENOMEM;
+        return -1;
+    }
+
+    horizon_pipe_init_channel( pipe );
+    pipe->messages = messages;
+    if (reverse)
+    {
+        horizon_pipe_init_channel( reverse );
+        reverse->messages = messages;
+    }
     read_file->pipe = pipe;
     read_file->write_end = 0;
-    write_file->pipe = pipe;
-    write_file->write_end = 1;
+    read_file->outgoing = reverse;
+    write_file->pipe = reverse ? reverse : pipe;
+    write_file->outgoing = reverse ? pipe : NULL;
+    write_file->write_end = !reverse;
 
     if ((fd[0] = __alloc_handle( dev )) == -1)
         goto fail;
@@ -4515,14 +4675,25 @@ int horizon_pipe( int fd[2] )
     return 0;
 
 fail:
-    if (fd[0] != -1) close( fd[0] );
-    else if (pipe) horizon_pipe_release( pipe );
-    if (fd[1] != -1) close( fd[1] );
-    else if (pipe) horizon_pipe_release( pipe );
+    for (int i = 0; i < 2; i++)
+    {
+        if (fd[i] != -1) close( fd[i] );
+        else
+        {
+            horizon_pipe_release( pipe );
+            if (reverse) horizon_pipe_release( reverse );
+        }
+        fd[i] = -1;
+    }
     free( write_file );
     free( read_file );
     errno = EMFILE;
     return -1;
+}
+
+int horizon_pipe( int fd[2] )
+{
+    return horizon_pipe_pair( fd, 0, 0 );
 }
 
 static void horizon_fd_queue_push( struct horizon_fd_queue *queue, int fd, unsigned int handle,
@@ -4898,6 +5069,21 @@ static int horizon_server_handle_unlock_file( struct horizon_server_connection *
 }
 
 /* Callers hold horizon_server_objects_mutex. */
+#ifdef __SWITCH2__
+/* Protected by the object lock, just like dir_enum_index. Retain a
+ * bounded number of streams so recursive searches leave room for file
+ * opens. A non-retained stream can resume by index as before. */
+static unsigned horizon_open_cursors;
+
+static void horizon_close_cursor( struct horizon_server_object *object )
+{
+    if (!object->dir_cursor) return;
+    closedir( object->dir_cursor );
+    object->dir_cursor = NULL;
+    --horizon_open_cursors;
+}
+#endif
+
 static void horizon_server_free_object( struct horizon_server_object *object )
 {
     if (!object) return;
@@ -4933,6 +5119,9 @@ static void horizon_server_free_object( struct horizon_server_object *object )
     if (object->reg_key) horizon_reg_release( &horizon_registry, object->reg_key );
     if (object->file_fd != -1) close( object->file_fd );
     if (object->file_peer_fd != -1) close( object->file_peer_fd );
+#ifdef __SWITCH2__
+    horizon_close_cursor( object );
+#endif
     free( object->file_name );
     free( object->dir_mask );
     free( object->name );
@@ -4953,6 +5142,17 @@ static void horizon_sync_release_thread( void *ptr )
     if (!--thread->refs) horizon_server_free_object( thread );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
 }
+
+#ifdef __SWITCH2__
+int horizon_release_worker_sync(void)
+{
+    if (!horizon_sync_thread) return 0;
+    /* On failure the key destructor still owns the reference. */
+    if (pthread_setspecific( horizon_sync_thread_key, NULL )) return -1;
+    horizon_sync_release_thread( horizon_sync_thread );
+    return 0;
+}
+#endif
 
 static void horizon_sync_init_thread_key(void)
 {
@@ -6469,6 +6669,64 @@ static struct horizon_server_object *horizon_server_find_handle_object_locked( u
     return object;
 }
 
+void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
+
+#ifdef __SWITCH2__
+/* Resolve only handles copied from a pending client select. Never wait for
+ * the server lock or retain its pointers while doing diagnostic I/O. */
+void horizon_describe_pending_wait( unsigned int tid, unsigned int code, const unsigned int *words )
+{
+    unsigned int limit, i;
+    if (code != HORIZON_REQ_SELECT) return;
+    if (words[0] == HORIZON_SELECT_SIGNAL_AND_WAIT) limit = 1;
+    else if (words[0] == HORIZON_SELECT_WAIT || words[0] == HORIZON_SELECT_WAIT_ALL) limit = 4;
+    else return;
+    for (i = 1; i <= limit && words[i]; ++i)
+    {
+        struct horizon_server_object *object;
+        unsigned int id, owner = 0, signaled;
+        const char *kind;
+        char line[240];
+        unsigned int creator = 0, setter = 0, resetter = 0, sets = 0, resets = 0;
+
+        if (pthread_mutex_trylock( &horizon_server_objects_mutex )) return;
+        object = horizon_server_find_handle_object_locked( words[i], 0 );
+        if (!object) { pthread_mutex_unlock( &horizon_server_objects_mutex ); continue; }
+        id = object->id;
+        signaled = object->signaled;
+        switch (object->type)
+        {
+        case HORIZON_SERVER_OBJECT_THREAD:
+            kind = "thread"; owner = object->thread.tid; signaled = object->thread.terminated; break;
+        case HORIZON_SERVER_OBJECT_MUTEX:
+            kind = "mutex"; owner = object->mutex.owner; signaled = !object->mutex.count; break;
+        case HORIZON_SERVER_OBJECT_EVENT:
+            kind = object->manual_reset ? "manual-event" : "auto-event";
+            creator = object->event_creator;
+            setter = object->event_setter;
+            resetter = object->event_resetter;
+            sets = object->event_sets;
+            resets = object->event_resets;
+            break;
+        case HORIZON_SERVER_OBJECT_SEMAPHORE: kind = "semaphore"; signaled = object->count != 0; break;
+        case HORIZON_SERVER_OBJECT_TIMER: kind = "timer"; break;
+        case HORIZON_SERVER_OBJECT_MSG_QUEUE: kind = "message-queue"; break;
+        default: kind = "other"; break;
+        }
+        pthread_mutex_unlock( &horizon_server_objects_mutex );
+        snprintf( line, sizeof(line), "[WAIT-OBJECT] tid=%u handle=%x id=%u kind=%s target_tid=%u signaled=%u",
+                  tid, words[i], id, kind, owner, signaled );
+        if (creator)
+        {
+            size_t used = strlen( line );
+            snprintf( line + used, sizeof(line) - used, " creator=%u sets=%u last_set_tid=%u resets=%u last_reset_tid=%u",
+                      creator, sets, setter, resets, resetter );
+        }
+        wine_nx_runtime_trace( line );
+    }
+}
+#endif
+
 static unsigned int horizon_server_compare_object_handles( unsigned int first, unsigned int second )
 {
     struct horizon_server_object *first_object;
@@ -6696,6 +6954,13 @@ static unsigned int horizon_server_signal_object_locked( unsigned int handle )
     switch (object->type)
     {
     case HORIZON_SERVER_OBJECT_EVENT:
+#ifdef __SWITCH2__
+        object->event_setter = horizon_server_current_tid();
+        object->event_sets++;
+#ifdef NX_WAIT_TRACE
+        nx_worker_signal(object->id,object->event_setter,armTicksToNs(armGetSystemTick()));
+#endif
+#endif
         if (!object->signaled)
         {
             object->signaled = 1;
@@ -8756,7 +9021,6 @@ static struct horizon_user_window *horizon_server_shallow_window_from_point_lock
     return NULL;
 }
 
-void wine_nx_runtime_trace( const char *msg );  /* weak, defined below */
 
 /* The runtime log names the window under the mouse whenever that changes: a
  * program that gets no hover or clicks usually has another window there. */
@@ -11557,6 +11821,11 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
             new_mask = NULL;
         }
 
+#ifdef __SWITCH2__
+        if (request->restart_scan) horizon_close_cursor( object );
+        if ((dir = object->dir_cursor)) raw_index = object->dir_enum_index;
+        else
+#endif
         if (!(dir = opendir( object->file_name ))) reply.header.error = horizon_server_errno_status( errno );
     }
 
@@ -11620,6 +11889,24 @@ static int horizon_server_handle_query_directory_file( struct horizon_server_con
         trace_index = object->dir_enum_index;
         if (object->dir_mask) snprintf( trace_mask, sizeof(trace_mask), "%s", object->dir_mask );
     }
+#ifdef __SWITCH2__
+    if (dir && object)
+    {
+        /* Only successful replies advance dir_enum_index. On an error,
+         * discard the stream so retry starts at the last committed name. */
+        if (reply.header.error && object->dir_cursor)
+        {
+            horizon_close_cursor( object );
+            dir = NULL;
+        }
+        else if (!reply.header.error && (object->dir_cursor || horizon_open_cursors < 12))
+        {
+            if (!object->dir_cursor) ++horizon_open_cursors;
+            object->dir_cursor = dir;
+            dir = NULL;
+        }
+    }
+#endif
     if (dir) closedir( dir );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     horizon_trace( "[HZDIR] query handle=%08x restart=%u mask=%s name=%s idx=%u err=%08x\n",
@@ -12973,6 +13260,19 @@ static struct horizon_server_object *horizon_server_find_named_pipe_locked(
     return connected;
 }
 
+/* Count distinct server endpoints, not duplicated handles. Only one
+ * additional instance is supported, so observing two objects suffices. */
+static int horizon_pipe_second_instance( struct horizon_server_object *first,
+                                         const unsigned char *name, unsigned int size )
+{
+    if (first->pipe_maxinstances != 2) return 0;
+    for (struct horizon_server_handle_entry *h = horizon_server_handles; h; h = h->next)
+        if (h->object != first && h->object->type == HORIZON_SERVER_OBJECT_NAMED_PIPE &&
+            (h->object->pipe_flags & HORIZON_NAMED_PIPE_SERVER_END) &&
+            horizon_named_pipe_name_equal( h->object, name, size )) return 0;
+    return 1;
+}
+
 static int horizon_server_handle_create_named_pipe( struct horizon_server_connection *connection,
                                                     const unsigned char *message,
                                                     const unsigned char *data, unsigned int data_size )
@@ -12982,6 +13282,9 @@ static int horizon_server_handle_create_named_pipe( struct horizon_server_connec
     struct horizon_server_handle_entry *entry = NULL;
     struct horizon_object_name name;
     unsigned int access;
+    int duplex = request->sharing == (FILE_SHARE_READ | FILE_SHARE_WRITE);
+    int messages = request->flags == (HORIZON_NAMED_PIPE_MESSAGE_STREAM_WRITE |
+                                      HORIZON_NAMED_PIPE_MESSAGE_STREAM_READ);
     int fd[2] = {-1, -1};
 
     memset( &reply, 0, sizeof(reply) );
@@ -12989,32 +13292,31 @@ static int horizon_server_handle_create_named_pipe( struct horizon_server_connec
     access = horizon_file_map_access( request->access );
     if (!reply.header.error && (!name.name_len || (name.name_len & 1) || !request->access ||
         !request->maxinstances || !request->sharing || (request->sharing & ~3u) ||
-        request->sharing == 3 ||
         (request->disposition != FILE_OPEN && request->disposition != FILE_CREATE &&
          request->disposition != FILE_OPEN_IF)))
         reply.header.error = HORIZON_STATUS_INVALID_PARAMETER;
-    if (!reply.header.error &&
-        (request->maxinstances != 1 ||
-         request->flags & (HORIZON_NAMED_PIPE_MESSAGE_STREAM_WRITE |
-                           HORIZON_NAMED_PIPE_MESSAGE_STREAM_READ |
-                           HORIZON_NAMED_PIPE_NONBLOCKING_MODE)))
+    if (!reply.header.error && (request->maxinstances > (duplex ? 2 : 1) ||
+        (request->flags && !(duplex && messages))))
         reply.header.error = HORIZON_STATUS_NOT_SUPPORTED;
     if (!reply.header.error && !(request->options & (0x10u | 0x20u)))
         reply.header.error = HORIZON_STATUS_NOT_SUPPORTED;
-    if (!reply.header.error && request->sharing == FILE_SHARE_WRITE && !(access & FILE_READ_DATA))
+    if (!reply.header.error && (request->sharing & FILE_SHARE_WRITE) && !(access & FILE_READ_DATA))
         reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
-    if (!reply.header.error && request->sharing == FILE_SHARE_READ && !(access & FILE_WRITE_DATA))
+    if (!reply.header.error && (request->sharing & FILE_SHARE_READ) && !(access & FILE_WRITE_DATA))
         reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
-    if (!reply.header.error && horizon_pipe( fd ) == -1)
+    if (!reply.header.error && horizon_pipe_pair( fd, duplex, messages ) == -1)
         reply.header.error = horizon_server_errno_status( errno );
 
     if (!reply.header.error)
     {
         pthread_mutex_lock( &horizon_server_objects_mutex );
-        if (horizon_server_find_named_pipe_locked( name.name, name.name_len ))
-            reply.header.error = request->disposition == FILE_CREATE ? HORIZON_STATUS_ACCESS_DENIED :
-                                 HORIZON_STATUS_INSTANCE_NOT_AVAILABLE;
-        else if (request->disposition == FILE_OPEN)
+        struct horizon_server_object *existing = horizon_server_find_named_pipe_locked( name.name, name.name_len );
+        if (existing && (request->disposition == FILE_CREATE || existing->file_sharing != request->sharing ||
+            (existing->pipe_flags & ~HORIZON_NAMED_PIPE_SERVER_END) != request->flags))
+            reply.header.error = HORIZON_STATUS_ACCESS_DENIED;
+        else if (existing && !horizon_pipe_second_instance( existing, name.name, name.name_len ))
+            reply.header.error = HORIZON_STATUS_INSTANCE_NOT_AVAILABLE;
+        else if (!existing && request->disposition == FILE_OPEN)
             reply.header.error = HORIZON_STATUS_OBJECT_NAME_NOT_FOUND;
         else if (!(entry = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_NAMED_PIPE )))
             reply.header.error = HORIZON_STATUS_NO_MEMORY;
@@ -13043,12 +13345,27 @@ static int horizon_server_handle_create_named_pipe( struct horizon_server_connec
             entry->object->file_sharing = request->sharing;
             entry->object->pipe_flags = request->flags | HORIZON_NAMED_PIPE_SERVER_END;
             reply.handle = entry->handle;
-            reply.created = 1;
+            entry->object->pipe_maxinstances = existing ? existing->pipe_maxinstances : request->maxinstances;
+            reply.created = !existing;
         }
         pthread_mutex_unlock( &horizon_server_objects_mutex );
     }
     if (fd[0] != -1) close( fd[0] );
     if (fd[1] != -1) close( fd[1] );
+#ifdef __SWITCH2__
+    if (request->sharing == (FILE_SHARE_READ | FILE_SHARE_WRITE))
+    {
+        static unsigned int count;
+        if (__atomic_add_fetch(&count,1,__ATOMIC_RELAXED)<=16)
+        {
+            char line[200];
+            snprintf(line,sizeof(line),"[PIPE] duplex flags=%x options=%x instances=%u in=%u out=%u status=%08x handle=%x",
+                     request->flags,request->options,request->maxinstances,request->insize,request->outsize,
+                     reply.header.error,reply.handle);
+            wine_nx_runtime_trace(line);
+        }
+    }
+#endif
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
 
@@ -13067,8 +13384,8 @@ static int horizon_server_handle_set_named_pipe_info( struct horizon_server_conn
     else if (request->flags & ~(HORIZON_NAMED_PIPE_MESSAGE_STREAM_READ |
                                 HORIZON_NAMED_PIPE_NONBLOCKING_MODE))
         reply.error = HORIZON_STATUS_INVALID_PARAMETER;
-    else if (request->flags) reply.error = HORIZON_STATUS_NOT_SUPPORTED;
-    else entry->object->pipe_flags &= HORIZON_NAMED_PIPE_SERVER_END;
+    else if (request->flags != (entry->object->pipe_flags & HORIZON_NAMED_PIPE_MESSAGE_STREAM_READ))
+        reply.error = HORIZON_STATUS_NOT_SUPPORTED;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
 }
@@ -14243,18 +14560,32 @@ int horizon_futex_wait( const int *addr, int value, long long timeout_ns )
     extern void wine_nx_wait_end(void) __attribute__((weak));
     extern volatile int wine_nx_quit_requested __attribute__((weak));
     extern void wine_nx_quit_point( void ) __attribute__((weak));
-    /* Nothing interrupts svcWaitForAddress, and a thread asked to end has to
-     * notice: wait without an end in slices, and look between them. */
+    /* A Wine critical section can wait 60 seconds. Check for shutdown
+     * between slices without restarting the caller's timeout. */
     const long long slice = 250000000LL;
+    long long remaining = timeout_ns;
+#ifdef __SWITCH2__
+    const unsigned long long start = timeout_ns > slice ? armGetSystemTick() : 0;
+#endif
     Result rc;
     if (wine_nx_wait_begin) wine_nx_wait_begin(addr, value, 1);
 
     for (;;)
     {
         if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
-        rc = svcWaitForAddress( (void *)addr, ArbitrationType_WaitIfEqual, value,
-                                timeout_ns < 0 ? slice : timeout_ns );
-        if (timeout_ns >= 0 || !(R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == KernelError_TimedOut)) break;
+        long long duration = remaining < 0 ? slice : remaining;
+#ifdef __SWITCH2__
+        if (duration > slice) duration = slice;
+#endif
+        rc = svcWaitForAddress( (void *)addr, ArbitrationType_WaitIfEqual, value, duration );
+        if (R_MODULE(rc) != Module_Kernel || R_DESCRIPTION(rc) != KernelError_TimedOut) break;
+        if (remaining < 0) continue;
+        if (remaining <= duration) break;
+#ifdef __SWITCH2__
+        unsigned long long elapsed = armTicksToNs( armGetSystemTick() - start );
+        if (elapsed >= (unsigned long long)timeout_ns) break;
+        remaining = timeout_ns - elapsed;
+#endif
     }
     if (wine_nx_wait_end) wine_nx_wait_end();
     if (R_SUCCEEDED(rc)) return 0;
@@ -14266,7 +14597,12 @@ int horizon_futex_wait( const int *addr, int value, long long timeout_ns )
 
 void horizon_futex_wake( const int *addr, int count )
 {
-    svcSignalToAddress( (void *)addr, SignalType_Signal, 0, count );
+    Result rc = svcSignalToAddress( (void *)addr, SignalType_Signal, 0, count );
+#ifdef NX_WAIT_TRACE
+    if (R_FAILED(rc)) nx_alert_failure(rc);
+#else
+    (void)rc;
+#endif
 }
 
 /* Monotonic time since boot in 100 ns units (KUSER_SHARED_DATA InterruptTime). */
@@ -14698,6 +15034,9 @@ struct horizon_image_view
     unsigned int pid;
     unsigned long long base;
     struct horizon_server_object *mapping;
+    char *path;
+    dev_t device;
+    ino_t inode;
 };
 
 static struct horizon_image_view *horizon_image_views;
@@ -14720,25 +15059,54 @@ static void horizon_server_remove_image_view_locked( unsigned int pid, unsigned 
     {
         if (view->pid != pid || view->base != base) continue;
         *ptr = view->next;
-        if (!--view->mapping->refs) horizon_server_free_object( view->mapping );
+        free( view->path );
+        if (view->mapping && !--view->mapping->refs) horizon_server_free_object( view->mapping );
         free( view );
         return;
     }
 }
 
-static int horizon_server_same_image_file_locked( const struct horizon_server_object *first,
-                                                  const struct horizon_server_object *second )
+/* kaiHEN copies private PE images into independent memory. Keeping a
+ * mapping reference for identity alone pins an SD file and its read cache
+ * for each DLL. Preserve live objects for shared or named sections and
+ * fall back to the original ownership model on allocation failure. */
+static void horizon_image_retain_identity( struct horizon_image_view *view, struct horizon_server_object *object )
 {
-    struct stat first_stat, second_stat;
+#ifdef WINE_NX_KAIHEN_VM
+    if (horizon_uses_kaihen_guest_vm() && !object->mapping_shared_file && !object->name_len &&
+        object->file_fd != -1 && object->file_name && *object->file_name &&
+        (view->path = strdup( object->file_name )))
+    {
+        struct stat st;
+        if (!fstat( object->file_fd, &st ))
+        {
+            view->device = st.st_dev;
+            view->inode = st.st_ino;
+        }
+        return;
+    }
+#endif
+    view->mapping = object;
+    object->refs++;
+}
 
-    if (first == second) return 1;
-    if (first->file_fd == -1 || second->file_fd == -1) return 0;
-    if (!fstat( first->file_fd, &first_stat ) && !fstat( second->file_fd, &second_stat ) &&
-        first_stat.st_ino && first_stat.st_dev == second_stat.st_dev &&
-        first_stat.st_ino == second_stat.st_ino)
-        return 1;
-    return first->file_name && second->file_name &&
-           horizon_unix_path_equal( first->file_name, second->file_name );
+static int horizon_server_same_image_file_locked( const struct horizon_image_view *first,
+                                                  const struct horizon_image_view *second )
+{
+    const struct horizon_server_object *a = first->mapping, *b = second->mapping;
+    const char *path_a = a ? a->file_name : first->path;
+    const char *path_b = b ? b->file_name : second->path;
+    struct stat sa, sb;
+
+    if (first == second || (a && a == b)) return 1;
+    if ((a && a->file_fd == -1) || (b && b->file_fd == -1)) return 0;
+    sa.st_dev = first->device;
+    sa.st_ino = first->inode;
+    sb.st_dev = second->device;
+    sb.st_ino = second->inode;
+    if ((!a || !fstat( a->file_fd, &sa )) && (!b || !fstat( b->file_fd, &sb )) &&
+        sa.st_ino && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) return 1;
+    return path_a && path_b && horizon_unix_path_equal( path_a, path_b );
 }
 
 static int horizon_server_handle_map_image_view( struct horizon_server_connection *connection,
@@ -14760,8 +15128,7 @@ static int horizon_server_handle_map_image_view( struct horizon_server_connectio
         horizon_server_remove_image_view_locked( connection->pid, request->base );
         view->pid = connection->pid;
         view->base = request->base;
-        view->mapping = entry->object;
-        view->mapping->refs++;
+        horizon_image_retain_identity( view, entry->object );
         view->next = horizon_image_views;
         horizon_image_views = view;
         entry->object->mapping_image.map_addr = request->base;
@@ -14786,7 +15153,7 @@ static int horizon_server_handle_is_same_mapping( struct horizon_server_connecti
     pthread_mutex_lock( &horizon_server_objects_mutex );
     first = horizon_server_find_image_view_locked( connection->pid, request->base1 );
     second = horizon_server_find_image_view_locked( connection->pid, request->base2 );
-    if (first && second) same = horizon_server_same_image_file_locked( first->mapping, second->mapping );
+    if (first && second) same = horizon_server_same_image_file_locked( first, second );
     if (same)
         status = HORIZON_STATUS_SUCCESS;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
@@ -14942,6 +15309,9 @@ static int horizon_server_handle_create_event( struct horizon_server_connection 
         {
             if (reply.header.error == HORIZON_STATUS_SUCCESS)
             {
+#ifdef __SWITCH2__
+                entry->object->event_creator = connection->tid;
+#endif
                 entry->object->manual_reset = !!request->manual_reset;
                 entry->object->signaled = !!request->initial_state;
             }
@@ -14974,6 +15344,13 @@ static int horizon_server_handle_event_op( struct horizon_server_connection *con
             object->signaled = 0;
             break;
         case HORIZON_SET_EVENT:
+#ifdef __SWITCH2__
+            object->event_setter = connection->tid;
+            object->event_sets++;
+#ifdef NX_WAIT_TRACE
+            nx_worker_signal(object->id,object->event_setter,armTicksToNs(armGetSystemTick()));
+#endif
+#endif
             /* Waiters need waking only when it becomes signaled. */
             if (!object->signaled)
             {
@@ -14982,6 +15359,10 @@ static int horizon_server_handle_event_op( struct horizon_server_connection *con
             }
             break;
         case HORIZON_RESET_EVENT:
+#ifdef __SWITCH2__
+            object->event_resetter = connection->tid;
+            object->event_resets++;
+#endif
             object->signaled = 0;
             break;
         default:
@@ -15717,6 +16098,27 @@ static int horizon_sync_queue_locked( struct horizon_sync_waiter *waiter )
         object->refs++;
         waiter->count++;
     }
+#ifdef NX_WAIT_TRACE
+    if (count == 1 && (nx_game_owner || (nx_last_tid && nx_last_tid==waiter->connection->tid)))
+    {
+        struct horizon_server_object *o = waiter->links[0].object;
+        waiter->edge = (struct nx_wait_edge){ .start = armTicksToNs(armGetSystemTick()),
+            .handle = handles[0], .id = o->id, .kind = "other",
+            .rip = nx_game_owner ? __atomic_load_n(&nx_game.rip, __ATOMIC_RELAXED) : nx_last_guest };
+        switch (o->type)
+        {
+        case HORIZON_SERVER_OBJECT_THREAD: waiter->edge.kind="thread"; waiter->edge.owner=o->thread.tid; break;
+        case HORIZON_SERVER_OBJECT_MUTEX: waiter->edge.kind="mutex"; waiter->edge.owner=o->mutex.owner; break;
+        case HORIZON_SERVER_OBJECT_EVENT:
+            waiter->edge.kind=o->manual_reset ? "manual-event" : "auto-event";
+            waiter->edge.creator=o->event_creator;
+            break;
+        case HORIZON_SERVER_OBJECT_SEMAPHORE: waiter->edge.kind="semaphore"; break;
+        case HORIZON_SERVER_OBJECT_TIMER: waiter->edge.kind="timer"; break;
+        default: break;
+        }
+    }
+#endif
     waiter->next = horizon_sync_waiters;
     waiter->prev = &horizon_sync_waiters;
     if (waiter->next) waiter->next->prev = &waiter->next;
@@ -15755,6 +16157,15 @@ static void horizon_sync_notify_object_locked( struct horizon_server_object *obj
         waiter->status = horizon_server_select_status( waiter->request, waiter->data, waiter->data_size );
         horizon_server_current = previous;
         if (waiter->status == HORIZON_STATUS_TIMEOUT) continue;
+#ifdef NX_WAIT_TRACE
+        if (waiter->edge.start)
+        {
+            waiter->edge.notifier = previous ? previous->tid : 0;
+            waiter->edge.signal = armTicksToNs(armGetSystemTick());
+            if (waiter->edge.notifier && nx_last_tid == waiter->edge.notifier)
+                waiter->edge.signal_rip = nx_last_guest;
+        }
+#endif
         waiter->completed = 1;
         horizon_sync_notify_locked( waiter );
     } while ((link = link->next) != object->waiters);
@@ -15800,6 +16211,9 @@ static void horizon_sync_sleep_locked( struct horizon_sync_waiter *waiter, long 
     if (!timeout) return;
     waiter->notified = 0;
     condvarWaitTimeout( &waiter->cond.cond, &horizon_server_objects_mutex.normal, (u64)timeout * 100 );
+#if defined(__SWITCH2__) && defined(NX_WAIT_TRACE)
+    nx_wait_sleeps++;
+#endif
 }
 
 static int horizon_server_handle_polls_locked( unsigned int handle )
@@ -16042,8 +16456,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
     {
         unsigned char call[HORIZON_APC_CALL_SIZE];
         struct context_data contexts[2];
-    } suspend_reply = {0};
-    const struct context_data *suspend_contexts = NULL;
+    } suspend_reply;
+    const unsigned char *suspend_contexts = NULL;
     unsigned int suspend_context_count = 0, suspend_reply_size = 0;
 #endif
 
@@ -16061,9 +16475,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
 
         if (!(size % sizeof(struct context_data)) && size / sizeof(struct context_data) <= 2)
         {
-            suspend_contexts = (const struct context_data *)(data + offset);
+            suspend_contexts = data + offset;
             suspend_context_count = size / sizeof(struct context_data);
-            memcpy( suspend_reply.contexts, suspend_contexts, size );
         }
     }
 #endif
@@ -16086,6 +16499,15 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
 
             if (!thread->thread_context_valid)
             {
+                /* Almost all waits finish without suspension. Avoid clearing
+                 * and copying both contexts under the global object lock. */
+                if (!suspend_reply_size)
+                {
+                    memset( &suspend_reply, 0, sizeof(suspend_reply) );
+                    if (suspend_context_count)
+                        memcpy( suspend_reply.contexts, suspend_contexts,
+                                suspend_context_count * sizeof(struct context_data) );
+                }
                 thread->thread_contexts = suspend_reply.contexts;
                 thread->thread_context_count = suspend_context_count;
                 thread->thread_context_valid = 1;
@@ -16094,7 +16516,8 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             while (thread->thread.suspend && !thread->thread.terminated)
             {
                 horizon_server_sleep_locked( HORIZON_SERVER_WAIT_SLICE );
-                horizon_server_quit_check_locked();
+                /* Do not unwind a direct waiter with its stack still published. */
+                if (!connection->direct_reply) horizon_server_quit_check_locked();
             }
             thread->thread_contexts = NULL;
             thread->thread_context_valid = 0;
@@ -16102,7 +16525,7 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
             if (suspend_context_count)
             {
                 suspend_reply_size = HORIZON_APC_CALL_SIZE +
-                                     suspend_context_count * sizeof(*suspend_contexts);
+                                     suspend_context_count * sizeof(struct context_data);
                 if (thread->thread.terminated || (!request->size && !request->timeout))
                 {
                     reply.header.error = thread->thread.terminated ? HORIZON_STATUS_ACCESS_DENIED :
@@ -16188,14 +16611,31 @@ static int horizon_server_handle_select( struct horizon_server_connection *conne
         {
             extern volatile int wine_nx_quit_requested __attribute__((weak));
 
-            if (&wine_nx_quit_requested && wine_nx_quit_requested && waiter.queued)
+            /* A quit arriving after this test must wait for the next slice.
+             * Never park or unwind while a stack waiter is still linked. */
+            if (&wine_nx_quit_requested && wine_nx_quit_requested)
             {
-                horizon_sync_unqueue_locked( &waiter );
-                queued = -1;
+                if (waiter.queued)
+                {
+                    horizon_sync_unqueue_locked( &waiter );
+                    queued = -1;
+                }
+                horizon_server_quit_check_locked();
             }
         }
-        horizon_server_quit_check_locked();
     }
+#ifdef NX_WAIT_TRACE
+    if (waiter.queued && waiter.edge.start)
+    {
+        struct horizon_server_object *o = waiter.links[0].object;
+        waiter.edge.end = armTicksToNs(armGetSystemTick());
+        waiter.edge.status = reply.header.error;
+        waiter.edge.setter = o->event_setter;
+        waiter.edge.sets = o->event_sets;
+        if (nx_game_owner) nx_wait_submit(&waiter.edge);
+        else nx_worker_wait(connection->tid,&waiter.edge);
+    }
+#endif
     horizon_sync_unqueue_locked( &waiter );
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     reply.signaled = 1;
@@ -16343,6 +16783,56 @@ static void horizon_server_resume( struct horizon_server_connection *connection 
         svcSleepThread( 10000000 );
     }
 }
+
+static void horizon_finish_connection( struct horizon_server_connection *connection )
+{
+    /* The client closed its request pipe last in exit_thread: every Windows
+     * frame is gone. Close our ends before signaling so a joiner observes
+     * released pipes, then queue this pthread to be joined by another one. */
+    if (connection->request_fd != -1) close( connection->request_fd );
+    if (connection->reply_fd != -1) close( connection->reply_fd );
+    if (connection->wait_fd != -1) close( connection->wait_fd );
+    pthread_mutex_lock( &horizon_server_objects_mutex );
+    if (connection->thread)
+    {
+        horizon_server_end_thread_locked( connection );
+        __atomic_sub_fetch( &horizon_lifecycle.connections, 1, __ATOMIC_RELAXED );
+    }
+    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    free( connection );
+}
+
+#ifdef __SWITCH2__
+/* A parked connection has no server reader. Take ownership under the same
+ * lock as horizon_server_idle, then close outside both the pipe and libc fd
+ * locks. The ordinary close path still wakes active readers and handles
+ * pending requests. Only the exiting client owns the request writer. */
+unsigned int wine_nx_inline_closes;
+int horizon_close_worker_request( int fd )
+{
+    struct horizon_pipe *pipe = horizon_pipe_from_fd( fd );
+    struct horizon_server_connection *connection = NULL, *previous;
+
+    if (pipe)
+    {
+        pthread_mutex_lock( &pipe->mutex );
+        if (pipe->parked && pipe->write_open && !pipe->used)
+        {
+            connection = pipe->parked;
+            pipe->parked = NULL;
+        }
+        pthread_mutex_unlock( &pipe->mutex );
+    }
+    close( fd );
+    if (!connection) return 0;
+    previous = horizon_server_current;
+    horizon_server_current = connection;
+    horizon_finish_connection( connection );
+    horizon_server_current = previous;
+    __atomic_add_fetch( &wine_nx_inline_closes, 1, __ATOMIC_RELAXED );
+    return 1;
+}
+#endif
 
 static void *horizon_server_thread( void *param )
 {
@@ -16972,21 +17462,8 @@ static void *horizon_server_thread( void *param )
     }
 
 done:
-    /* The client closed its request pipe last in exit_thread: every Windows
-     * frame is gone. Close our ends before signaling so a joiner observes
-     * released pipes, then queue this pthread to be joined by another one. */
-    if (connection->request_fd != -1) close( connection->request_fd );
-    if (connection->reply_fd != -1) close( connection->reply_fd );
-    if (connection->wait_fd != -1) close( connection->wait_fd );
-    pthread_mutex_lock( &horizon_server_objects_mutex );
-    if (connection->thread)
-    {
-        horizon_server_end_thread_locked( connection );
-        __atomic_sub_fetch( &horizon_lifecycle.connections, 1, __ATOMIC_RELAXED );
-    }
-    pthread_mutex_unlock( &horizon_server_objects_mutex );
+    horizon_finish_connection( connection );
     horizon_server_current = NULL;
-    free( connection );
     if (wine_nx_thread_unregister) wine_nx_thread_unregister();
     horizon_zombie_reap( &horizon_server_zombies );
     if ((zombie = malloc( sizeof(*zombie) )))
@@ -17203,6 +17680,10 @@ extern int wine_nx_swap_fault( uint64_t address, uint32_t esr ) __attribute__((w
 static BOOL horizon_swap_fault( unsigned long long address, unsigned int esr );
 #endif
 
+#ifdef __SWITCH2__
+unsigned int wine_nx_fault_count, wine_nx_fault_esr;
+unsigned long long wine_nx_fault_pc;
+#endif
 void __libnx_exception_handler( ThreadExceptionDump *ctx )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -17210,6 +17691,14 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
     NTSTATUS status;
     char buf[512];
 
+#ifdef __SWITCH2__
+    /* Record before consulting Wine locks or writing to the SD card. */
+    __atomic_store_n( &wine_nx_fault_pc, ctx->pc.x, __ATOMIC_RELAXED );
+    __atomic_store_n( &wine_nx_fault_esr, ctx->esr, __ATOMIC_RELAXED );
+    __atomic_add_fetch( &wine_nx_fault_count, 1, __ATOMIC_RELEASE );
+    extern void nx_crash_exception( uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, unsigned int ) __attribute__((weak));
+    if (nx_crash_exception) nx_crash_exception( ctx->pc.x, ctx->lr.x, ctx->fp.x, ctx->sp.x, ctx->far.x, ctx->esr );
+#endif
 #if defined(__aarch64__)
 #ifdef WINE_NX_SWAP_POC
     if (((const unsigned int *)ctx)[3] == 0xfec0 && horizon_swap_fault( ctx->far.x, ctx->esr ))
@@ -17274,6 +17763,20 @@ void __libnx_exception_handler( ThreadExceptionDump *ctx )
 
         switch (exception_class)
         {
+#ifdef __SWITCH2__
+        case 0: /* FEX uses UDF for cooperative suspension on kaiHEN. */
+        {
+            MemoryInfo info;
+            u32 page;
+            rec.ExceptionCode = STATUS_ILLEGAL_INSTRUCTION;
+            if (is_arm64ec() && !(ctx->pc.x & 3) &&
+                R_SUCCEEDED( svcQueryMemory( &info, &page, ctx->pc.x ) ) &&
+                (info.perm & (Perm_R | Perm_X)) == (Perm_R | Perm_X) &&
+                *(const volatile uint32_t *)(uintptr_t)ctx->pc.x == 0xcafe)
+                horizon_suspend_pending = 1;
+            break;
+        }
+#endif
         case 0x24:
         case 0x25:
             if ((esr & 0x3f) == 0x21) rec.ExceptionCode = STATUS_DATATYPE_MISALIGNMENT;
@@ -17846,10 +18349,73 @@ static void remove_reservation( VirtmemReservation *reservation )
 }
 
 /* Wine-visible memory uses AliasCode mappings so RW pages can later become RX. */
+static BOOL direct_guest_mappings_available(void)
+{
+    return envIsSyscallHinted(0x73) && envIsSyscallHinted(0x77) && envIsSyscallHinted(0x78) &&
+           envGetOwnProcessHandle() != INVALID_HANDLE;
+}
+
+#ifdef __SWITCH2__
+unsigned int wine_nx_health_maps, wine_nx_health_unmaps;
+unsigned long long wine_nx_guest_map_ns;
+#endif
+#ifdef WINE_NX_KAIHEN_VM
+static BOOL kaihen_guest_vm;
+
+/* Run at launcher startup, before Wine takes ownership of its address space.
+ * An RO override alone does not tell us if this kaiHEN build can map images. */
+static BOOL probe_kaihen_guest_vm(void)
+{
+    void *addr = (void *)0x7ffe0000; /* Windows user shared data */
+    const KaihenJitImageRange range = { 0, 0x1000, Perm_Rw, 0 };
+    VirtmemReservation *reservation;
+    Result rc, unmap_rc = 0;
+    void *source;
+
+    if (!envIsSyscallHinted(0x02) || !(source = memalign( 0x1000, 0x1000 ))) return FALSE;
+    if (!(reservation = reserve_fixed_range( addr, range.size )))
+    {
+        free( source );
+        return FALSE;
+    }
+    memset( source, 0, range.size );
+    armDCacheFlush( source, range.size );
+    rc = kaihenMapJitImage( addr, source, range.size, &range, 1 );
+    if (R_SUCCEEDED(rc))
+    {
+        rc = svcSetMemoryPermission( addr, range.size, Perm_None );
+        unmap_rc = kaihenUnmapJitImage( addr, source, range.size );
+    }
+    remove_reservation( reservation );
+    if (R_SUCCEEDED(unmap_rc)) free( source );
+    horizon_trace( "[HMAP] kaiHEN guest VM probe rc=%#x unmap rc=%#x", rc, unmap_rc );
+    return R_SUCCEEDED(rc) && R_SUCCEEDED(unmap_rc);
+}
+#endif
+
+BOOL horizon_guest_mappings_available(void)
+{
+    if (direct_guest_mappings_available()) return TRUE;
+#ifdef WINE_NX_KAIHEN_VM
+    kaihen_guest_vm = probe_kaihen_guest_vm();
+    return kaihen_guest_vm;
+#else
+    return FALSE;
+#endif
+}
+
+BOOL horizon_uses_kaihen_guest_vm(void)
+{
+#ifdef WINE_NX_KAIHEN_VM
+    return kaihen_guest_vm;
+#else
+    return FALSE;
+#endif
+}
+
 static int check_code_memory_syscalls(void)
 {
-    if (!envIsSyscallHinted(0x73) || !envIsSyscallHinted(0x77) ||
-        !envIsSyscallHinted(0x78) || envGetOwnProcessHandle() == INVALID_HANDLE)
+    if (!direct_guest_mappings_available())
     {
         errno = ENOSYS;
         return -1;
@@ -17909,6 +18475,44 @@ static int map_code_memory_range( void *addr, void *source, size_t size, int pro
     int effective_prot = get_effective_horizon_prot( prot );
     Result rc;
 
+#ifdef WINE_NX_KAIHEN_VM
+    if (kaihen_guest_vm)
+    {
+        const u32 perm = get_horizon_perm( effective_prot );
+        /* Starting data pages as RW creates a mutable alias. The process can
+         * then change data permissions on a subrange without moving the image. */
+        const KaihenJitImageRange range = { 0, size, perm == Perm_Rx ? Perm_Rx : Perm_Rw, 0 };
+
+        unsigned long long begin = armGetSystemTick();
+        armDCacheFlush( source, size );
+        rc = kaihenMapJitImage( addr, source, size, &range, 1 );
+        __atomic_add_fetch(&wine_nx_guest_map_ns, armTicksToNs(armGetSystemTick()-begin), __ATOMIC_RELAXED);
+        if (R_FAILED(rc))
+        {
+            horizon_trace( "[HMAP] kaiHEN map %p size=%#zx prot=%#x failed rc=%#x active=%u", addr, size, prot, rc,
+                           __atomic_load_n( &wine_nx_health_maps, __ATOMIC_RELAXED ) -
+                           __atomic_load_n( &wine_nx_health_unmaps, __ATOMIC_RELAXED ) );
+            errno = map_errno;
+            return -1;
+        }
+        __atomic_add_fetch( &wine_nx_health_maps, 1, __ATOMIC_RELAXED );
+        note_alias_source( source, addr, size, TRUE );
+        if (perm == Perm_Rx) armICacheInvalidate( addr, size );
+        else if (perm != Perm_Rw && R_FAILED( rc = svcSetMemoryPermission( addr, size, perm ) ))
+        {
+            horizon_trace( "[HMAP] kaiHEN initial protection %p size=%#zx prot=%#x failed rc=%#x", addr, size, prot, rc );
+            if (R_SUCCEEDED(kaihenUnmapJitImage( addr, source, size )))
+            {
+                __atomic_add_fetch( &wine_nx_health_unmaps, 1, __ATOMIC_RELAXED );
+                note_alias_source( source, addr, size, FALSE );
+            }
+            errno = EACCES;
+            return -1;
+        }
+        return 0;
+    }
+#endif
+
     if (check_code_memory_syscalls()) return -1;
 
     if (effective_prot & PROT_EXEC) armDCacheFlush( source, size );
@@ -17954,6 +18558,23 @@ static int releasing_everything;
 static int unmap_code_memory_range( void *addr, void *source, size_t size )
 {
     Result rc;
+
+#ifdef WINE_NX_KAIHEN_VM
+    if (kaihen_guest_vm)
+    {
+        rc = kaihenUnmapJitImage( addr, source, size );
+        if (R_FAILED(rc))
+        {
+            if (!releasing_everything)
+                horizon_trace( "[HMAP] kaiHEN unmap %p size=%#zx failed rc=%#x", addr, size, rc );
+            errno = EINVAL;
+            return -1;
+        }
+        __atomic_add_fetch( &wine_nx_health_unmaps, 1, __ATOMIC_RELAXED );
+        note_alias_source( source, addr, size, FALSE );
+        return 0;
+    }
+#endif
 
     if (check_code_memory_syscalls()) return -1;
 
@@ -18543,7 +19164,10 @@ static struct horizon_backing *create_backing_locked( size_t size, int prot, int
     static unsigned int object_failures, page_failures;
     struct horizon_backing *backing;
 
-    if (check_code_memory_syscalls()) return NULL;
+#ifdef WINE_NX_KAIHEN_VM
+    if (!kaihen_guest_vm)
+#endif
+        if (check_code_memory_syscalls()) return NULL;
 
     if (!(backing = horizon_object_alloc( &backing_pool )))
     {
@@ -19031,6 +19655,16 @@ void horizon_release_code_mappings( unsigned int *released, unsigned int *failed
         struct horizon_mapping *mapping = RB_ENTRY_VALUE( entry, struct horizon_mapping, entry );
         void *source;
 
+#ifdef WINE_NX_KAIHEN_VM
+        if (mapping->backing && kaihen_guest_vm)
+        {
+            struct horizon_backing *backing = mapping->backing;
+            if (mapping->source_offset) continue;
+            if (unmap_code_memory_range( backing->code_addr, backing->heap_addr, backing->size )) (*failed)++;
+            else (*released)++;
+            continue;
+        }
+#endif
 #ifdef WINE_NX_SWAP_POC
         if (mapping->swap_unmapped == 1) continue;
 #endif
@@ -19064,7 +19698,11 @@ int horizon_protect_fex_page( void *base, BOOL enable )
     else if ((mapping = split_backing_mapping_metadata( mapping, base, 0x1000 )))
     {
         rc = svcSetMemoryPermission( base, 0x1000, get_horizon_perm( prot ) );
-        if (R_FAILED(rc) && !enable && (mapping->prot & PROT_EXEC))
+        if (R_FAILED(rc) && !enable && (mapping->prot & PROT_EXEC)
+#ifdef WINE_NX_KAIHEN_VM
+            && !kaihen_guest_vm
+#endif
+           )
             rc = svcSetProcessMemoryPermission( envGetOwnProcessHandle(), (u64)base, 0x1000, Perm_Rw );
         if (R_SUCCEEDED(rc))
         {
@@ -19086,6 +19724,30 @@ static int protect_code_mapping( struct horizon_mapping *mapping, int prot )
     int new_prot = get_effective_horizon_prot( prot );
     void *source = (char *)mapping->backing->heap_addr + mapping->source_offset;
     BOOL remap = (old_prot & PROT_WRITE) && !(new_prot & PROT_WRITE);
+
+#ifdef WINE_NX_KAIHEN_VM
+    if (kaihen_guest_vm)
+    {
+        if (get_horizon_perm( old_prot ) == get_horizon_perm( new_prot ) ||
+            (!((old_prot | new_prot) & PROT_EXEC) &&
+             R_SUCCEEDED(svcSetMemoryPermission( mapping->addr, mapping->size, get_horizon_perm( new_prot ) ))))
+        {
+            mapping->prot = new_prot;
+            return 0;
+        }
+        /* libkaihen releases an image as a unit. Remap only if this change
+         * covers the whole image so neighboring pages stay accessible. */
+        if (mapping->source_offset || mapping->size != mapping->backing->size)
+        {
+            horizon_trace( "[HMAP] kaiHEN cannot remap subrange %p size=%#zx prot=%#x of %p size=%#zx",
+                           mapping->addr, mapping->size, prot, mapping->backing->code_addr, mapping->backing->size );
+            errno = ENOTSUP;
+            return -1;
+        }
+        /* The existing remap path preserves the old permissions on failure. */
+        remap = TRUE;
+    }
+#endif
 
     if ((old_prot & PROT_WRITE) && (new_prot & PROT_WRITE))
     {
@@ -19794,6 +20456,31 @@ static int unmap_range_locked( void *addr, size_t size )
     if (swap_unlock_locked( addr, size )) return -1;
 #endif
 
+#ifdef WINE_NX_KAIHEN_VM
+    if (kaihen_guest_vm)
+    {
+        char *cursor = start;
+
+        /* Test both edges before releasing anything. Each image may span
+         * several logical mappings after non-executable protection changes. */
+        while ((mapping = find_overlap_mapping( cursor, end - cursor )))
+        {
+            struct horizon_backing *backing = mapping->backing;
+            char *image = backing ? backing->code_addr : NULL;
+
+            if (backing && (image < start || image + backing->size > end))
+            {
+                horizon_trace( "[HMAP] kaiHEN cannot partially unmap image %p size=%#zx (requested %p size=%#zx)",
+                               image, backing->size, addr, size );
+                errno = ENOTSUP;
+                return -1;
+            }
+            cursor = (char *)mapping->addr + mapping->size;
+            if (cursor >= end) break;
+        }
+    }
+#endif
+
     while ((mapping = find_overlap_mapping( start, end - start )))
     {
         char *mapping_start = mapping->addr;
@@ -19815,6 +20502,22 @@ static int unmap_range_locked( void *addr, size_t size )
         {
             if (split_reservation_mapping( mapping, unmap_start, unmap_size )) return -1;
         }
+#ifdef WINE_NX_KAIHEN_VM
+        else if (kaihen_guest_vm)
+        {
+            struct horizon_backing *backing = mapping->backing;
+            void *image = backing->code_addr;
+            size_t image_size = backing->size;
+
+            if (unmap_code_memory_range( image, backing->heap_addr, image_size )) return -1;
+            while ((mapping = find_overlap_mapping( image, image_size )))
+            {
+                list_remove_mapping( mapping );
+                release_backing( backing );
+                free_mapping( mapping );
+            }
+        }
+#endif
         else if (split_backing_mapping( mapping, unmap_start, unmap_size )) return -1;
 #ifdef WINE_NX_SWAP_POC
         swap_index_update( &swap_index, (uintptr_t)unmap_start, unmap_size, 0 );
@@ -19823,6 +20526,47 @@ static int unmap_range_locked( void *addr, size_t size )
     }
 
     return 0;
+}
+
+#ifdef WINE_NX_KAIHEN_VM
+/* Small Wine heaps may trim both ends of a run. Keep independent release
+ * units while slots are plentiful. Above the watermark, leave 2048 of
+ * kaiHEN's 3584 slots for further heap growth, modules and code arenas.
+ * Sample once per request so crossing the watermark cannot split a run
+ * using two different policies. Never merge existing live mappings. */
+static BOOL kaihen_heap_pressure(void)
+{
+    unsigned released = __atomic_load_n( &wine_nx_health_unmaps, __ATOMIC_RELAXED );
+    unsigned mapped = __atomic_load_n( &wine_nx_health_maps, __ATOMIC_RELAXED );
+    return mapped >= released && mapped - released >= 1536;
+}
+
+static BOOL kaihen_split_data( size_t size, int prot, BOOL first, BOOL private_data, uintptr_t base, BOOL group )
+{
+    if (!kaihen_guest_vm || (prot & PROT_EXEC) || size <= HORIZON_COMMIT_CHUNK) return FALSE;
+    /* Some heaps trim both ends of a multi-unit allocation. Keep these
+     * units individually releasable. Never replace a live neighbour. */
+    if (!group && private_data && size <= 0x200000 &&
+        base >= 0x80000000ULL && base <= 0x100000000ULL - size) return TRUE;
+    if (group && private_data && prot == (PROT_READ | PROT_WRITE))
+    {
+        if (base >= 0x80000000ULL &&
+            base < 0x100000000ULL && size <= 0x100000000ULL - base &&
+            !((base | size) & (HORIZON_COMMIT_CHUNK - 1))) return FALSE;
+        return first;
+    }
+    return first || size <= 4 * HORIZON_COMMIT_CHUNK;
+}
+#endif
+
+static BOOL chunk_anonymous_mapping( size_t size, int prot )
+{
+#ifdef WINE_NX_KAIHEN_VM
+    if (kaihen_split_data( size, prot, TRUE, TRUE, 0, FALSE )) return TRUE;
+#else
+    (void)prot;
+#endif
+    return size > HORIZON_POOL_ARENA;
 }
 
 static int map_anonymous_backings( void *addr, size_t size, int prot, int flags, int map_errno )
@@ -19836,9 +20580,19 @@ static int map_anonymous_backings( void *addr, size_t size, int prot, int flags,
     if (horizon_swap_enabled() && (flags & MAP_PRIVATE) && !(prot & PROT_EXEC))
         max_chunk = HORIZON_POOL_ARENA;
 #endif
+#ifdef WINE_NX_KAIHEN_VM
+    BOOL group = kaihen_guest_vm && kaihen_heap_pressure();
+#endif
     while (cursor < end)
     {
         size_t chunk = min( (size_t)(end - cursor), max_chunk );
+#ifdef WINE_NX_KAIHEN_VM
+        if (kaihen_split_data( size, prot, cursor == addr, flags & MAP_PRIVATE, (uintptr_t)addr, group ))
+        {
+            size_t boundary = HORIZON_COMMIT_CHUNK - ((uintptr_t)cursor & (HORIZON_COMMIT_CHUNK - 1));
+            chunk = min( chunk, boundary );
+        }
+#endif
 
         while (map_backing_at( cursor, chunk, prot, -1, 0, flags, map_errno ))
         {
@@ -19864,6 +20618,9 @@ static int map_anonymous_backings( void *addr, size_t size, int prot, int flags,
 
 static int protect_range_locked( void *addr, size_t size, int prot )
 {
+#ifdef WINE_NX_KAIHEN_VM
+    BOOL group = kaihen_guest_vm && kaihen_heap_pressure();
+#endif
     char *start = addr;
     char *end = start + size;
     struct horizon_mapping *mapping;
@@ -19932,6 +20689,46 @@ static int protect_range_locked( void *addr, size_t size, int prot )
 
                 if (chunk_start < mapping_start) chunk_start = mapping_start;
                 if (chunk_end > mapping_end || chunk_end < protect_end) chunk_end = mapping_end;
+#ifdef WINE_NX_KAIHEN_VM
+                /* Large binned heaps commit small runs in large reservations.
+                 * Each backing uses one of 3584 kaiHEN images. Extend only
+                 * forward within this reservation. The unused tail stays
+                 * inaccessible until the guest commits it. Leave ordinary
+                 * heaps, file views and executable mappings at their original
+                 * boundaries so they can be released independently. */
+                if (group && !mapping->file &&
+                    (uintptr_t)mapping_start >= 0x100000000ULL && mapping->size >= 0x1000000 &&
+                    prot == (PROT_READ | PROT_WRITE) && chunk_end - chunk_start <= 0x200000)
+                {
+                    size_t span = min( (size_t)(mapping_end - chunk_start), (size_t)0x200000 );
+                    chunk_end = chunk_start + span;
+                }
+                /* Round transitions also grow heaps below 4 GiB a page at
+                 * a time. Back four adjacent units together only when all
+                 * four are still part of this one anonymous reservation.
+                 * Keep larger explicit commits and ordinary Wine heaps on
+                 * their existing release boundaries. */
+                else if (group && !mapping->file &&
+                         prot == (PROT_READ | PROT_WRITE) &&
+                         (uintptr_t)chunk_start >= 0x80000000ULL &&
+                         (uintptr_t)chunk_start <= 0x100000000ULL - 4 * HORIZON_COMMIT_CHUNK &&
+                         !((uintptr_t)chunk_start & (HORIZON_COMMIT_CHUNK - 1)) &&
+                         chunk_end - chunk_start == HORIZON_COMMIT_CHUNK &&
+                         (size_t)(mapping_end - chunk_start) >= 4 * HORIZON_COMMIT_CHUNK)
+                {
+                    static unsigned int low_groups;
+                    chunk_end = chunk_start + 4 * HORIZON_COMMIT_CHUNK;
+                    if (!(low_groups++ % 128))
+                        horizon_trace( "[HMAP] low heap groups=%u start=%p", low_groups, chunk_start );
+                }
+                else if (!mapping->file && kaihen_split_data( chunk_end - chunk_start, prot, start == addr, TRUE, (uintptr_t)chunk_start, group ))
+                {
+                    chunk_end = (char *)(((uintptr_t)start & ~(uintptr_t)(HORIZON_COMMIT_CHUNK - 1)) +
+                                        HORIZON_COMMIT_CHUNK);
+                    protect_end = min( protect_end, chunk_end );
+                    protect_size = protect_end - start;
+                }
+#endif
 #ifdef WINE_NX_SWAP_POC
                 if (mapping->swap_managed && !mapping->swap_excluded && !(prot & PROT_EXEC) &&
                     (size_t)(chunk_end - chunk_start) > HORIZON_POOL_ARENA)
@@ -20458,7 +21255,7 @@ static void *horizon_mmap_fixed( void *start, size_t size, int prot, int flags, 
     else
     {
         stage = "map backing";
-        if (anonymous && size > HORIZON_POOL_ARENA)
+        if (anonymous && chunk_anonymous_mapping( size, prot ))
         {
             stage = "map backing chunks";
             if (map_anonymous_backings( start, size, prot, flags, EINVAL )) start = MAP_FAILED;
@@ -20557,7 +21354,7 @@ static void *horizon_mmap_tryfixed( void *start, size_t size, int prot, int flag
         if (add_lazy_mapping_locked( start, size, prot )) ret = MAP_FAILED;
         virtmemUnlock();
     }
-    else if (anonymous && size > HORIZON_POOL_ARENA)
+    else if (anonymous && chunk_anonymous_mapping( size, prot ))
     {
         if (!(transition = reserve_fixed_range( start, size )) ||
             map_anonymous_backings( start, size, prot, flags, EEXIST ))
@@ -20602,7 +21399,7 @@ static void *horizon_mmap_alloc( size_t size, int prot, int flags, int fd, off_t
     {
         ret = add_lazy_mapping_locked( addr, size, prot );
     }
-    else if (anonymous && size > HORIZON_POOL_ARENA)
+    else if (anonymous && chunk_anonymous_mapping( size, prot ))
     {
         transition = reserve_fixed_range_locked( addr, size );
         ret = transition ? 0 : -1;

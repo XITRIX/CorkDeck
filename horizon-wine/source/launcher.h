@@ -38,6 +38,7 @@ struct wine_nx_launcher_options
     unsigned int (*install_forwarder)( const char **step );
     unsigned int (*install_game_forwarder)( const struct wine_nx_forwarder *request, const char **step );
     const char *launch_error;
+    const char *guest_memory_error;
     /* The global settings on entry, as the user left them on return. The
      * runtime keeps them; the launcher only says what they became. */
     int verbose;

@@ -15,7 +15,7 @@
 
 #include "config.h"
 
-#if defined(__SWITCH__) && defined(WINE_NX_MESA_SWITCH)
+#if defined(__SWITCH__) && defined(WINE_NX_VULKAN)
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -50,6 +50,7 @@ extern VkResult wine_nx_vkCreateViSurfaceNN( VkInstance instance, const struct n
                                              const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface )
     __asm__("vkCreateViSurfaceNN");
 
+#ifdef WINE_NX_MESA_SWITCH
 extern VkResult nvk_switch_allocate_shared_memory(
     VkDevice device, const VkMemoryAllocateInfo *allocate_info,
     const VkAllocationCallbacks *allocator, uint32_t nvmap_id,
@@ -77,6 +78,7 @@ void wine_nx_vk_release_memory_reference( void *reference )
 {
     nvk_switch_release_memory_reference( reference );
 }
+#endif
 
 static void nx_log( const char *format, ... )
 {
@@ -130,10 +132,14 @@ static void nx_map_instance_extensions( struct vulkan_instance_extensions *exten
 
 static void nx_map_device_extensions( struct vulkan_device_extensions *extensions )
 {
+#ifdef WINE_NX_MESA_SWITCH
     if (extensions->has_VK_EXT_external_memory_host)
         extensions->has_VK_KHR_external_memory_win32 = 1;
     if (extensions->has_VK_KHR_external_memory_win32)
         extensions->has_VK_EXT_external_memory_host = 1;
+#else
+    extensions->has_VK_KHR_external_memory_win32 = 0;
+#endif
 }
 
 static const struct vulkan_driver_funcs nx_vulkan_driver_funcs =
@@ -158,4 +164,4 @@ UINT wine_nx_drv_VulkanInit( UINT version, void *vulkan_handle, const struct vul
     return STATUS_SUCCESS;
 }
 
-#endif /* __SWITCH__ && WINE_NX_MESA_SWITCH */
+#endif /* __SWITCH__ && WINE_NX_VULKAN */

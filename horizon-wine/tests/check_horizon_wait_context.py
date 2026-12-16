@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Source-extracted ordinary-wait regression: no invented guest registers."""
 from pathlib import Path
-import os, subprocess, tempfile
+import os, subprocess, sys, tempfile
 root=Path(__file__).resolve().parents[2]
 def function(path,signature):
  text=(root/path).read_text(); start=text.index(signature); end=text.index('{',start)+1; depth=1
@@ -22,7 +22,11 @@ fixture=r'''
 #include "winternl.h"
 #include "wine/server_protocol.h"
 /* Platform headers use the host context layout. Test pure-C control flow. */
+#ifdef __aarch64__
+#define Rip Pc
+#else
 #define __aarch64__
+#endif
 #define __SWITCH__
 static struct { void *teb; } data={(void *)1};
 static struct { USHORT Machine; } main_image_info={IMAGE_FILE_MACHINE_I386};
@@ -80,5 +84,5 @@ int main(void) {
 '''
 with tempfile.TemporaryDirectory(prefix='horizon-wait-context-') as folder:
  path=Path(folder);(path/'test.c').write_text(fixture+code+tests)
- subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-g','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-fsanitize=address,undefined','-no-pie','-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(path/'test.c'),'-o',str(path/'test')],check=True)
+ subprocess.run([os.environ.get('WINE_NX_HOST_CC','/usr/bin/clang'),'-std=gnu11','-g','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers','-fsanitize=address,undefined',*([] if sys.platform == 'darwin' else ['-no-pie']),'-D__WINESRC__','-D_WIN64','-I'+str(root/'include'),str(path/'test.c'),'-o',str(path/'test')],check=True)
  subprocess.run([str(path/'test')],check=True)

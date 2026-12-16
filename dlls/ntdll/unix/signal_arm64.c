@@ -65,6 +65,13 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
             context->Pc >= 0x8000000000ULL)
             return STATUS_INVALID_ADDRESS;
         if (!peb->EcCodeBitMap) return STATUS_INVALID_PARAMETER;
+#ifdef __SWITCH2__
+        {
+            extern void nx_crash_wine_continue( uintptr_t, uintptr_t, unsigned int ) __attribute__((weak));
+            if (nx_crash_wine_continue && context->Pc != (ULONG_PTR)pRtlUserThreadStart)
+                nx_crash_wine_continue( context->Pc, context->Sp, context->ContextFlags );
+        }
+#endif
         if (!is_ec_code( context->Pc ))
         {
             CONTEXT *guest;
@@ -596,6 +603,9 @@ unsigned int wine_nx_syscalls;
 /* Calls per system call id (table << 12 | function), for the runtime's [PROGRESS] line. */
 unsigned int wine_nx_syscall_counts[0x2000];
 static __thread unsigned int wine_nx_syscall_sample;
+#ifdef __SWITCH2__
+__thread unsigned int wine_nx_loader_calls;
+#endif
 void *wine_nx_arm64ec_dispatch_ret;
 
 ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
@@ -640,6 +650,18 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
 
     arg_bytes = table->ArgumentTable ? table->ArgumentTable[func_idx] : 0;
 
+#ifdef __SWITCH2__
+    unsigned int loader_call = wine_nx_loader_calls;
+    if (loader_call)
+    {
+        char line[192];
+        wine_nx_loader_calls--;
+        snprintf(line,sizeof(line),"[LDRCALL] begin=%u id=%x handler=%p sp=%p a0=%#lx a1=%#lx a2=%#lx",
+                 loader_call,syscall_id,(void *)handler,(void *)stack_args,
+                 (unsigned long)x0,(unsigned long)x1,(unsigned long)x2);
+        wine_nx_runtime_trace(line);
+    }
+#endif
     if (trace_syscall)
     {
         char buf[128];
@@ -696,6 +718,15 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
         wine_nx_runtime_trace( buf );
     }
 
+#ifdef __SWITCH2__
+    if (loader_call)
+    {
+        char line[96];
+        snprintf(line,sizeof(line),"[LDRCALL] end=%u id=%x status=%08x",
+                 loader_call,syscall_id,(unsigned)result);
+        wine_nx_runtime_trace(line);
+    }
+#endif
     return result;
 }
 
@@ -822,6 +853,26 @@ NTSTATUS __wine_unix_call_dispatcher_impl( unixlib_handle_t handle, unsigned int
 {
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
     if (!table) return STATUS_INVALID_PARAMETER;
+#ifdef __SWITCH2__
+    extern void wine_nx_post_pipeline( const char *, unsigned long long, unsigned long long, unsigned int, unsigned long long ) __attribute__((weak));
+    if (wine_nx_post_pipeline)
+    {
+        NTSTATUS status;
+        extern const unixlib_entry_t wine_nx_winevulkan_unix_funcs[] __attribute__((weak));
+        extern int wine_nx_fex_active __attribute__((weak));
+        extern unsigned int nx_crash_vk_enter(unsigned int, uintptr_t) __attribute__((weak));
+        extern void nx_crash_vk_leave(unsigned int, unsigned int, uintptr_t) __attribute__((weak));
+        unsigned int trace = 0;
+        if (table == wine_nx_winevulkan_unix_funcs && &wine_nx_fex_active && wine_nx_fex_active &&
+            nx_crash_vk_enter && nx_crash_vk_leave)
+            trace = nx_crash_vk_enter(index, (uintptr_t)table[index]);
+        wine_nx_post_pipeline( "unix-enter", (ULONG_PTR)table[index], index, 0, (ULONG_PTR)args );
+        status = table[index]( args );
+        if (trace) nx_crash_vk_leave(trace, status, (uintptr_t)table[index]);
+        wine_nx_post_pipeline( "unix-return", (ULONG_PTR)table[index], index, status, (ULONG_PTR)args );
+        return status;
+    }
+#endif
     return table[index]( args );
 }
 

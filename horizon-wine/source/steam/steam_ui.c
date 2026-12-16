@@ -595,6 +595,35 @@ int steam_ui_resume(uint32_t app_id){return provider&&app_id&&steam_provider_ins
 int steam_ui_busy(uint32_t app_id){return provider&&steam_provider_busy(provider,app_id);}
 int steam_ui_forget_install(uint32_t app_id){return !provider||steam_provider_forget_install(provider,app_id);}
 void steam_ui_note_install(uint32_t app_id){if(provider)steam_provider_note_install(provider,app_id);}
+int steam_ui_repair_libraries(struct ui *ui,uint32_t app,unsigned mask)
+{
+    struct steam_download_view view={0};
+    struct ui_input input;
+    int cancel=0;
+    if(!provider || !steam_provider_repair(provider,app,mask))return 0;
+    char text[192];
+    extern void wine_nx_runtime_trace(const char *);
+    ui_start_screen(ui);
+    while(steam_provider_repair_status(provider,&view,cancel)) {
+        if(!ui_begin_frame(ui)) { cancel=1; SDL_Delay(16); continue; }
+        while(ui_poll(ui,&input)) if(input.button==UI_B)cancel=1;
+        ui_background(ui);
+        ui_header_back(ui,"Game dependencies","Steam");
+        ui_text(ui,ui->normal,84,210,cancel?"Cancelling...":
+                view.total?"Restoring missing game libraries":"Checking the installed Steam version",ui->value);
+        snprintf(text,sizeof(text),"%.2f / %.2f MiB",(double)view.downloaded/1048576,(double)view.total/1048576);
+        if(view.total) ui_text(ui,ui->normal,84,276,text,ui->value);
+        const struct ui_hint hints[]={{UI_B,"Cancel download"}};
+        ui_footer(ui,hints,1);
+        ui_present(ui);
+        SDL_Delay(16);
+    }
+    snprintf(text,sizeof(text),"[STEAM] Library repair app=%u mask=%x state=%d error=%u bytes=%llu total=%llu",
+             app,mask,view.state,view.error,(unsigned long long)view.network_bytes,(unsigned long long)view.total);
+    wine_nx_runtime_trace(text);
+    ui_start_screen(ui);
+    return cancel ? -1 : view.state==STEAM_DOWNLOAD_COMPLETE;
+}
 int steam_ui_online(void)
 {
     struct steam_status_view v;

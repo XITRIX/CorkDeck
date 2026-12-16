@@ -188,6 +188,13 @@ static void test_truncate(void)
     assert( !sd_cache_read_file( &test_reent, &reader, &byte, 1 ) );
 }
 
+static void test_diagnostic_write(void)
+{
+    assert( !sd_cache_open( &test_reent, &writer, "sdmc:/switch/wine/logs/crash-stacks.log", O_RDWR | O_CREAT, 0 ) );
+    assert( sd_cache_write_file( &test_reent, &writer, "X", 1 ) == 1 );
+    assert( data[0] == 'X' );
+}
+
 static void test_held_write(void)
 {
     assert( !sd_cache_open( &test_reent, &writer, "sdmc:/cache.bin", O_RDWR | O_CREAT, 0 ) );
@@ -266,7 +273,7 @@ int main( int argc, char **argv )
     static const struct { const char *name; void (*run)(void); } tests[] = {
         { "open-writer", test_open_writer }, { "open-failure", test_open_failure },
         { "tracking-failure", test_tracking_failure }, { "truncate", test_truncate },
-        { "held-write", test_held_write }, { "shared-write", test_shared_write },
+        { "diagnostic", test_diagnostic_write }, { "held-write", test_held_write }, { "shared-write", test_shared_write },
         { "append", test_append }, { "tiny-reads", test_tiny_reads },
     };
     unsigned int i;

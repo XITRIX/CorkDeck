@@ -118,11 +118,11 @@ static void *wine_nx_input_thread( void *arg )
  * closed, and it has to be joined: libnx has no pthread_detach, and a thread
  * that was never joined keeps the heap pages of its stack, which the loader
  * cannot give back. */
-void wine_nx_input_thread_stop(void)
+int wine_nx_input_thread_stop(void)
 {
     int i;
 
-    if (!__atomic_load_n( &wine_nx_input_thread_started, __ATOMIC_ACQUIRE )) return;
+    if (!__atomic_load_n( &wine_nx_input_thread_started, __ATOMIC_ACQUIRE )) return 1;
     __atomic_store_n( &wine_nx_input_thread_quit, 1, __ATOMIC_RELEASE );
     /* Bounded: a thread stuck in the display driver must not stop the program
      * from closing, and its stack is then reported as still lent out. */
@@ -131,11 +131,12 @@ void wine_nx_input_thread_stop(void)
     if (!__atomic_load_n( &wine_nx_input_thread_ended, __ATOMIC_ACQUIRE ))
     {
         nxdrv_trace( "[NXINPUT] polling did not stop; its stack stays lent out", 0, 0, 0, 0 );
-        return;
+        return 0;
     }
     pthread_join( wine_nx_input_thread_id, NULL );
     __atomic_store_n( &wine_nx_input_thread_started, 0, __ATOMIC_RELEASE );
     nxdrv_trace( "[NXINPUT] background polling ended", 0, 0, 0, 0 );
+    return 1;
 }
 
 static void wine_nx_start_input_thread(void)
@@ -555,6 +556,30 @@ static const struct window_surface_funcs wine_nx_surface_funcs =
 #define WINE_NX_SCREEN_W 1280
 #define WINE_NX_SCREEN_H 720
 
+#ifdef __SWITCH2__
+/* EDID for the virtual SDR output, independent of dock state. Its detailed
+ * timing describes 1280x720 at 60 Hz (74250000 / 1650 / 750). */
+static unsigned char nx_output_edid[128] =
+{
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+    0x0c, 0x84, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x24, 0x01, 0x04, 0xa0, 0x00, 0x00, 0x78,
+    0x06, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+    0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1d,
+    0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28,
+    0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e,
+    0x00, 0x00, 0x00, 0xfc, 0x00, 0x43, 0x6f, 0x72,
+    0x6b, 0x44, 0x65, 0x63, 0x6b, 0x20, 0x4c, 0x43,
+    0x44, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd2,
+};
+#endif
+
 UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *dm, void *param )
 {
     static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP |
@@ -573,7 +598,14 @@ UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *dm, void
     UINT dpi = NtUserGetSystemDpiForProcess( NULL );
     DEVMODEW current = mode;
 
+#ifdef __SWITCH2__
+    monitor.edid = nx_output_edid;
+    monitor.edid_len = sizeof(nx_output_edid);
+    /* Let win32u populate the name, PCI id and UUID from the sole GPU. */
+    dm->add_gpu( NULL, &pci_id, NULL, param );
+#else
     dm->add_gpu( "Tegra X1 GM20B", &pci_id, NULL, param );
+#endif
     dm->add_source( "Default", source_flags, dpi, param );
     dm->add_monitor( &monitor, param );
     current.dmFields |= DM_POSITION;

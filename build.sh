@@ -2,7 +2,8 @@
 # Build Autorun: the runtime, in the switch-dev image, and the SD card archive,
 # horizon-wine/build-autorun/autorun-NNN.zip.
 #
-#   sh build.sh [--x86] [--dlls] [--clean] [--jobs N]
+#   sh build.sh [--switch2 | --x86] [--dlls] [--clean] [--jobs N]
+#   --switch2  build a native kaiHEN package with the installed ounce-devkit
 #
 #   --x86    ship the x86-only runtime (Box64, no FEX) instead of the AMD64 one
 #   --dlls   also build the DLL repository's DLLs (horizon-dlls) that changed
@@ -12,29 +13,39 @@
 # Needs Docker, git, Python 3, make and bison (Homebrew's, on a Mac). It fetches
 # the llvm-mingw toolchain Wine's Windows side is built with, and builds the
 # boot payloads Quick setup installs, when they are missing. The Windows DLLs
-# are not in the archive: Autorun downloads them.
+# are downloaded by the application. --switch2 uses CMake and Ninja with ounce-devkit.
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 hw="$root/horizon-wine"
-x86=0 dlls=0 clean=0
+x86=0 switch2=0 dlls=0 clean=0
 jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)"
 while [ $# -gt 0 ]; do
     case "$1" in
         --x86) x86=1 ;;
+        --switch2) switch2=1 ;;
         --dlls) dlls=1 ;;
         --clean) clean=1 ;;
         --jobs) jobs="$2"; shift ;;
-        -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "Unknown option $1; see --help." >&2; exit 1 ;;
     esac
     shift
 done
 step() { printf '\n==> %s\n' "$*"; }
 
-for tool in docker git python3 make curl; do
+for tool in git python3 make curl; do
     command -v "$tool" >/dev/null || { echo "Missing $tool." >&2; exit 1; }
 done
-docker info >/dev/null 2>&1 || { echo "Docker is not running." >&2; exit 1; }
+if [ "$switch2" = 1 ]; then
+    if [ "$x86" = 1 ] || [ "$dlls" = 1 ]; then
+        echo "--switch2 uses the AMD64 runtime and the pinned horizon-dlls payload." >&2
+        exit 1
+    fi
+    export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
+    [ -f "$DEVKITPRO/libounce/cmake/Switch2.cmake" ] || { echo "The ounce-devkit is missing from $DEVKITPRO." >&2; exit 1; }
+else
+    docker info >/dev/null 2>&1 || { echo "Docker is not running." >&2; exit 1; }
+fi
 image="$(cat "$hw/switch-dev.txt")"
 
 # The DLL repository: the package is checked against it.
@@ -61,6 +72,16 @@ if [ ! -x "$llvm/bin/aarch64-w64-mingw32-clang" ]; then
     rm "$hw/toolchains/$llvm_name.tar.xz"
 fi
 export WINE_NX_LLVM_MINGW="$llvm" WINE_NX_JOBS="$jobs"
+
+if [ "$switch2" = 1 ]; then
+    switch2_build="$hw/build-switch2"
+    if [ "$clean" = 1 ]; then rm -rf "$switch2_build"; fi
+    step "Building CorkDeck for Switch 2 kaiHEN"
+    WINE_NX_SWITCH2=1 WINE_NX_FEX=1 WINE_NX_BUILD_DIR="$switch2_build" sh "$hw/build-amd64-components.sh"
+    step "Packaging for Switch 2"
+    python3 "$hw/tools/package-autorun.py" --switch2-build "$switch2_build"
+    exit 0
+fi
 
 step "Pulling $image"
 docker pull -q "$image" >/dev/null

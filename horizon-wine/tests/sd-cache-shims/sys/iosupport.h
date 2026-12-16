@@ -23,6 +23,8 @@ typedef struct
     int (*mkdir_r)( struct _reent *, const char *, int );
     int (*rmdir_r)( struct _reent *, const char * );
     DIR_ITER *(*diropen_r)( struct _reent *, DIR_ITER *, const char * );
+    int (*dirnext_r)( struct _reent *, DIR_ITER *, char *, struct stat * );
+    int (*dirclose_r)( struct _reent *, DIR_ITER * );
     int (*rename_r)( struct _reent *, const char *, const char * );
     int (*unlink_r)( struct _reent *, const char * );
     int (*ftruncate_r)( struct _reent *, void *, off_t );

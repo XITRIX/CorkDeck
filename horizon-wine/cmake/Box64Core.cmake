@@ -48,10 +48,10 @@ function(wine_nx_add_box64_core target)
     file(READ "${root}/src/emu/x64run.c" run_source)
     set(anchor "    while(1) \n#endif\n    {")
     wine_nx_box64_patch(run_source "${anchor}"
-        "${anchor}\n        if (wine_nx_box64_before_instruction(emu, addr)) return 0;"
+        "${anchor}\n        if (wine_nx_box64_before_instruction(emu, addr)) return 0;\n#ifdef __SWITCH2__\n        if (!is32bits && !step && !tf && nx_jit_candidates[addr & 65535] && wine_nx_try_fragment(emu, addr)) { addr = R_RIP; continue; }\n#endif"
         "interpreter hook anchor")
     wine_nx_box64_patch(run_source "#include \"modrm.h\""
-        "#include \"modrm.h\"\nextern int wine_nx_box64_before_instruction(x64emu_t *, uintptr_t);"
+        "#include \"modrm.h\"\nextern int wine_nx_box64_before_instruction(x64emu_t *, uintptr_t);\n#ifdef __SWITCH2__\nextern unsigned char nx_jit_candidates[65536];\nextern int wine_nx_try_fragment(x64emu_t *, uintptr_t);\n#endif"
         "interpreter hook include")
     set(generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-x64run.c")
     file(WRITE "${generated}" "${run_source}")
@@ -62,7 +62,7 @@ function(wine_nx_add_box64_core target)
         "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    uint64_t    win64_teb;\n    #endif"
         "host TLS storage")
     string(PREPEND emu_header "#include <stdint.h>\n")
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Generic" AND NOT NINTENDO_SWITCH2)
         string(PREPEND emu_header "#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n")
     endif()
     set(emu_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-x64emu_private.h")
@@ -75,7 +75,7 @@ function(wine_nx_add_box64_core target)
     target_compile_definitions(${target}-settings INTERFACE ARM64 CONFIG_64BIT STATICBUILD
         WINE_NX_BOX64_X18_TLS)
     target_compile_options(${target}-settings INTERFACE -ffixed-x18)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR NINTENDO_SWITCH2)
         target_include_directories(${target}-settings SYSTEM INTERFACE
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../switch-shims"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../box64-shims")
@@ -87,7 +87,7 @@ function(wine_nx_add_box64_core target)
         pthread_mutex_lock=wine_nx_box64_mutex_lock
         pthread_mutex_unlock=wine_nx_box64_mutex_unlock)
 
-    if(core_DYNAREC AND CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    if(core_DYNAREC AND (CMAKE_SYSTEM_NAME STREQUAL "Generic" OR NINTENDO_SWITCH2))
         file(READ "${root}/src/include/os.h" os_source)
         wine_nx_box64_patch(os_source "#define LongJmp longjmp"
             "#define LongJmp(a, b) longjmp((a)->state, b)" "Horizon longjmp")
@@ -161,7 +161,7 @@ function(wine_nx_add_box64_core target)
     set(dynablock_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynablock.c")
     file(WRITE "${dynablock_generated}" "${dynablock_source}")
     list(APPEND dynarec_sources "${dynablock_generated}")
-    if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR NINTENDO_SWITCH2)
         set_source_files_properties("${dynablock_generated}" PROPERTIES
             COMPILE_DEFINITIONS "pthread_sigmask=wine_nx_box64_sigmask")
     endif()
@@ -178,7 +178,11 @@ function(wine_nx_add_box64_core target)
         "void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)\n{\n    extern int wine_nx_box64_link_stop_at(x64emu_t*, uintptr_t);\n    if(wine_nx_box64_link_stop_at(emu, addr)) return native_epilog;\n    int is32bits = (R_CS == 0x23);"
         "end AMD64 runs before linking native targets")
     wine_nx_box64_patch(dispatch_source "                } else\n                    native_prolog(emu, jblock);"
-        "                } else {\n                    extern unsigned long long wine_nx_box64_native_entries;\n                    __atomic_add_fetch(&wine_nx_box64_native_entries, 1, __ATOMIC_RELAXED);\n                    native_prolog(emu, jblock);\n                }" "count native dispatch entries")
+        "                } else {\n#ifndef __SWITCH2__\n                    extern unsigned long long wine_nx_box64_native_entries;\n                    __atomic_add_fetch(&wine_nx_box64_native_entries, 1, __ATOMIC_RELAXED);\n#endif\n                    native_prolog(emu, jblock);\n                }" "count native dispatch entries")
+    wine_nx_box64_patch(dispatch_source
+        "                    native_prolog(emu, jblock);"
+        "#ifdef __SWITCH2__\n                    extern void wine_nx_box64_enter(void*, size_t, int);\n                    wine_nx_box64_enter(block->actual_block, block->size, block->isize);\n                    extern void wine_nx_box64_learn(x64emu_t*, uintptr_t, void*);\n                    if (!block->dirty && !block->always_test) wine_nx_box64_learn(emu, R_RIP, jblock);\n#endif\n                    native_prolog(emu, jblock);"
+        "synchronize published blocks before first execution")
     set(dispatch_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec.c")
     file(WRITE "${dispatch_generated}" "${dispatch_source}")
     list(APPEND dynarec_sources "${dispatch_generated}")
@@ -243,6 +247,47 @@ function(wine_nx_add_box64_core target)
         "    #ifdef _WIN32\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "    #if defined(_WIN32) || defined(WINE_NX_BOX64_X18_TLS)\n    LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));\n    #endif"
         "restore host TLS for helper calls")
+    # Load the current engine's private jump table only at external exits.
+    # No emitted block contains a thread-local address or writable code.
+    string(PREPEND helper_source "#ifdef __SWITCH2__\nextern int wine_nx_box64_links_enabled;\nextern void wine_nx_box64_link(void);\nextern int wine_nx_box64_fast_direct, wine_nx_box64_fast_ret;\nextern void wine_nx_box64_direct(void);\nextern void wine_nx_box64_ret_fast(void);\n#endif\n")
+    set(staged_jump [=[
+        if (wine_nx_box64_links_enabled) {
+            TABLE64_(x2, (uintptr_t)wine_nx_box64_link);
+            LDRx_U12(x3, xEmu, sizeof(x64emu_t));
+        } else {
+            TABLE64C(x2, const_epilog);
+        }
+]=])
+    wine_nx_box64_patch(helper_source
+        "    MAYUSE(dyn);\n    if (!is32bits) {\n        // check higher 48bits"
+        "    MAYUSE(dyn);\n#ifdef __SWITCH2__\n${staged_jump}    return x2;\n#endif\n    if (!is32bits) {\n        // check higher 48bits"
+        "link staged indirect branches and returns")
+    # Compute the private table row once at translation time. Only the
+    # index is constant, never the worker address or the live target.
+    set(staged_direct [=[
+        if (wine_nx_box64_fast_direct && wine_nx_box64_links_enabled && ip) {
+            TABLE64_(x2, (uintptr_t)wine_nx_box64_direct);
+            LDRx_U12(x3, xEmu, sizeof(x64emu_t));
+            MOVZw(x4, (ip ^ (ip >> 12)) & 4095);
+        } else
+]=])
+    wine_nx_box64_patch(helper_source
+        "        uintptr_t p = getJumpTableAddress64(ip);"
+        "#ifdef __SWITCH2__\n        GETIP_(ip);\n${staged_direct}${staged_jump}#else\n        uintptr_t p = getJumpTableAddress64(ip);"
+        "link staged direct branches")
+    wine_nx_box64_patch(helper_source
+        "        LDRx_U12(x2, x3, 0);\n        dest = x2;"
+        "        LDRx_U12(x2, x3, 0);\n#endif\n        dest = x2;"
+        "end staged direct dispatch")
+    if(NINTENDO_SWITCH2)
+        # CALLRET level 1 emits immutable continuations. Validate them in
+        # the return stub before transferring control, even on a SEP entry.
+        string(PREPEND helper_source "extern void wine_nx_box64_ret(void);\n")
+        wine_nx_box64_patch(helper_source
+            "        // pop the actual return address for ARM stack"
+            "        TABLE64_(x2, (uintptr_t)(wine_nx_box64_fast_ret ? wine_nx_box64_ret_fast : wine_nx_box64_ret));\n        LDRx_U12(x3, xEmu, sizeof(x64emu_t));\n        BR(x2);\n        CLEARIP();\n        return;"
+            "checked native return stub")
+    endif()
     set(helper_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_helper.c")
     file(WRITE "${helper_generated}" "${helper_source}")
     list(APPEND pass_sources "${helper_generated}")
@@ -255,10 +300,29 @@ function(wine_nx_add_box64_core target)
     file(READ "${root}/src/dynarec/arm64/dynarec_arm64_00.c" opcodes_source)
     set(callret_depth_guard
         "                        ADDx_U12(x3, xSP, 0);\n                        SUBx_REG(x3, xSavedSP, x3);\n                        LSRx(x3, x3, 16);\n                        CBZx(x3, 2*4);\n                        SUBx_U12(xSP, xSavedSP, 16);\n")
+    if(NINTENDO_SWITCH2)
+        # x3 carries the selector on far CALLs. Use x6 and LR instead.
+        string(REPLACE "x3" "x6" callret_depth_guard "${callret_depth_guard}")
+        # ADR is PC-relative, so this computes the RX base even though
+        # Box64 emits via a staging buffer. Bounds and cell identity are
+        # checked independently of the CALL's guest return address.
+        string(APPEND callret_depth_guard [=[
+                        ADR_S20(xLR, -(int)dyn->native_size);
+                        TABLE64_(x6, (addr < dyn->start + dyn->isize && !dyn->always_test &&
+                                      dyn->native_size < 0x100000) ? getJumpTableAddress64(dyn->start) : 0);
+                        STPx_S7_preindex(x6, xLR, xSP, -16);
+]=])
+    endif()
     wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, x2, xSP, -16);"
         "${callret_depth_guard}                        STPx_S7_preindex(x4, x2, xSP, -16);" "bound CALL return pairs")
     wine_nx_box64_patch(opcodes_source "                        STPx_S7_preindex(x4, xRIP, xSP, -16);"
         "${callret_depth_guard}                        STPx_S7_preindex(x4, xRIP, xSP, -16);" "bound CALL Ed return pairs")
+    if(NINTENDO_SWITCH2)
+        # Keep CALL continuation cells in the literal pool for disk rebinding.
+        wine_nx_box64_patch(opcodes_source "MOV64x(x4, j64);" "TABLE64_(x4, j64);" "relocatable CALL continuation")
+        string(REPLACE "getJumpTableAddress64(" "nx_cache_cell(" opcodes_source "${opcodes_source}")
+        string(PREPEND opcodes_source "#include <stdint.h>\nextern uintptr_t nx_cache_cell(uintptr_t);\n")
+    endif()
     set(opcodes_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_arm64_00.c")
     file(WRITE "${opcodes_generated}" "${opcodes_source}")
     list(APPEND pass_sources "${opcodes_generated}")
@@ -271,6 +335,9 @@ function(wine_nx_add_box64_core target)
     set(to_exec
         "    block->actual_block = DynarecMapExecutableAddress(block->actual_block);\n    block->block = DynarecMapExecutableAddress(block->block);\n    block->jmpnext = DynarecMapExecutableAddress(block->jmpnext);\n")
 
+    # This runs after final relocation, including embedded data, secondary
+    # entry back-pointers and the jump stub. Never expose a partial block.
+    string(PREPEND to_exec "#ifdef __SWITCH2__\n    extern int wine_nx_box64_publish(void*, size_t);\n    if (!wine_nx_box64_publish(block->actual_block, block->size)) return NULL;\n#endif\n")
     file(READ "${root}/src/dynarec/dynarec_native.c" native_source)
     # Marking a block's instructions alive recursed once an instruction, and a
     # block of MAX_INSTS wants far more stack than the 1 MB a Wine thread has;
@@ -307,6 +374,18 @@ function(wine_nx_add_box64_core target)
         "record the largest block size")
     wine_nx_box64_patch(native_source "*(uint32_t*)(block->block+block->callrets[i].offs)"
         "*(uint32_t*)DynarecMapWritableAddress(block->block+block->callrets[i].offs)" "always-dirty callret site marks")
+    if(NINTENDO_SWITCH2)
+        # Match the normal compiler's admission checks. Only the translator
+        # can install a block, via the usual DB lookup and jump-table path.
+        wine_nx_box64_patch(native_source
+            "    // protect the 1st page"
+            "    extern dynablock_t *nx_cache_lookup(uintptr_t, int, int);\n    dynablock_t *cached = nx_cache_lookup(addr, is_new, !is32bits && !altjump && !is_inhotpage && !(prot & PROT_NEVERCLEAN) && inst_max == MAX_INSTS);\n    if (cached) return cached;\n    // protect the 1st page"
+            "look up validated EXE translations")
+        wine_nx_box64_patch(native_source
+            "    //block->done = 1;"
+            "    extern void nx_cache_record(dynablock_t *);\n    nx_cache_record(block);\n    //block->done = 1;"
+            "record verified immutable EXE blocks")
+    endif()
     set(native_generated "${CMAKE_CURRENT_BINARY_DIR}/${target}-dynarec_native.c")
     file(WRITE "${native_generated}" "${native_source}")
 
@@ -351,7 +430,7 @@ function(wine_nx_add_box64_core target)
         target_link_libraries(${target}-pass${step} PRIVATE ${target}-settings)
         target_compile_definitions(${target}-pass${step} PRIVATE STEP=${step} ${private_definitions})
         target_compile_options(${target}-pass${step} PRIVATE ${private_options})
-        if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Generic" OR NINTENDO_SWITCH2)
             target_compile_options(${target}-pass${step} PRIVATE
                 "SHELL:-include ${os_generated}" "SHELL:-include ${emu_generated}")
         else()

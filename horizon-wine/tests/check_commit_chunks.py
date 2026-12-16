@@ -51,7 +51,7 @@ struct horizon_mapping
     size_t size;
     int prot;
     struct horizon_backing *backing;
-    void *section;
+    void *section, *file;
     unsigned char section_state;
     void *reservation;    /* set while the range is only reserved */
     int swap_managed, swap_excluded;
@@ -147,13 +147,14 @@ static int horizon_swap_enabled(void) { return swap_active; }
 static int swap_restore_locked( struct horizon_backing *b ) { (void)b; abort(); }
 #endif
 
-static size_t anonymous_max, anonymous_bytes, allocation_limit = SIZE_MAX, rollback_size;
+static size_t first_chunk, anonymous_max, anonymous_bytes, allocation_limit = SIZE_MAX, rollback_size;
 static unsigned int anonymous_maps, oversized_attempts, fail_after;
 static int map_backing_at( void *addr, size_t size, int prot, int fd, off_t offset, int flags, int map_errno )
 {
     (void)addr; (void)prot; (void)fd; (void)offset; (void)flags; (void)map_errno;
     if (fail_after && anonymous_maps == fail_after) { errno = EIO; return -1; }
     if (size > allocation_limit) { oversized_attempts++; errno = ENOMEM; return -1; }
+    if (!anonymous_maps) first_chunk = size;
     anonymous_max = max( anonymous_max, size );
     anonymous_bytes += size;
     anonymous_maps++;
@@ -163,6 +164,11 @@ static int unmap_range_locked( void *addr, size_t size )
 { (void)addr; rollback_size = size; return 0; }
 '''
 
+fixture += '#ifdef WINE_NX_KAIHEN_VM\nstatic BOOL kaihen_guest_vm = TRUE; static unsigned wine_nx_health_maps, wine_nx_health_unmaps;\n'
+fixture += function('static BOOL kaihen_heap_pressure(')
+fixture += function('static BOOL kaihen_split_data(')
+fixture += function('static BOOL chunk_anonymous_mapping(')
+fixture += '#endif\n'
 fixture += function('static int protect_range_locked(')
 fixture += function('static int map_anonymous_backings(')
 
@@ -193,6 +199,174 @@ int main(void)
 {
     char *base = (char *)0x40000000;
     char *small = (char *)0x50000000;
+
+#ifdef WINE_NX_KAIHEN_VM
+    /* Adjacent 64 KiB commits in a UE bin share one backing, with no
+     * access to the next unit until its own commit. */
+    char *bin = (char *)0x7400000000ULL;
+    wine_nx_health_maps = 32767;
+    wine_nx_health_unmaps = 31232;
+    assert( !kaihen_heap_pressure() );
+    --wine_nx_health_unmaps;
+    assert( kaihen_heap_pressure() );
+    add_map( bin, 0x40000000, PROT_NONE, (void *)1 );
+    for (unsigned int i = 0; i < 32; ++i)
+    {
+        char *unit = bin + i * 0x10000;
+        assert( prot_at( unit ) == PROT_NONE );
+        assert( !protect_range_locked( unit, 0x10000, RW ) );
+        assert( maps_made == 1 && last_map_size == 0x200000 && last_map_prot == PROT_NONE );
+        assert( prot_at( unit ) == RW && prot_at( unit + 0x10000 ) == PROT_NONE );
+    }
+    assert( reserved_at( bin + 0x200000 ) );
+    assert( !protect_range_locked( bin + 0x3fff0000, 0x1000, RW ) );
+    assert( last_map_size == 0x10000 && last_map_addr == bin + 0x3fff0000 );
+    map_count = maps_made = 0;
+    /* The end-of-round worker committed one page at 0x9cf40000.
+     * Four adjacent allocation units should use one image, with the
+     * other pages inaccessible until individually committed. */
+    char *round_heap = (char *)0x9cf40000;
+    add_map( round_heap, 0x80000, PROT_NONE, (void *)1 );
+    for (unsigned int i = 0; i < 4; ++i)
+    {
+        char *page = round_heap + i * 0x10000;
+        assert( prot_at( page ) == PROT_NONE );
+        assert( !protect_range_locked( page, 0x1000, RW ) );
+        assert( maps_made == 1 && last_map_size == 0x40000 && last_map_prot == PROT_NONE );
+        assert( prot_at( page ) == RW && prot_at( page + 0x1000 ) == PROT_NONE );
+    }
+    assert( reserved_at( round_heap + 0x40000 ) );
+    map_count = maps_made = 0;
+    /* Small reservations and runs at the 4 GiB edge retain their boundaries. */
+    add_map( round_heap, 0x20000, PROT_NONE, (void *)1 );
+    assert( !protect_range_locked( round_heap, 0x1000, RW ) && last_map_size == 0x10000 );
+    map_count = maps_made = 0;
+    add_map( (char *)0xffff0000ULL, 0x80000, PROT_NONE, (void *)1 );
+    assert( !protect_range_locked( (char *)0xffff0000ULL, 0x1000, RW ) && last_map_size == 0x10000 );
+    map_count = maps_made = 0;
+    /* The failed score-screen commit was 0x50000 at 0xb9a50000. */
+    char *score = (char *)0xb9a50000;
+    for (size_t len = 0x30000; len <= 0x50000; len += 0x10000)
+    {
+        add_map( score, 0x1000000, PROT_NONE, (void *)1 );
+        assert( !protect_range_locked( score, len, RW ) );
+        assert( maps_made == 1 && last_map_addr == score && last_map_size == len );
+        assert( prot_at( score + len - 1 ) == RW && reserved_at( score + len ) );
+        map_count = maps_made = 0;
+        anonymous_max = anonymous_bytes = anonymous_maps = 0;
+        assert( !map_anonymous_backings( score, len, RW, MAP_PRIVATE, EINVAL ) );
+        assert( first_chunk == len && anonymous_maps == 1 && anonymous_bytes == len );
+    }
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    /* Round two requested 1 MiB and 0x1d0000 runs. Unaligned
+     * allocations and Wine heaps must still have a releasable tail. */
+    assert( !map_anonymous_backings( (void *)0x9f1e0000, 0x100000, RW, MAP_PRIVATE, EINVAL ) );
+    assert( anonymous_maps == 1 && first_chunk == 0x100000 );
+    add_map( (char *)0xa0170000, 0x200000, PROT_NONE, (void *)1 );
+    assert( !protect_range_locked( (char *)0xa0170000, 0x1d0000, RW ) );
+    assert( maps_made == 1 && last_map_size == 0x1d0000 && reserved_at( (char *)0xa0340000 ) );
+    map_count = maps_made = 0;
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    assert( !map_anonymous_backings( score, 0x1a000, RW, MAP_PRIVATE, EINVAL ) );
+    assert( anonymous_maps == 2 && first_chunk == 0x10000 );
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    assert( !map_anonymous_backings( (void *)0x23650000, 0x40000, RW, MAP_PRIVATE, EINVAL ) );
+    assert( anonymous_maps == 2 && first_chunk == 0x10000 );
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    assert( !map_anonymous_backings( score, 0x40000, RW, MAP_SHARED, EINVAL ) && anonymous_maps == 4 );
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    assert( !map_anonymous_backings( score, 0x40000, PROT_READ, MAP_PRIVATE, EINVAL ) && anonymous_maps == 4 );
+    wine_nx_health_unmaps = 31767;
+    for (unsigned i=0;i<2;i++)
+    {
+        char *addr = (char *)(uintptr_t)(i ? 0x849c0000 : 0x847f0000);
+        size_t length = i ? 0xa0000 : 0xb0000;
+        anonymous_max = anonymous_bytes = anonymous_maps = 0;
+        assert( !map_anonymous_backings( addr, length, RW, MAP_PRIVATE, EINVAL ) );
+        assert( anonymous_max == 0x10000 && anonymous_bytes == length );
+        map_count = maps_made = 0;
+        add_map( addr, length, PROT_NONE, (void *)1 );
+        assert( !protect_range_locked( addr, length, RW ) );
+        assert( maps_made == length / 0x10000 );
+        for (size_t j=0;j<length;j+=0x10000)
+            assert( find_overlap_mapping( addr+j, 1 )->size == 0x10000 );
+    }
+    map_count = maps_made = 0;
+    /* Wreckfest at 9 percent. Keep the early small commits independent
+     * and coalesce the later asset heap inside its own reservation. */
+    char *early = (char *)0x85e30000, *late = (char *)0xab230000;
+    add_map( early, 0x80000, PROT_NONE, (void *)1 );
+    assert( !protect_range_locked( early, 0x1000, RW ) && last_map_size == 0x10000 );
+    map_count = maps_made = 0;
+    wine_nx_health_unmaps = 30000;
+    add_map( late, 0x80000, PROT_NONE, (void *)1 );
+    for (unsigned i=0; i<4; i++)
+    {
+        char *unit = late + 0x10000*i;
+        assert( !protect_range_locked( unit, 0x1000, RW ) );
+        assert( maps_made == 1 && last_map_size == 0x40000 );
+        assert( prot_at( unit ) == RW && prot_at( unit+0x1000 ) == PROT_NONE );
+    }
+    assert( reserved_at( late+0x40000 ) );
+    anonymous_max = anonymous_bytes = anonymous_maps = 0;
+    assert( !map_anonymous_backings( (void *)0xabf00000, 0x20000, RW, MAP_PRIVATE, EINVAL ) );
+    assert( anonymous_maps == 1 && first_chunk == 0x20000 );
+    map_count = maps_made = 0;
+    wine_nx_health_unmaps = wine_nx_health_maps;
+    assert( !kaihen_heap_pressure() );
+    add_map( bin, 0x40000000, PROT_NONE, (void *)1 );
+    assert( !protect_range_locked( bin, 0x1000, RW ) && last_map_size == 0x10000 );
+    map_count = maps_made = 0;
+    /* Each observed release kept the first 64 KiB of a larger allocation. */
+    const uintptr_t starts[] = {0x23650000, 0x23740000, 0x237d0000};
+    const size_t lengths[] = {0x40000, 0x30000, 0x40000};
+    for (unsigned int i = 0; i < 3; i++)
+    {
+        char *addr = (char *)starts[i];
+        size_t length = lengths[i];
+        assert( chunk_anonymous_mapping( length, RW ) );
+        anonymous_max = anonymous_bytes = anonymous_maps = 0;
+        assert( !map_anonymous_backings( addr, length, RW, MAP_PRIVATE, EINVAL ) );
+        assert( anonymous_max == 0x10000 && anonymous_bytes == length && anonymous_maps == length / 0x10000 );
+        map_count = maps_made = 0;
+        add_map( addr, length, PROT_NONE, (void *)1 );
+        assert( !protect_range_locked( addr, length, RW ) );
+        assert( maps_made == length / 0x10000 );
+        for (size_t j = 0; j < length; j += 0x10000)
+        {
+            struct horizon_mapping *m = find_overlap_mapping( addr + j, 1 );
+            assert( m && m->addr == addr + j && m->size == 0x10000 && m->prot == RW );
+        }
+    }
+    map_count = 0;
+    assert( !chunk_anonymous_mapping( 0x40000, PROT_EXEC | PROT_READ ) );
+    /* Regression: Wine released 0x235c0000+0x70000 from a 512 KiB heap.
+     * Each tail must be a whole image without splitting large buffers
+     * into a separate image for every 64 KiB. */
+    for (size_t length = 0x80000; length <= 0x1000000; length *= 2)
+    {
+        char *addr = (char *)0x235b0000;
+        assert( chunk_anonymous_mapping( length, RW ) );
+        anonymous_max = anonymous_bytes = anonymous_maps = 0;
+        assert( !map_anonymous_backings( addr, length, RW, MAP_PRIVATE, EINVAL ) );
+        assert( first_chunk == 0x10000 && anonymous_max == length - first_chunk );
+        assert( anonymous_bytes == length && anonymous_maps == 2 );
+        map_count = maps_made = 0;
+        add_map( addr, length, PROT_NONE, (void *)1 );
+        assert( !protect_range_locked( addr, length, RW ) );
+        assert( maps_made == 2 && last_map_addr == addr + 0x10000 && last_map_size == length - 0x10000 );
+        assert( find_overlap_mapping( addr, 1 )->size == 0x10000 );
+    }
+    map_count = 0;
+    anonymous_maps = rollback_size = 0;
+    fail_after = 1;
+    assert( map_anonymous_backings( base, 0x80000, RW, MAP_PRIVATE, EINVAL ) == -1 );
+    assert( errno == EIO && rollback_size == 0x10000 );
+    fail_after = 0;
+    kaihen_guest_vm = FALSE;
+    assert( !chunk_anonymous_mapping( 0x40000, RW ) );
+    kaihen_guest_vm = TRUE;
+#endif
 
     /* A page commit maps the 64 KB chunk around it, inaccessible, and then
      * raises only the page asked for. */
@@ -259,6 +433,10 @@ int main(void)
     }
     swap_active = 0;
 #endif
+#ifdef WINE_NX_KAIHEN_VM
+    /* The baseline checks below also apply when the backend is disabled. */
+    kaihen_guest_vm = FALSE;
+#endif
     anonymous_chunks( RW, MAP_PRIVATE, 16 * 1048576 );
     anonymous_chunks( RW | PROT_EXEC, MAP_PRIVATE, 16 * 1048576 );
     allocation_limit = 4 * 1048576;
@@ -286,7 +464,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp) / 'commit_chunks.c'
     c.write_text(fixture)
     exe = Path(tmp) / 'commit_chunks'
-    for defines in ([], ['-DWINE_NX_SWAP_POC']):
+    for defines in ([], ['-DWINE_NX_SWAP_POC'], ['-DWINE_NX_KAIHEN_VM']):
         subprocess.run(['cc', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-omit-frame-pointer', *defines,
                         '-I' + str(root / 'dlls/ntdll/unix'), str(c), '-o', str(exe)], check=True)

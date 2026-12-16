@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "steam_prerequisites.h"
 #include "../launcher_pe.h"
+#include "../launcher_ue_libraries.h"
 #include "steam_content.h"
 #include "steam_file.h"
 #include <curl/curl.h>
@@ -110,7 +111,7 @@ static unsigned int need(const char *name) {
 }
 /* steam_prereq_missing listens to the names pe_imports reads. Called from the
  * interface's thread only. */
-static void (*import_seen)(void *, const char *);
+static void (*import_seen)(void *, const char *, int);
 static void *import_context;
 static int pe_imports(const char *file, struct steam_prereq_requirements *v,
                       int main) {
@@ -177,7 +178,7 @@ static int pe_imports(const char *file, struct steam_prereq_requirements *v,
         goto fail;
       v->needs |= need(name);
       if (import_seen)
-        import_seen(import_context, name);
+        import_seen(import_context, name, k != 0);
     }
   }
   launcher_pe_close(&pe);
@@ -227,9 +228,9 @@ static void script_hints(const char *file,
 }
 struct missing_scan {
   struct steam_prereq_missing *out;
-  char folder[512], system[512];
+  char folder[512], system[512], package[512];
 };
-static void missing_seen(void *opaque, const char *name) {
+static void missing_seen(void *opaque, const char *name, int delayed) {
   struct missing_scan *m = opaque;
   char p[768];
   unsigned int i;
@@ -241,6 +242,19 @@ static void missing_seen(void *opaque, const char *name) {
     return;
   if (snprintf(p, sizeof(p), "%s/%s", m->system, name) < (int)sizeof(p) && regular(p))
     return;
+  if (m->package[0]) {
+    for (i = 0; i < UE_LIB_COUNT; ++i) {
+      if (strcasecmp(name, ue_libraries[i].name)) continue;
+      if (ue_library_present(m->package, i)) return;
+      m->out->repair |= 1u << i;
+      /* A delayed SDK import can be optional. Report it separately from
+       * startup failures, but still try to recover the exact shipped file. */
+      if (delayed) {
+        m->out->delayed |= 1u << i;
+        return;
+      }
+    }
+  }
   for (i = 0; i < m->out->count; ++i)
     if (!strcasecmp(m->out->names[i], name))
       return;
@@ -272,6 +286,9 @@ int steam_prereq_missing(const char *root, const char *exe,
   if (!read || v.architecture > 1)
     return 0;
   out->architecture = v.architecture;
+#ifdef __SWITCH2__
+  if (v.architecture) ue_package(exe, m.package, sizeof(m.package));
+#endif
   if (snprintf(m.system, sizeof(m.system), "%s/drive_c/windows/%s", root,
                v.architecture ? "system32" : "syswow64") >= (int)sizeof(m.system) ||
       !directory(m.system, 0))

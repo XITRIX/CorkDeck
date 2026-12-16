@@ -191,12 +191,17 @@ static ssize_t sd_cache_base_read( struct _reent *r, void *fd, char *ptr, size_t
 
 static unsigned int sd_cache_room(void)
 {
+#ifdef __SWITCH2__
+    /* libounce's mimalloc heap is independent of newlib's heap bounds. */
+    unsigned long long free_mb = heapGetFreeSize() >> 20;
+#else
     extern char *fake_heap_start, *fake_heap_end;
     struct mallinfo heap = mallinfo();
     unsigned long long heap_size = (unsigned long long)(fake_heap_end - fake_heap_start);
     /* What malloc holds unused plus what it has not taken from the heap yet,
      * and the chunks the cache is already holding, which it can keep. */
     unsigned long long free_mb = (heap.fordblks + (heap_size > heap.arena ? heap_size - heap.arena : 0)) >> 20;
+#endif
     unsigned long long room;
     unsigned long long chunks;
     unsigned int used;
@@ -540,7 +545,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     struct sd_cache_file *file;
     ssize_t ret;
     long long at = -1;
-    int held = 0;
+    int held = 0, diagnostic = 0;
 
     /* Nothing to write is nothing to ask the card: F.E.A.R. does it often. */
     if (!len) return 0;
@@ -551,7 +556,12 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
         /* Open once, only this open can hold chunks of the path. */
         if (file->shared) sd_cache_written( sd_cache_files, &sd_cache_pool, file->path );
         else sd_cache_drop( file, &sd_cache_pool );
-        if (sd_write_hold && !file->append && !file->shared)
+        /* Runtime logs already batch normal records in stdio. A deliberate
+         * fflush on an urgent record must reach the device immediately. */
+        const char *path = file->path;
+        if (!strncmp(path,"sdmc:",5)) path += 5;
+        diagnostic = !strncmp(path,"/switch/wine/logs/",sizeof("/switch/wine/logs/")-1);
+        if (!diagnostic && sd_write_hold && !file->append && !file->shared)
         {
             off_t card = wb && wb->len ? 0 : sd_cache_base->seek_r( r, fd, 0, SEEK_CUR );
 
@@ -581,7 +591,7 @@ static ssize_t sd_cache_write_file( struct _reent *r, void *fd, const char *ptr,
     if (!held && wb && at != -1) sd_cache_base->seek_r( r, fd, at, SEEK_SET );
     if (!held) sd_stat_changed( file ? file->path : NULL );
     /* A file written a lot without the buffer says why, twice. */
-    if (!held && file && (++file->direct_writes == 1000 || file->direct_writes == 20000))
+    if (!held && !diagnostic && file && (++file->direct_writes == 1000 || file->direct_writes == 20000))
     {
         char message[384];
 

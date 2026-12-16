@@ -19,6 +19,12 @@
 
 #define LAUNCHER_KV_MAX 8192
 
+#ifdef __SWITCH2__
+#define LAUNCHER_DEFAULT_FAST_SYNC 1
+#else
+#define LAUNCHER_DEFAULT_FAST_SYNC 0
+#endif
+
 struct launcher_kv
 {
     char text[LAUNCHER_KV_MAX];
@@ -238,7 +244,11 @@ static inline int launcher_dxvk_config( const struct launcher_settings *settings
      * managed Direct3D 9 texture does the same sooner. A game's own dxvk.conf,
      * which goes after these lines, can say otherwise. */
     length = snprintf( out, size, "dxgi.syncInterval = %d\nd3d9.presentInterval = %d\n"
+#ifdef __SWITCH2__
+                       "d3d9.maxAvailableMemory = 512\ndxgi.maxDeviceMemory = 2048\n"
+#else
                        "d3d9.maxAvailableMemory = 512\ndxgi.maxDeviceMemory = 768\n"
+#endif
                        "d3d9.evictManagedOnUnlock = True\n"
                        /* Two shader compiler threads and graphics pipeline library
                         * keep shader compilation asynchronous instead of freezing on draw calls. */
@@ -411,7 +421,12 @@ static inline void launcher_settings_read( const struct launcher_kv *kv, struct 
     settings->hidden = launcher_setting_state( kv, "hidden" ) == 1;
     settings->verbose = launcher_setting_state( kv, "verbose" );
     settings->profile = launcher_setting_state( kv, "profile" );
-    settings->fast_sync = launcher_kv_get( kv, "sync", value, sizeof(value) ) && !strcasecmp( value, "horizon" );
+    settings->fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
+    if (launcher_kv_get( kv, "sync", value, sizeof(value) ))
+    {
+        if (!strcasecmp( value, "horizon" )) settings->fast_sync = 1;
+        else if (!strcasecmp( value, "standard" )) settings->fast_sync = 0;
+    }
     settings->fex = !launcher_kv_get( kv, "cpu", value, sizeof(value) ) || strcasecmp( value, "box64" );
     settings->four_cores = launcher_setting_state( kv, "four-cores" ) != 0;
     settings->framebuffer = -1;
@@ -495,7 +510,8 @@ static inline int launcher_settings_write( struct launcher_kv *kv, const struct 
            launcher_kv_set( kv, "hidden", settings->hidden ? "1" : NULL ) &&
            launcher_kv_set( kv, "verbose", states[settings->verbose + 1] ) &&
            launcher_kv_set( kv, "profile", states[settings->profile + 1] ) &&
-           launcher_kv_set( kv, "sync", settings->fast_sync ? "horizon" : NULL ) &&
+           launcher_kv_set( kv, "sync", settings->fast_sync == LAUNCHER_DEFAULT_FAST_SYNC ? NULL :
+                           (settings->fast_sync ? "horizon" : "standard") ) &&
            launcher_kv_set( kv, "cpu", settings->fex ? NULL : "box64" ) &&
            launcher_kv_set( kv, "four-cores", settings->four_cores ? NULL : "0" ) &&
            launcher_kv_set( kv, "windows", settings->framebuffer < 0 ? NULL :

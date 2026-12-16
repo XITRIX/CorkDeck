@@ -8,5 +8,8 @@ int wine_nx_fex_jit_close( void *rx );
 int wine_nx_fex_jit_flush( const void *rx, size_t size );
 size_t wine_nx_fex_jit_size( const void *rx );
 size_t wine_nx_fex_jit_release(void);
+#ifdef __SWITCH2__
+int wine_nx_fex_jit_probe(void);
+#endif
 
 #endif

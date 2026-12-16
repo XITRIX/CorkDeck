@@ -13,7 +13,7 @@ import re
 # and found no such function was stopped by the loader's own stub the moment it asked.
 FAMILIES = ('user', 'apps', 'utils', 'friends', 'userstats', 'remotestorage', 'client', 'input',
             'matchmaking', 'matchmakingservers', 'networking', 'gameserver', 'screenshots',
-            'ugc', 'http', 'controller', 'inventory', 'music', 'musicremote', 'video', 'applist', 'htmlsurface', 'unifiedmessages', 'gameserverstats', 'parentalsettings', 'remoteplay')
+            'ugc', 'http', 'controller', 'inventory', 'music', 'musicremote', 'video', 'applist', 'htmlsurface', 'unifiedmessages', 'gameserverstats', 'parentalsettings', 'remoteplay', 'networkingutils', 'networkingsockets', 'networkingmessages')
 
 def methods(text):
     text = re.sub(r'/\*.*?\*/|//[^\n]*', '', text, flags=re.S)
@@ -42,6 +42,23 @@ def body(family, ret, name, args):
     if ret.replace(' ','') == 'constchar*': default = 'return "";'
     if ret == 'EBeginAuthSessionResult': default = 'return k_EBeginAuthSessionResultInvalidTicket;'
     if ret == 'EUserHasLicenseForAppResult': default = 'return k_EUserHasLicenseResultDoesNotHaveLicense;'
+    if family in ('networkingutils', 'networkingsockets', 'networkingmessages'):
+        # Local-only Steamworks has a monotonic clock but no relay service.
+        if name == 'GetLocalTimestamp': return 'return local_network_timestamp();'
+        if name == 'GetRelayNetworkStatus':
+            return 'return local_relay_status('+a[0]+');'
+        if name == 'GetAuthenticationStatus':
+            return 'if ('+a[0]+') { *'+a[0]+'={}; '+a[0]+'->m_eAvail=k_ESteamNetworkingAvailability_CannotTry; } return k_ESteamNetworkingAvailability_CannotTry;'
+        if name == 'GetLocalPingLocation': return 'return -1.0f;'
+        if name.startswith('EstimatePingTime') or name in ('GetPingToDataCenter','GetDirectPingToPOP'):
+            return 'return k_nSteamNetworkingPing_Unknown;'
+        if name in ('SteamNetworkingIPAddr_ToString','SteamNetworkingIdentity_ToString','ConvertPingLocationToString'):
+            return 'if ('+a[1]+' && '+a[2]+' > 0) '+a[1]+'[0]=0;'
+        if name == 'GetConfigValueInfo': return 'return nullptr;'
+        if ret == 'ESteamNetworkingGetConfigValueResult': return 'return k_ESteamNetworkingGetConfigValue_BadValue;'
+        if ret == 'ESteamNetworkingAvailability': return 'return k_ESteamNetworkingAvailability_CannotTry;'
+        if ret == 'EResult': return 'return k_EResultNoConnection;'
+        if name == 'GetConnectionUserData': return 'return -1;'
     if family == 'client':
         if name == 'CreateSteamPipe': return 'return ready ? 1 : 0;'
         if name == 'ConnectToGlobalUser': return 'return ready && ' + a[0] + ' == 1 ? 1 : 0;'
@@ -91,6 +108,10 @@ def body(family, ret, name, args):
     if family == 'screenshots':
         if name == 'HookScreenshots': return 'Guard guard; screenshots_hooked = '+a[0]+';'
         if name == 'IsScreenshotsHooked': return 'Guard guard; return screenshots_hooked;'
+    if family == 'input':
+        if name == 'Init': return 'return start_input();'
+        if name == 'Shutdown': return 'return stop_input();'
+        if name == 'GetGamepadIndexForController': return 'return -1;'
     return default
 
 # A game built with Visual C++ calls these interfaces by Visual C++'s rules, and this
@@ -145,12 +166,14 @@ def generate(source, output, preprocessed=None):
         paths = [p for p in paths if re.fullmatch('isteam'+family+r'\d*\.h', p.name)]
         for p in paths:
             text = p.read_text(errors='replace')
-            camel = {'userstats':'UserStats','remotestorage':'RemoteStorage','gameserver':'GameServer',
+            camel = {'networkingutils':'NetworkingUtils','networkingsockets':'NetworkingSockets','networkingmessages':'NetworkingMessages','userstats':'UserStats','remotestorage':'RemoteStorage','gameserver':'GameServer',
                      'matchmaking':'Matchmaking','matchmakingservers':'MatchmakingServers',
                      'ugc':'UGC','http':'HTTP','controller':'Controller','inventory':'Inventory','music':'Music','musicremote':'MusicRemote','video':'Video','applist':'AppList','htmlsurface':'HTMLSurface','unifiedmessages':'UnifiedMessages','gameserverstats':'GameServerStats','parentalsettings':'ParentalSettings','remoteplay':'RemotePlay'}.get(family,family.title())
             suffix = re.search(r'(\d+)\.h$', p.name)
             if suffix and int(suffix.group(1)) < {'user':8,'client':7,'friends':4}.get(family,1):
                 continue
+            if suffix and family in ('networkingutils','networkingsockets','networkingmessages'):
+                if family != 'networkingsockets' or suffix.group(1) != '012': continue
             expected = 'ISteam'+camel+(suffix.group(1) if suffix else '')
             effective = preprocessed if preprocessed is not None else text
             match = re.search(r'class\s+('+expected+r')\s*\{', effective)
@@ -160,7 +183,7 @@ def generate(source, output, preprocessed=None):
             if not version:
                 suffix = re.search(r'(\d+)$', base)
                 if not suffix: raise ValueError('No interface version: ' + str(p))
-                prefix = {'apps':'STEAMAPPS_INTERFACE_VERSION','gameserver':'SteamGameServer',
+                prefix = {'networkingsockets':'SteamNetworkingSockets','apps':'STEAMAPPS_INTERFACE_VERSION','gameserver':'SteamGameServer',
                           'matchmaking':'SteamMatchMaking','matchmakingservers':'SteamMatchMakingServers',
                           'remotestorage':'STEAMREMOTESTORAGE_INTERFACE_VERSION',
                           'userstats':'STEAMUSERSTATS_INTERFACE_VERSION',
@@ -188,6 +211,7 @@ def generate(source, output, preprocessed=None):
     (output/'lookup.inc').write_text('\n'.join(lookups)+'\nreturn nullptr;\n')
     flat = (source/'sdk/steam/steam_api_flat.h').read_text(errors='replace')
     flat = re.sub(r'/\*.*?\*/|//[^\n]*','',flat,flags=re.S)
+    flat = re.sub(r'(ISteamInput\s*\*)\s*(SteamAPI_SteamInput_v\d+\()', r'\1 \2', flat)
     wrappers = ['typedef uint64 uint64_steamid; typedef uint64 uint64_gameid;']
     for ret, name, params in re.findall(r'STEAMAPI_API\s+(.+?)\s+(\w+)\s*\(([^;]*)\)\s*;',flat):
         ret, params = ret.strip(), ' '.join(params.split())

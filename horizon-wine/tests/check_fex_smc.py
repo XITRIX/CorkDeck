@@ -106,6 +106,8 @@ static void reset(void)
     physical = PROT_READ | PROT_WRITE;
     view.protect = 0;
 }
+int wine_nx_runtime_verbose;
+void wine_nx_runtime_trace(const char *msg) { (void)msg; }
 int main(void)
 {
     void *base = (void *)0x400000;

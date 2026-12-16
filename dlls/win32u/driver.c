@@ -1061,7 +1061,7 @@ static void load_display_driver(void)
             extern BOOL wine_nx_drv_ShowSoftwareKeyboard( HWND );
             extern UINT wine_nx_drv_UpdateDisplayDevices( const struct gdi_device_manager *, void * );
             extern UINT wine_nx_drv_OpenGLInit( UINT, const struct opengl_funcs *, const struct opengl_driver_funcs ** );
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
             extern UINT wine_nx_drv_VulkanInit( UINT, void *, const struct vulkan_driver_funcs ** );
 #endif
             extern int wine_nx_display_devices __attribute__((weak));
@@ -1073,7 +1073,7 @@ static void load_display_driver(void)
             null_user_driver.pSetCursor            = wine_nx_drv_SetCursor;
             null_user_driver.pShowSoftwareKeyboard = wine_nx_drv_ShowSoftwareKeyboard;
             null_user_driver.pOpenGLInit           = wine_nx_drv_OpenGLInit;
-#ifdef WINE_NX_MESA_SWITCH
+#ifdef WINE_NX_VULKAN
             /* mesa-switch's NVK, presenting through VK_NN_vi_surface (winnx_vulkan.c) */
             null_user_driver.pVulkanInit           = wine_nx_drv_VulkanInit;
 #endif

@@ -33,6 +33,22 @@
 #include <time.h>
 #ifdef __SWITCH__
 #include <switch.h>
+#ifdef __SWITCH2__
+#include <assert.h>
+#ifndef static_assert
+#define static_assert _Static_assert
+#endif
+#include <kaihen.h>
+#include <switch/crypto/hmac.h>
+#include <switch/kernel/random.h>
+#include <unistd.h>
+static void dc_init(void);
+static size_t dc_compile_region(uintptr_t pc,uintptr_t *start);
+static __thread uintptr_t dc_candidate;
+static void dc_note_lock(uintptr_t addr, int locked);
+static void dc_note_add(uintptr_t addr);
+#include "box64_recycle.h"
+#endif
 #else
 #include <sched.h>
 #include <sys/mman.h>
@@ -154,6 +170,77 @@ static unsigned long long nx_now_ns(void)
 static pthread_mutex_t arena_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static int dynarec_ready;
+#ifdef __SWITCH2__
+/* Configured by the runtime before any guest threads start. */
+int wine_nx_box64_staged;
+unsigned int wine_nx_box64_published, wine_nx_box64_publish_error;
+unsigned long long wine_nx_box64_block_instructions;
+struct nx_code_gate wine_nx_code_gate;
+struct nx_reader nx_readers[NX_READERS];
+__thread struct nx_reader *nx_local_reader;
+unsigned long long wine_nx_publish_ns;
+static __thread unsigned code_depth;
+/* Set once by init_dynarec before workers can access published blocks.
+ * Without recycling, addresses stay immutable until worker shutdown. */
+int wine_nx_box64_recycle_enabled;
+static unsigned recycle_requested, recycle_tick;
+unsigned wine_nx_box64_reused;
+static unsigned high_water[NX_MAX_ARENAS];
+static int recycle_cold(void);
+
+static void recycle_pause(void) { svcSleepThread(50000); }
+
+unsigned wine_nx_box64_pin(void)
+{
+    if (!code_depth)
+    {
+        if (__atomic_load_n(&recycle_requested, __ATOMIC_RELAXED) &&
+            __atomic_exchange_n(&recycle_requested, 0, __ATOMIC_ACQUIRE) &&
+            nx_code_exclusive(&wine_nx_code_gate, recycle_pause))
+        {
+            int changed = recycle_cold();
+            nx_code_resume(&wine_nx_code_gate, changed);
+        }
+        if (!wine_nx_code_gate.legacy && !nx_local_reader) nx_claim_reader();
+        while (!nx_worker_pin(&wine_nx_code_gate)) recycle_pause();
+    }
+    ++code_depth;
+    return wine_nx_code_gate.generation;
+}
+
+void wine_nx_box64_recycle_stats(unsigned *reused, unsigned *deferred)
+{
+    /* The log thread may already be running during dynarec startup. */
+    if (!__atomic_load_n(&wine_nx_box64_recycle_enabled, __ATOMIC_RELAXED))
+    {
+        *reused = *deferred = 0;
+        return;
+    }
+    *reused = __atomic_load_n(&wine_nx_box64_reused, __ATOMIC_RELAXED);
+    *deferred = __atomic_load_n(&wine_nx_code_gate.deferred, __ATOMIC_RELAXED);
+}
+
+void wine_nx_box64_unpin(void)
+{
+    if (!--code_depth) nx_worker_unpin(&wine_nx_code_gate);
+}
+
+/* Only terminal worker teardown may abandon nested engines. They hold
+ * one shared reader pin irrespective of nesting depth. */
+void wine_nx_box64_abandon_code(void)
+{
+    if (code_depth) nx_worker_unpin(&wine_nx_code_gate);
+    code_depth = 0;
+    if (nx_local_reader) {
+        __atomic_store_n(&nx_local_reader->claimed, 0, __ATOMIC_RELEASE);
+        nx_local_reader = NULL;
+    }
+}
+
+static void *flags_code;
+static size_t flags_length;
+extern void *create_updateflags(void);
+#endif
 
 /* Pages the dynarec must not translate: the syscall/Unix-call gates, and a
  * test completion address. Written once per process, read lock-free. */
@@ -215,6 +302,9 @@ static int map_arena( struct nx_arena *arena, size_t size, int place_here, unsig
      * fails, libnx looks by probing the address space at random, which finds
      * holes outside the window: build 229 reached 150 MB that way. jitCreate
      * is also the way when the runtime is not there, as in the tests. */
+#ifdef __SWITCH2__
+    place_here = 0; /* Only libounce owns staged JIT mappings. */
+#endif
     if (place_here && &wine_nx_code_memory_map && (arena->source = memalign( 0x1000, size )))
     {
         if (wine_nx_code_memory_map( arena->source, size, &arena->code, rc ))
@@ -240,7 +330,12 @@ static int map_arena( struct nx_arena *arena, size_t size, int place_here, unsig
             *rc = res;
             return 0;
         }
+#ifdef __SWITCH2__
+        if (!arena->jit.rw_addr || arena->jit.rw_addr == arena->jit.src_addr ||
+            arena->jit.rw_addr == arena->jit.rx_addr)
+#else
         if (arena->jit.type != JitType_CodeMemory)
+#endif
         {
             jitClose( &arena->jit );
             return 0;
@@ -299,7 +394,16 @@ unsigned int wine_nx_box64_release_arenas( unsigned long long *bytes )
         if (!arena->size) continue;
 #ifdef __SWITCH__
         if (arena->code.handle && &wine_nx_code_memory_unmap) wine_nx_code_memory_unmap( &arena->code );
+#ifdef __SWITCH2__
+        else if (R_FAILED(jitClose(&arena->jit)))
+        {
+            /* The loader must not reuse memory that is still mapped. */
+            pthread_mutex_unlock(&arena_mutex);
+            return ~0u;
+        }
+#else
         else jitClose( &arena->jit );
+#endif
         free( arena->source );
         arena->source = NULL;
 #else
@@ -351,6 +455,27 @@ static int create_arena( size_t minimum )
     char message[384];
 
     if (arenas_exhausted || arena_count >= NX_MAX_ARENAS) return 0;
+#ifdef __SWITCH2__
+    /* Large games can fill 128 MiB before their first frame. Each extra
+     * arena costs staging plus backing, so grow only with heap headroom.
+     * No additional allocation is made until the existing arenas fill. */
+    if (floor > NX_ARENA_FIRST) return 0;
+    if (arena_count >= 8)
+    {
+        size_t available = heapGetFreeSize();
+        if (arena_count >= 16 || available < (1024ull << 20) + 2 * NX_ARENA_FIRST)
+        {
+            if (!arenas_full && &wine_nx_runtime_trace)
+            {
+                snprintf( message, sizeof(message), "[DYNAREC] code cache stopped at %u arenas, heap free %zu MB",
+                          arena_count, available >> 20 );
+                wine_nx_runtime_trace( message );
+            }
+            return 0;
+        }
+    }
+    size = NX_ARENA_FIRST;
+#endif
     /* An arena that could not be made is not worth asking for again on the
      * next block: measuring the window walks it a block at a time, the sizes
      * tried each create a code memory object and give it back, and all of it
@@ -427,6 +552,106 @@ static struct nx_arena *find_arena( const void *address, size_t *offset )
     }
     return NULL;
 }
+
+#ifdef __SWITCH2__
+/* Called under Box64's translator lock, before exposing a jump-table entry.
+ * The first allocation is the shared flags helper. Keep all published
+ * allocations immutable until a reader-free recycling pass. */
+int wine_nx_box64_publish(void *start, size_t size)
+{
+    size_t off;
+    struct nx_arena *arena = find_arena(start, &off);
+    Result rc = 1;
+    if (__atomic_load_n(&wine_nx_box64_publish_error, __ATOMIC_ACQUIRE)) return 0;
+    if (arena && size && start == arena->rw + off && size <= arena->size - off)
+    {
+        unsigned long long before = nx_now_ns();
+        rc = kaihenPublishJitAlias(&arena->jit, off, start, size);
+        __atomic_add_fetch(&wine_nx_publish_ns, nx_now_ns() - before, __ATOMIC_RELAXED);
+        if (R_SUCCEEDED(rc))
+        {
+            armICacheInvalidate(arena->rx + off, size);
+            if (!memcmp(arena->rx + off, start, size))
+            {
+                if (!flags_code)
+                {
+                    flags_code = arena->rx + off;
+                    flags_length = size;
+                }
+                else if (wine_nx_box64_recycle_enabled)
+                {
+                    /* next_free is unused while allocated. Only a verified
+                     * publication can make a chunk eligible for recycling. */
+                    code_chunk_at(&arena->alloc, off - CODE_ARENA_HEADER)->next_free =
+                        __atomic_load_n(&recycle_tick, __ATOMIC_RELAXED);
+                }
+                __atomic_add_fetch(&wine_nx_box64_published, 1, __ATOMIC_RELEASE);
+                return 1;
+            }
+            rc = 2;
+        }
+    }
+    __atomic_store_n(&wine_nx_box64_publish_error, rc, __ATOMIC_RELEASE);
+    if (&wine_nx_runtime_trace) wine_nx_runtime_trace("[DYNAREC] publication failed, switching to fallback");
+    return 0;
+}
+
+/* Every execution thread must invalidate its own instruction cache. Addresses
+ * seen before a recycle must be synchronized again, even at the same PC. */
+void wine_nx_box64_enter(void *start, size_t size, int instructions)
+{
+    /* Mix in the page and arena bits. Similar-sized blocks in different
+     * arenas otherwise evict each other on every interpreter handoff. */
+    static __thread void *seen[1024];
+    static __thread struct code_chunk *headers[1024];
+    static __thread unsigned generation;
+    if (wine_nx_box64_recycle_enabled && generation != wine_nx_code_gate.generation)
+    {
+        for (unsigned i = 0; i < 1024; ++i)
+            if (nx_swept(&wine_nx_code_gate, generation, (uintptr_t)seen[i]))
+                seen[i] = NULL;
+        generation = wine_nx_code_gate.generation;
+    }
+    static __thread int flags_seen, entry_reported;
+    static __thread unsigned pending_ins, pending_entries;
+    uintptr_t key = (uintptr_t)start >> 4;
+    unsigned slot = (key ^ (key >> 10) ^ (key >> 20)) & 1023;
+    if (seen[slot] != start)
+    {
+        (void)__atomic_load_n(&wine_nx_box64_published, __ATOMIC_ACQUIRE);
+        if (!flags_seen)
+        {
+            armICacheInvalidate(flags_code, flags_length);
+            flags_seen = 1;
+        }
+        armICacheInvalidate(start, size);
+        seen[slot] = start;
+        if (wine_nx_box64_recycle_enabled)
+        {
+            size_t offset;
+            struct nx_arena *a = find_arena(start, &offset);
+            headers[slot] = a && offset >= CODE_ARENA_HEADER ?
+                            code_chunk_at(&a->alloc, offset - CODE_ARENA_HEADER) : NULL;
+        }
+    }
+    if (wine_nx_box64_recycle_enabled && headers[slot])
+    {
+        unsigned tick = __atomic_load_n(&recycle_tick, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&headers[slot]->next_free, __ATOMIC_RELAXED) != tick)
+            __atomic_store_n(&headers[slot]->next_free, tick, __ATOMIC_RELAXED);
+    }
+    /* Sample the first entry immediately, then publish dispatch statistics
+     * together. These totals may lag by up to 255 entries per worker. */
+    pending_ins += instructions;
+    if (++pending_entries >= 256 || pending_ins >= 4096 || !entry_reported)
+    {
+        __atomic_add_fetch(&wine_nx_box64_native_entries, pending_entries, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&wine_nx_box64_block_instructions, pending_ins, __ATOMIC_RELAXED);
+        pending_ins = pending_entries = 0;
+        entry_reported = 1;
+    }
+}
+#endif
 
 static void init_jump_tables(void)
 {
@@ -543,6 +768,15 @@ static void init_box64_env(void)
     /* Purge ages in 10 ms ticks here (wine_nx_box64_purge_clock): 10 s, the
      * launcher's default, rather than Box64's 4096 translations. */
     box64env.dynarec_purge_age = 1000;
+#ifdef __SWITCH2__
+    /* Preserve x86 out-of-range conversion results in guest DSP code.
+     * Per-game overrides still take precedence. */
+    if (wine_nx_box64_staged)
+    {
+        box64env.dynarec_fastround = 0;
+        box64env.dynarec_purge = 1; /* profile may opt out before init */
+    }
+#endif
     apply_box64_options();
 }
 
@@ -555,9 +789,37 @@ static void init_dynarec(void)
     pthread_mutex_init( &my_context->mutex_bridge, NULL );
     init_box64_env();
     init_jump_tables();
+#ifdef __SWITCH2__
+    if (!wine_nx_box64_staged)
+    {
+        box64env.dynarec = 0;
+        return;
+    }
+    /* No live return-site patching. Recycle only outside native chains. */
+    extern int wine_nx_box64_links_enabled, wine_nx_box64_allow_returns;
+    box64env.dynarec_callret = box64env.dynarec_callret && wine_nx_box64_links_enabled &&
+                               wine_nx_box64_allow_returns;
+    if (&wine_nx_runtime_trace)
+        wine_nx_runtime_trace(box64env.dynarec_callret ? "[DYNAREC] guarded native CALL/RET" :
+                                                        "[DYNAREC] dispatcher returns");
+    __atomic_store_n(&wine_nx_box64_recycle_enabled, box64env.dynarec_purge, __ATOMIC_RELAXED);
+    if (&wine_nx_runtime_trace)
+        wine_nx_runtime_trace(wine_nx_box64_recycle_enabled ?
+                              (wine_nx_code_gate.legacy ? "[DYNAREC] legacy recycling at 96 MiB" :
+                               "[DYNAREC] per-thread recycling at 192 MiB") :
+                                                "[DYNAREC] staged recycling disabled, reader gate bypassed");
+    box64env.dynarec_purge = 0; /* never emit Box64's live purge instrumentation */
+#endif
     pthread_mutex_lock( &arena_mutex );
     dynarec_ready = create_arena( 0 );
     pthread_mutex_unlock( &arena_mutex );
+#ifdef __SWITCH2__
+    if (dynarec_ready && (!create_updateflags() || !flags_code)) dynarec_ready = 0;
+    if (dynarec_ready) dc_init();
+    if (&wine_nx_runtime_trace)
+        wine_nx_runtime_trace(dynarec_ready ? "[DYNAREC] kaiHEN staged Box64 ready" :
+                                             "[DYNAREC] kaiHEN unavailable, using fallback");
+#endif
     if (!dynarec_ready) box64env.dynarec = 0;
 }
 
@@ -566,8 +828,13 @@ static void init_dynarec(void)
 int wine_nx_box64_dynarec_init(void)
 {
     /* Every run asks; once set, dynarec_ready stays. */
+#ifndef __SWITCH2__
     if (dynarec_ready) return 1;
+#endif
     pthread_once( &init_once, init_dynarec );
+#ifdef __SWITCH2__
+    if (__atomic_load_n(&wine_nx_box64_publish_error, __ATOMIC_ACQUIRE)) return 0;
+#endif
     return dynarec_ready;
 }
 
@@ -602,11 +869,17 @@ void wine_nx_box64_dynarec_add_gate( uint32_t address )
 
     wine_nx_box64_dynarec_add_stop( address );
     if (!address || !dynarec_ready || !isJumpTableDefault64( (void *)(uintptr_t)address )) return;
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled) wine_nx_box64_pin();
+#endif
     mutex_lock( &my_context->mutex_dyndump );
     if (isJumpTableDefault64( (void *)(uintptr_t)address ) && (block = CreateEmptyBlock( address, 1, 1 )) &&
         !addJumpTableIfDefault64( (void *)(uintptr_t)address, block->block ))
         FreeDynablock( block, 0, 0 );
     mutex_unlock( &my_context->mutex_dyndump );
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled) wine_nx_box64_unpin();
+#endif
 }
 
 /* Called by FillBlock64, which runs under the translator lock. */
@@ -639,6 +912,9 @@ void wine_nx_box64_invalidate( uintptr_t addr, size_t size, int destroy )
     uintptr_t end, pos;
 
     if (!size || !dynarec_ready) return;
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled) wine_nx_box64_pin();
+#endif
     __atomic_add_fetch( &wine_nx_box64_invalidations, 1, __ATOMIC_RELAXED );
     end = size > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + size;
     size = end - addr;
@@ -686,6 +962,9 @@ void wine_nx_box64_invalidate( uintptr_t addr, size_t size, int destroy )
         }
         pos++;
     }
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled) wine_nx_box64_unpin();
+#endif
 }
 
 /* Whether a block is worth translating: the translator's passes run before it
@@ -710,6 +989,10 @@ static dynablock_t *chunk_block( const struct nx_arena *arena, uint32_t payload 
     if ((uintptr_t)db < start || (uintptr_t)db + sizeof(*db) > end) return NULL;
     return db;
 }
+
+#ifdef __SWITCH2__
+#include "box64_staged_sweep.h"
+#endif
 
 /* Called with arena_mutex held. Chunks whose quarantine is over go back to
  * their arena -- unless a thread is inside the block they held, which it may
@@ -861,6 +1144,18 @@ uintptr_t AllocDynarecMap( uintptr_t x64_addr, size_t size, int is_new )
     wine_nx_box64_purge_clock();
     now = nx_now_ns();
     pthread_mutex_lock( &arena_mutex );
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled)
+    {
+        __atomic_store_n(&recycle_tick, (unsigned)(now / 10000000ull) | 1u, __ATOMIC_RELAXED);
+        if (wine_nx_box64_dynarec_bytes >= ((wine_nx_code_gate.legacy ? 96ull : 192ull) << 20) &&
+            now - last_purge >= 1000000000ull)
+        {
+            last_purge = now;
+            __atomic_store_n(&recycle_requested, 1, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     release_quarantine_locked( now );
     if (low_on_room() && purge_needed( now )) purge_locked( now );
     offset = alloc_locked( size, &arena );
@@ -883,6 +1178,15 @@ uintptr_t AllocDynarecMap( uintptr_t x64_addr, size_t size, int is_new )
     }
     if (arena->starts) arena->starts[offset / 16 >> 3] |= 1 << (offset / 16 & 7);
     held = code_chunk_at( &arena->alloc, offset - CODE_ARENA_HEADER )->size - CODE_ARENA_HEADER;
+#ifdef __SWITCH2__
+    if (wine_nx_box64_recycle_enabled)
+    {
+        unsigned i = arena - arenas;
+        code_chunk_at(&arena->alloc, offset - CODE_ARENA_HEADER)->next_free = 0;
+        if (offset < high_water[i]) __atomic_add_fetch(&wine_nx_box64_reused, 1, __ATOMIC_RELAXED);
+        if (offset + held > high_water[i]) high_water[i] = offset + held;
+    }
+#endif
     result = (uintptr_t)arena->rw + offset;
     __atomic_add_fetch( &wine_nx_box64_dynarec_bytes, held, __ATOMIC_RELAXED );
     __atomic_add_fetch( &wine_nx_box64_code_translated, held, __ATOMIC_RELAXED );
@@ -901,6 +1205,11 @@ void FreeDynarecMap( uintptr_t addr )
     size_t offset;
 
     if (!addr) return;
+#ifdef __SWITCH2__
+    /* A reader could still be finishing a retired block. The entire arena
+     * is scanned only with exclusive access. Never recycle inline. */
+    if (wine_nx_box64_staged) return;
+#endif
     pthread_mutex_lock( &arena_mutex );
     if ((arena = find_arena( (const void *)addr, &offset )) && offset >= CODE_ARENA_HEADER)
     {
@@ -941,6 +1250,15 @@ int wine_nx_box64_code_room(void)
         release_quarantine_locked( now );
         pthread_mutex_unlock( &arena_mutex );
     }
+#ifdef __SWITCH2__
+    /* A full cache must keep requesting maintenance even when there are
+     * no more AllocDynarecMap calls to advance the cold-block clock. */
+    if (wine_nx_box64_recycle_enabled && __atomic_load_n(&arenas_full, __ATOMIC_RELAXED))
+    {
+        __atomic_store_n(&recycle_tick, (unsigned)(now / 10000000ull) | 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&recycle_requested, 1, __ATOMIC_RELEASE);
+    }
+#endif
     return !__atomic_load_n( &arenas_full, __ATOMIC_RELAXED ) || box64env.dynarec_purge;
 }
 
@@ -983,6 +1301,10 @@ void DynarecMapClearCache( void *addr, size_t size )
     if (!arena) return;
     if (size > arena->size - offset) size = arena->size - offset;
 #ifdef __SWITCH__
+#ifdef __SWITCH2__
+    /* Intermediate ClearCache calls precede final data and relocation. */
+    if (wine_nx_box64_staged) return;
+#endif
     armDCacheFlush( arena->rw + offset, size );
     armICacheInvalidate( arena->rx + offset, size );
 #else
@@ -1071,10 +1393,18 @@ int wine_nx_box64_pc_to_x86( uintptr_t pc, uintptr_t *x86 )
     struct nx_arena *arena = find_arena( (void *)pc, &offset );
     dynablock_t *db;
 
-    if (!arena || !(db = block_at( arena, offset ))) return 0;
+#ifdef __SWITCH2__
+    /* Sampling may have suspended the writer itself. Never wait here. */
+    int pinned = __atomic_load_n(&wine_nx_box64_recycle_enabled, __ATOMIC_RELAXED);
+    if (pinned && !nx_code_try_pin(&wine_nx_code_gate)) return 0;
+#endif
+    db = arena ? block_at(arena, offset) : NULL;
     /* The block's code pointers are executable-alias addresses, and so is pc. */
-    *x86 = db->done ? getX64Address( db, (uintptr_t)arena->rx + offset ) : (uintptr_t)db->x64_addr;
-    return 1;
+    if (db) *x86 = db->done ? getX64Address( db, (uintptr_t)arena->rx + offset ) : (uintptr_t)db->x64_addr;
+#ifdef __SWITCH2__
+    if (pinned) nx_code_unpin(&wine_nx_code_gate);
+#endif
+    return db != NULL;
 }
 
 int wine_nx_box64_recover_state( x64emu_t *emu, const ARM64_NT_CONTEXT *context )
@@ -1312,6 +1642,10 @@ uintptr_t getJumpTable32(void)
 
 uintptr_t getJumpTableAddress64( uintptr_t addr )
 {
+#ifdef __SWITCH2__
+    /* Compilation consumed or changed process-local state. */
+    dc_candidate=0;
+#endif
     return (uintptr_t)jump_table_entry( addr, 1 );
 }
 
@@ -1400,6 +1734,9 @@ static size_t lock_address_hash( uintptr_t addr )
 
 void addLockAddress( uintptr_t addr )
 {
+#ifdef __SWITCH2__
+    if (dc_candidate) dc_note_add(addr);
+#endif
     size_t slot, i;
 
     if (!addr || lock_addresses_saturated) return;
@@ -1420,7 +1757,7 @@ void addLockAddress( uintptr_t addr )
     lock_addresses_saturated = 1;
 }
 
-int isLockAddress( uintptr_t addr )
+static int nx_lock_query( uintptr_t addr )
 {
     size_t slot, i;
 
@@ -1435,6 +1772,15 @@ int isLockAddress( uintptr_t addr )
         slot = (slot + 1) & (NX_LOCK_ADDRESS_SLOTS - 1);
     }
     return 1;
+}
+
+int isLockAddress( uintptr_t addr )
+{
+    int locked=nx_lock_query(addr);
+#ifdef __SWITCH2__
+    if (dc_candidate) dc_note_lock(addr,locked);
+#endif
+    return locked;
 }
 
 int nLockAddressRange( uintptr_t start, size_t size )
@@ -1491,9 +1837,19 @@ int IsAddrFileMapped( uintptr_t addr, const char **filename, uintptr_t *start )
     (void)addr;
     if (filename) *filename = NULL;
     if (start) *start = 0;
+#ifdef __SWITCH2__
+    if (!filename && start) return dc_compile_region(addr,start)!=0;
+#endif
     return 0;
 }
-size_t SizeFileMapped( uintptr_t addr ) { (void)addr; return 0; }
+size_t SizeFileMapped( uintptr_t addr )
+{
+#ifdef __SWITCH2__
+    return dc_compile_region(addr,NULL);
+#else
+    (void)addr; return 0;
+#endif
+}
 int IsAddrElfOrFileMapped( uintptr_t addr ) { (void)addr; return 0; }
 int VolatileRangesContains( uintptr_t addr ) { (void)addr; return 0; }
 int VolatileOpcodesHas( uintptr_t addr ) { (void)addr; return 0; }
@@ -1501,7 +1857,14 @@ int is_addr_unaligned( uintptr_t addr ) { (void)addr; return 0; }
 /* A 64-bit SYSCALL instruction cannot occur in 32-bit guest code. */
 void EmuX64Syscall_linux( void *emu ) { EmuX64Syscall( emu ); }
 int is_addr_autosmc( uintptr_t addr ) { (void)addr; return 0; }
-int IsAddrNeedReloc( uintptr_t addr ) { (void)addr; return 0; }
+int IsAddrNeedReloc( uintptr_t addr )
+{
+#ifdef __SWITCH2__
+    return dc_compile_region(addr,NULL)!=0;
+#else
+    (void)addr; return 0;
+#endif
+}
 box64env_t *GetCurEnvByAddr( uintptr_t addr ) { (void)addr; return &box64env; }
 void writePerfMap( uintptr_t func_addr, uintptr_t code_addr, size_t code_size, const char *inst_name )
 {
@@ -1527,5 +1890,93 @@ int wine_nx_box64_sigmask( int how, const sigset_t *set, sigset_t *old )
     (void)set;
     if (old) memset( old, 0, sizeof(*old) );
     return 0;
+}
+#endif
+
+#ifdef __SWITCH2__
+#include "../vendor/box64/src/dynarec/arm64/dynarec_arm64_consts.h"
+#include "box64_disk_cache.h"
+extern int wine_nx_box64_fast_direct, wine_nx_box64_fast_ret, wine_nx_box64_links_enabled;
+extern void wine_nx_box64_link(void), wine_nx_box64_direct(void), wine_nx_box64_ret(void), wine_nx_box64_ret_fast(void);
+
+void nx_cache_image(const void *start, size_t length, uintptr_t image, size_t span)
+{
+    if (!start || !length || length > (512ull<<20) ||
+        !access(DC_ROOT "/disable-box64-cache.txt",F_OK)) return;
+    /* Hash only a mapped, readable PE code section. The cache is never
+     * used for writable sections, guest heaps or dynamically loaded DLLs. */
+    uintptr_t at=(uintptr_t)start, end=at+length;
+    while (at<end) {
+        MemoryInfo m;
+        u32 page;
+        if (R_FAILED(svcQueryMemory(&m,&page,at)) || !(m.perm & Perm_R) ||
+            m.addr+m.size<=at) return;
+        at=m.addr+m.size;
+    }
+    if (!image || span>0x7fffffff || (uintptr_t)start-image>=span ||
+        length>span-((uintptr_t)start-image)) return;
+    dc_key.image_base=image;
+    dc_key.span=span;
+    dc_key.base=(uintptr_t)start;
+    dc_key.length=length;
+    sha256CalculateHash(dc_key.image,start,length);
+}
+
+static void dc_init(void)
+{
+    if (!dc_key.length) {
+        if (&wine_nx_runtime_trace) wine_nx_runtime_trace("[BOX64-CACHE] no eligible EXE section or disabled");
+        return;
+    }
+    unsigned long long started=nx_now_ns();
+    MemoryInfo m;
+    u32 page;
+    if (R_FAILED(svcQueryMemory(&m,&page,(uintptr_t)dc_init)) || !(m.perm & Perm_R) ||
+        !m.size || m.size>(128ull<<20)) {
+        if (&wine_nx_runtime_trace) wine_nx_runtime_trace("[BOX64-CACHE] cannot identify runtime");
+        return;
+    }
+    sha256CalculateHash(dc_key.runtime,(void *)m.addr,m.size);
+    int options[NX_BOX64_OPTION_COUNT+3]={wine_nx_box64_links_enabled,
+        wine_nx_box64_fast_direct,wine_nx_box64_fast_ret};
+    for (unsigned i=0;i<NX_BOX64_OPTION_COUNT;i++)
+        if (nx_box64_values[i]) options[i+3]=*nx_box64_values[i];
+    sha256CalculateHash(dc_key.options,options,sizeof(options));
+    dc_symbols[1]=(uintptr_t)wine_nx_box64_link;
+    dc_symbols[2]=(uintptr_t)wine_nx_box64_direct;
+    dc_symbols[3]=(uintptr_t)wine_nx_box64_ret;
+    dc_symbols[4]=(uintptr_t)wine_nx_box64_ret_fast;
+    dc_symbols[5]=(uintptr_t)native_epilog;
+    dc_symbols[6]=(uintptr_t)native_next;
+    dc_symbols[7]=(uintptr_t)create_updateflags();
+    /* The pinned constants table consists of helper addresses and readonly
+     * SIMD masks. Exclude live jump tables, context and generated flags. */
+    _Static_assert(8+const_last<=DC_SYMBOLS,"Box64 helper table grew");
+    for (unsigned i=1;i<const_last;i++) {
+        if (i==const_updateflags_arm64 || (i>=const_jmptbl32 && i<=const_context)) continue;
+        dc_symbols[8+i]=getConst((arm64_consts_t)i);
+    }
+    dc_open();
+    char msg[144];
+    snprintf(msg,sizeof(msg),"[BOX64-CACHE] active=%d loaded=%u rejected=%u bytes=%u open_ms=%llu",
+             !!dc_data,dc_loaded,dc_rejected,dc_used,(nx_now_ns()-started)/1000000);
+    if (&wine_nx_runtime_trace) wine_nx_runtime_trace(msg);
+}
+
+void nx_cache_stats(unsigned *hits,unsigned *added,unsigned *rejected)
+{
+    *hits=__atomic_load_n(&dc_hits,__ATOMIC_RELAXED);
+    *added=__atomic_load_n(&dc_added,__ATOMIC_RELAXED);
+    *rejected=__atomic_load_n(&dc_rejected,__ATOMIC_RELAXED);
+}
+
+int nx_cache_finish(void)
+{
+    if (!dc_data) return 0;
+    int result=dc_added ? (dc_save() ? 1 : -1) : 0;
+    free(dc_data); dc_data=NULL;
+    free(dc_index); dc_index=NULL;
+    memset(dc_secret,0,sizeof(dc_secret));
+    return result;
 }
 #endif

@@ -70,7 +70,7 @@ static void test_settings( const char *dir )
 
     load_text( &kv, "" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync && settings.fex && settings.four_cores &&
+    assert( settings.fast_sync == LAUNCHER_DEFAULT_FAST_SYNC && settings.fex && settings.four_cores &&
             settings.d3d == LAUNCHER_D3D_DXVK );
     load_text( &kv, "four-cores=0\n" );
     launcher_settings_read( &kv, &settings );
@@ -100,10 +100,13 @@ static void test_settings( const char *dir )
     launcher_settings_read( &kv, &back );
     assert( back.fast_sync );
     settings.fast_sync = 0;
-    assert( launcher_settings_write( &kv, &settings ) && !strstr( kv.text, "sync=" ) );
+    assert( launcher_settings_write( &kv, &settings ) );
+    launcher_settings_read( &kv, &back );
+    assert( !back.fast_sync );
+    assert( !!strstr( kv.text, "sync=standard" ) == LAUNCHER_DEFAULT_FAST_SYNC );
     load_text( &kv, "sync=fsync\n" );
     launcher_settings_read( &kv, &settings );
-    assert( !settings.fast_sync );
+    assert( settings.fast_sync == LAUNCHER_DEFAULT_FAST_SYNC );
 
     assert( launcher_settings_path( "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.EXE", path, sizeof(path) ) );
     assert( !strcmp( path, "sdmc:/switch/wine/drive_c/nfsu2/SPEED2.wine-nx.txt" ) );
@@ -217,6 +220,7 @@ static void test_settings( const char *dir )
     load_text( &kv, "# written by hand\n" );
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
     settings.own_controls = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;
     strcpy( settings.title, "Need for Speed" );
@@ -236,6 +240,7 @@ static void test_settings( const char *dir )
     /* Back to the global settings: only the comment stays; without it the file goes. */
     memset( &settings, 0, sizeof(settings) );
     settings.fex = settings.four_cores = 1;
+    settings.fast_sync = LAUNCHER_DEFAULT_FAST_SYNC;
     settings.d3d = LAUNCHER_D3D_DXVK;
     settings.verbose = settings.profile = settings.framebuffer = settings.own_controls = -1;
     settings.vsync = settings.lsfg_performance = settings.lsfg_flow = 1;

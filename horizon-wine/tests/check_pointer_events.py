@@ -236,7 +236,13 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='wine-nx-pointer-') as temp:
     src = Path(temp) / 'test.c'
     exe = Path(temp) / 'test'
+    # Darwin uses weak_import for optional undefined symbols.
+    import sys
+    optional = []
+    if sys.platform == 'darwin':
+        optional = ['-Wl,-U,_wine_nx_' + name for name in ('keyboard_open','osk_clock','osk_next_key')]
+        events = events.replace('__attribute__((weak))', '__attribute__((weak_import))')
     src.write_text(fixture + defines + events + tests)
     subprocess.run(['cc', '-g', '-Wall', '-Werror', '-Wno-unused-function', '-fsanitize=address,undefined',
-                    str(src), '-o', str(exe)], check=True)
+                    *optional, str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

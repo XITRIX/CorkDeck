@@ -7,7 +7,10 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT HUP INT TERM
 cc=${CC:-cc}
-flags='-std=gnu11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie'
+flags='-std=gnu11 -Wall -Wextra -Werror -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer'
+if [ "$(uname -s)" != Darwin ]; then flags="$flags -fno-pie -no-pie"; fi
 
 $cc $flags "$root/tests/app_settings.c" "$root/source/app/app_settings.c" -o "$build/app_settings"
 "$build/app_settings"
+$cc $flags -D__SWITCH2__ "$root/tests/app_settings.c" "$root/source/app/app_settings.c" -o "$build/app_settings-switch2"
+"$build/app_settings-switch2"

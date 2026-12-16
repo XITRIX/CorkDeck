@@ -36,6 +36,7 @@ void steam_ui_stop(void);
 int steam_ui_restart(void);
 int steam_ui_resume(uint32_t app_id);
 int steam_ui_online(void);
+int steam_ui_repair_libraries(struct ui *,uint32_t,unsigned);
 /* Whether Steam is downloading, installing or removing that game right now. */
 int steam_ui_busy(uint32_t app_id);
 /* After the shell removed a game's files: the account's list has it as not

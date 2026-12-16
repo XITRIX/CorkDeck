@@ -49,12 +49,33 @@ static int counted_pthread_key_create( pthread_key_t *key, void (*destroy)(void 
     __atomic_add_fetch( &key_creations, 1, __ATOMIC_RELAXED );
     return key_failure ? ENOMEM : pthread_key_create( key, destroy );
 }}
+#define __SWITCH2__
+volatile int wine_nx_quit_requested;
+void wine_nx_quit_point(void) {{ abort(); }}
+static _Thread_local int reject_clear;
+static int checked_set( pthread_key_t key, const void *value )
+{{
+    return !value && reject_clear ? EINVAL : pthread_setspecific( key, value );
+}}
+#define pthread_setspecific checked_set
 #define pthread_once counted_pthread_once
 #define pthread_key_create counted_pthread_key_create
 #include "{source.as_posix()}"
 #undef pthread_key_create
 #undef pthread_once
+#undef pthread_setspecific
 #undef NtCurrentTeb
+static _Thread_local int guest_running;
+void wine_nx_post_pipeline(const char *phase, unsigned long long pc, unsigned long long target, unsigned int code, unsigned long long arg)
+{{
+    assert(!strcmp(phase, guest_running ? "guest-return" : "guest-enter"));
+    guest_running = !guest_running;
+}}
+static int last_timeout;
+void nx_crash_progress(unsigned int tid, uint64_t entry, uint64_t rip, uint64_t rsp, uint64_t executed, int timeout)
+{{
+    last_timeout = timeout;
+}}
 
 static void *horizon_start, *horizon_end;
 static ULONG_PTR read_address;
@@ -396,11 +417,13 @@ static void test_engine_exits_and_callbacks(void)
     for (i = 0; i < 8; i++) engine_state_return.mmx[i] = 0xd000 + i;
     engine_replace_state = TRUE;
     assert( run_guest( &run ) == STATUS_TIMEOUT );
+    assert( last_timeout );
     assert( run.exit_kind == WINEBOX64EC_EXIT_NONE );
     for (i = 0; i < 8; i++) main_context()->FltSave.FloatRegisters[i].Low = 0xe000 + i;
     engine_replace_state = FALSE;
     engine_status = STATUS_EMULATION_SYSCALL;
     assert( run_guest( &run ) == STATUS_SUCCESS );
+    assert( !last_timeout );
     for (i = 0; i < 8; i++) assert( engine_state_seen.mmx[i] == 0xd000 + i );
     engine_probe_read = engine_probe_native = 0;
 
@@ -559,22 +582,44 @@ static void test_thread_ownership(void)
     reset.thread = main_thread_token;
     assert( reset_state( &reset ) == STATUS_SUCCESS );
     term.handle = (ULONG_PTR)NtCurrentThread();
+    reject_clear = 1;
+    assert( term_thread( &term ) == STATUS_UNSUCCESSFUL );
+    assert( reset_state( &reset ) == STATUS_SUCCESS );
+    reject_clear = 0;
     assert( term_thread( &term ) == STATUS_SUCCESS );
+    assert( !wine_nx_box64_release_worker() );
     assert( reset_state( &reset ) == STATUS_INVALID_PARAMETER );
     pthread_cond_destroy( &remote.cond );
     pthread_mutex_destroy( &remote.mutex );
 }}
 
-static pthread_barrier_t key_barrier;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static unsigned int arrived;
+enum {{ workers = 8 }};
 
 static void *initialize_key_concurrently( void *unused )
 {{
     unsigned int i;
 
     (void)unused;
-    pthread_barrier_wait( &key_barrier );
+    pthread_mutex_lock( &gate );
+    if (++arrived == workers) pthread_cond_broadcast( &ready );
+    while (arrived < workers) pthread_cond_wait( &ready, &gate );
+    pthread_mutex_unlock( &gate );
     for (i = 0; i < 10000; i++) assert( !initialize_thread_key() );
     assert( !current_thread( 1 ) );
+    for (i = 0; i < 256; i++)
+    {{
+        struct amd64_thread *state = calloc( 1, sizeof(*state) );
+        assert( state && !pthread_setspecific( thread_key, state ) );
+        reject_clear = 1;
+        assert( wine_nx_box64_release_worker() < 0 );
+        assert( pthread_getspecific( thread_key ) == state );
+        reject_clear = 0;
+        assert( wine_nx_box64_release_worker() == 1 );
+        assert( !wine_nx_box64_release_worker() );
+    }}
     return NULL;
 }}
 
@@ -586,13 +631,11 @@ int main( int argc, char **argv )
 
         if (!strcmp( argv[1], "--concurrent" ))
         {{
-            pthread_t threads[8];
+            pthread_t threads[workers];
 
-            assert( !pthread_barrier_init( &key_barrier, NULL, 8 ) );
-            for (i = 0; i < 8; i++)
+            for (i = 0; i < workers; i++)
                 assert( !pthread_create( &threads[i], NULL, initialize_key_concurrently, NULL ) );
-            for (i = 0; i < 8; i++) assert( !pthread_join( threads[i], NULL ) );
-            pthread_barrier_destroy( &key_barrier );
+            for (i = 0; i < workers; i++) assert( !pthread_join( threads[i], NULL ) );
             assert( key_creations == 1 );
             before = once_calls;
             for (i = 0; i < 10000; i++) assert( !initialize_thread_key() );

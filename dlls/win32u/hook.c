@@ -58,6 +58,74 @@ static const char *debugstr_hook_id( unsigned int id )
     return hook_names[id - WH_MINHOOK];
 }
 
+#ifdef __SWITCH2__
+/* Horizon has no server hook table. Keep current-thread input callbacks
+ * local and let Wine's existing callback path marshal them to user32.
+ * The handle orders registrations even when a callback removes itself. */
+static __thread struct nx_input_hook
+{
+    UINT serial;
+    INT id;
+    HOOKPROC proc;
+    BOOL unicode;
+} nx_hooks[16];
+
+static BOOL nx_input_id(INT id)
+{
+    return id == WH_KEYBOARD || id == WH_MOUSE;
+}
+
+static struct nx_input_hook *nx_find_hook(INT id, UINT before, HOOKPROC proc)
+{
+    struct nx_input_hook *best = NULL;
+    for (unsigned i = 0; i < ARRAY_SIZE(nx_hooks); ++i)
+    {
+        struct nx_input_hook *h = &nx_hooks[i];
+        if (h->serial && h->id == id && h->serial < before &&
+            (!proc || h->proc == proc) && (!best || h->serial > best->serial))
+            best = h;
+    }
+    return best;
+}
+
+static HHOOK nx_register_hook(INT id, HOOKPROC proc, BOOL ansi)
+{
+    static UINT next = 0x6a000000;
+    extern void wine_nx_runtime_trace(const char *) __attribute__((weak));
+    for (unsigned i = 0; i < ARRAY_SIZE(nx_hooks); ++i)
+    {
+        if (nx_hooks[i].serial) continue;
+        UINT serial = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+        if (serial >= 0x6b000000) break;
+        nx_hooks[i] = (struct nx_input_hook){serial, id, proc, !ansi};
+        if (wine_nx_runtime_trace)
+            wine_nx_runtime_trace(id == WH_KEYBOARD ? "[NXHOOK] thread keyboard registered" :
+                                                      "[NXHOOK] thread mouse registered");
+        return (HHOOK)(ULONG_PTR)serial;
+    }
+    RtlSetLastWin32Error(ERROR_NOT_ENOUGH_MEMORY);
+    return NULL;
+}
+
+static BOOL nx_remove_hook(HHOOK handle, INT id, HOOKPROC proc)
+{
+    struct nx_input_hook *h = NULL;
+    if (handle)
+    {
+        for (unsigned i = 0; i < ARRAY_SIZE(nx_hooks); ++i)
+            if (nx_hooks[i].serial == (ULONG_PTR)handle) h = &nx_hooks[i];
+    }
+    else if (proc) h = nx_find_hook(id, ~0u, proc);
+    if (!h)
+    {
+        RtlSetLastWin32Error(ERROR_INVALID_HOOK_HANDLE);
+        return FALSE;
+    }
+    *h = (struct nx_input_hook){0};
+    return TRUE;
+}
+#endif
+
 BOOL is_hooked( INT id )
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
@@ -65,6 +133,9 @@ BOOL is_hooked( INT id )
     BOOL ret = TRUE;
     UINT status;
 
+#ifdef __SWITCH2__
+    if (nx_input_id(id)) return nx_find_hook(id, ~0u, NULL) != NULL;
+#endif
     while ((status = get_shared_queue( &lock, &queue_shm )) == STATUS_PENDING)
         ret = queue_shm->hooks_count[id - WH_MINHOOK] > 0;
 
@@ -114,6 +185,10 @@ HHOOK WINAPI NtUserSetWindowsHookEx( HINSTANCE inst, UNICODE_STRING *module, DWO
         }
     }
 
+#ifdef __SWITCH2__
+    if (nx_input_id(id) && tid && tid == GetCurrentThreadId())
+        return nx_register_hook(id, proc, ansi);
+#endif
     SERVER_START_REQ( set_hook )
     {
         req->id        = id;
@@ -148,6 +223,9 @@ BOOL WINAPI NtUserUnhookWindowsHookEx( HHOOK handle )
 {
     NTSTATUS status;
 
+#ifdef __SWITCH2__
+    if (((ULONG_PTR)handle >> 24) == 0x6a) return nx_remove_hook(handle, 0, NULL);
+#endif
     SERVER_START_REQ( remove_hook )
     {
         req->handle = wine_server_user_handle( handle );
@@ -168,6 +246,9 @@ BOOL WINAPI NtUserUnhookWindowsHook( INT id, HOOKPROC proc )
 
     TRACE( "%s %p\n", debugstr_hook_id(id), proc );
 
+#ifdef __SWITCH2__
+    if (nx_input_id(id)) return nx_remove_hook(NULL, id, proc);
+#endif
     SERVER_START_REQ( remove_hook )
     {
         req->handle = 0;
@@ -359,6 +440,31 @@ static LRESULT call_hook( struct win_hook_params *info, const WCHAR *module, siz
 /***********************************************************************
  *	     NtUserCallNextHookEx (win32u.@)
  */
+#ifdef __SWITCH2__
+static __thread INT nx_active_id;
+
+static LRESULT nx_dispatch_hook(INT id, UINT before, INT code, WPARAM wp, LPARAM lp, BOOL unicode, size_t size)
+{
+    struct nx_input_hook *h = nx_find_hook(id, before, NULL);
+    struct win_hook_params info = {0};
+    INT previous = nx_active_id;
+    LRESULT result;
+    if (!h) return 0;
+    info.handle = (HHOOK)(ULONG_PTR)h->serial;
+    info.proc = (void *)h->proc;
+    info.id = id;
+    info.code = code;
+    info.wparam = wp;
+    info.lparam = lp;
+    info.prev_unicode = unicode;
+    info.next_unicode = h->unicode;
+    nx_active_id = id;
+    result = call_hook(&info, NULL, size, 0, FALSE);
+    nx_active_id = previous;
+    return result;
+}
+#endif
+
 LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARAM lparam )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
@@ -367,6 +473,11 @@ LRESULT WINAPI NtUserCallNextHookEx( HHOOK hhook, INT code, WPARAM wparam, LPARA
 
     memset( &info, 0, sizeof(info) );
 
+#ifdef __SWITCH2__
+    if (nx_input_id(nx_active_id) && ((ULONG_PTR)thread_info->hook >> 24) == 0x6a)
+        return nx_dispatch_hook(nx_active_id, (UINT)(ULONG_PTR)thread_info->hook,
+                                code, wparam, lparam, thread_info->hook_unicode, 0);
+#endif
     SERVER_START_REQ( get_hook_info )
     {
         req->handle = wine_server_user_handle( thread_info->hook );
@@ -435,6 +546,9 @@ LRESULT call_message_hooks( INT id, INT code, WPARAM wparam, LPARAM lparam, size
 
     user_check_not_lock();
 
+#ifdef __SWITCH2__
+    if (nx_input_id(id)) return nx_dispatch_hook(id, ~0u, code, wparam, lparam, TRUE, lparam_size);
+#endif
     if (!is_hooked( id ))
     {
         TRACE( "skipping hook %s\n", hook_names[id - WH_MINHOOK] );

@@ -27,6 +27,7 @@
 #endif
 
 #include "launcher.h"
+#include "launcher_shipping.h"
 #ifdef WINE_NX_HAS_EMBEDDED_LOGO
 #include "forwarder.h"
 #endif
@@ -1272,6 +1273,9 @@ static void save_look( struct launcher *l );
 
 static void quick_setup( struct launcher *l )
 {
+#ifdef __SWITCH2__
+    launcher_dlls_open( l->dlls );
+#else
     int result = launcher_setup_run( &l->ui, l->options, l->logo, l->dlls );
     launcher_kv_set( &l->look, "setup-offered", "1" );
     if (result) launcher_kv_set( &l->look, "setup-complete", "1" );
@@ -1281,10 +1285,12 @@ static void quick_setup( struct launcher *l )
         l->options->reboot_requested = 1;
         l->ui.running = 0;
     }
+#endif
 }
 
 static void offer_quick_setup( struct launcher *l )
 {
+#ifndef __SWITCH2__
     const struct setup_boot_manifest *manifest;
     char bundle_id[40], prompted[40] = "";
     if (!l->options->install_forwarder) return;
@@ -1304,6 +1310,7 @@ static void offer_quick_setup( struct launcher *l )
     launcher_kv_set( &l->look, "setup-boot-prompted", bundle_id );
     save_look( l );
     quick_setup( l );
+#endif
 }
 
 static int confirm_forwarder( struct launcher *l )
@@ -1461,6 +1468,12 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
     char path[512];
 
     launcher_log( "[SHELL] Play: %s", p->path );
+    if (l->options->guest_memory_error)
+    {
+        launcher_log( "[SHELL] Play stopped: %s", l->options->guest_memory_error );
+        ui_message( ui, "Windows launch unavailable", l->options->guest_memory_error );
+        return 0;
+    }
     if (!file_exists( p->path ) || l->options->machine_of( p->path, &p->machine ))
     {
         struct stat st;
@@ -1496,7 +1509,9 @@ static int start_program( struct launcher *l, struct program *p, char *target, s
             !game_language_find( language ))
             language[0] = 0;
         steam_local_game_language( language );
-        result = steam_local_prepare( l->options->runtime_dir, p->path, p->machine );
+        char shipping[512];
+        const char *exe = launcher_shipping_target( p->path, shipping, sizeof(shipping), l->options->machine_of );
+        result = steam_local_prepare( l->options->runtime_dir, exe, p->machine );
         if (result == STEAM_LOCAL_PAYLOAD_MISSING)
             launcher_log( "[STEAM LOCAL] optional component not installed; keeping original SDK" );
         else if (result > STEAM_LOCAL_READY)

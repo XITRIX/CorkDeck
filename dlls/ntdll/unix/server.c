@@ -359,6 +359,7 @@ static inline unsigned int wait_reply( int reply_fd, struct __server_request_inf
 #ifdef __SWITCH__
 /* Request counts and latency for the runtime's [SERVER] report. */
 int horizon_server_profile_enabled;
+unsigned int wine_nx_select_direct, wine_nx_select_pipe;
 unsigned int wine_nx_server_request_count = REQ_NB_REQUESTS;
 unsigned int wine_nx_server_calls[REQ_NB_REQUESTS];
 unsigned long long wine_nx_server_ticks[REQ_NB_REQUESTS];
@@ -368,17 +369,29 @@ static int horizon_sync_call( struct __server_request_info *req )
 {
     extern volatile int wine_nx_quit_requested __attribute__((weak));
     extern void wine_nx_quit_point(void) __attribute__((weak));
-    union { unsigned long long align; unsigned char bytes[1024]; } data;
-    unsigned int size = 0;
+    /* ARM64 supplies native and optional guest suspension snapshots even
+     * for ordinary waits. Bound the fixed part independently of the tail. */
+    union { unsigned long long align; unsigned char bytes[1024 + 2 * sizeof(struct context_data)]; } data;
+    unsigned int size = 0, limit = 1024;
 
     if (!horizon_fast_sync_enabled) return 0;
     if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
     switch (req->u.req.request_header.req)
     {
     case REQ_select:
-        if (req->u.req.request_header.request_size != sizeof(union apc_result) + req->u.req.select_request.size)
-            return 0;
+    {
+        unsigned int op = req->u.req.select_request.size;
+        unsigned int total = req->u.req.request_header.request_size;
+        if (op > limit - sizeof(union apc_result) || total < sizeof(union apc_result) + op) return 0;
+        unsigned int tail = total - sizeof(union apc_result) - op;
+        if (tail)
+        {
+            if (tail != sizeof(struct context_data) && tail != 2 * sizeof(struct context_data)) return 0;
+            if (!req->reply_data || req->u.req.request_header.reply_size < sizeof(union apc_call) + tail) return 0;
+            limit += tail;
+        }
         break;
+    }
     case REQ_event_op:
     case REQ_query_event:
     case REQ_release_mutex:
@@ -389,10 +402,10 @@ static int horizon_sync_call( struct __server_request_info *req )
     default:
         return 0;
     }
-    if (req->u.req.request_header.request_size > sizeof(data.bytes)) return 0;
+    if (req->u.req.request_header.request_size > limit) return 0;
     for (unsigned int i = 0; i < req->data_count; i++)
     {
-        if (req->data[i].size > sizeof(data.bytes) - size) return 0;
+        if (req->data[i].size > limit - size) return 0;
         if (req->data[i].size) memcpy( data.bytes + size, req->data[i].ptr, req->data[i].size );
         size += req->data[i].size;
     }
@@ -431,7 +444,10 @@ unsigned int server_call_unlocked( void *req_ptr )
 #endif
 
 #ifdef __SWITCH__
-    if (horizon_sync_call( req )) ret = req->u.reply.reply_header.error;
+    int direct = horizon_sync_call( req );
+    if (code == REQ_select)
+        __atomic_add_fetch( direct ? &wine_nx_select_direct : &wine_nx_select_pipe, 1, __ATOMIC_RELAXED );
+    if (direct) ret = req->u.reply.reply_header.error;
     else
 #endif
     if (!(ret = send_request( data->request_fd, req )))
@@ -1005,6 +1021,9 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
 unsigned int server_wait( const union select_op *select_op, data_size_t size, UINT flags,
                           const LARGE_INTEGER *timeout )
 {
+#ifdef __SWITCH2__
+    unsigned before_sleep = nx_wait_sleeps;
+#endif
     timeout_t abs_timeout = timeout ? timeout->QuadPart : TIMEOUT_INFINITE;
     unsigned int ret;
     struct user_apc apc;
@@ -1023,7 +1042,16 @@ unsigned int server_wait( const union select_op *select_op, data_size_t size, UI
     /* A test on Windows 2000 shows that Windows always yields during
        a wait, but a wait that is hit by an event gets a priority
        boost as well.  This seems to model that behavior the closest.  */
-    if (ret == STATUS_TIMEOUT) NtYieldExecution();
+    if (ret == STATUS_TIMEOUT)
+    {
+#ifdef __SWITCH2__
+        /* A direct timed wait already relinquished its core. Avoid another
+         * migration on return. Polls and unqueued waits still yield. */
+        if (abs_timeout && nx_wait_sleeps != before_sleep) nx_wait_skipped++;
+        else
+#endif
+        NtYieldExecution();
+    }
     return ret;
 }
 

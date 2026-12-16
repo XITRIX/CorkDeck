@@ -30,6 +30,7 @@ struct steam_install_callbacks { void *context;int (*tick)(void *);void (*progre
     int (*discard_requested)(void *); };
 /* Interrupted transfers retain validated staging. Explicit discard removes all
  * AppID installation cache after network/SD workers have stopped. */
+int steam_install_repair_libraries(struct steam_backend *,const char *,uint32_t,const struct steam_install_callbacks *,unsigned);
 int steam_install_run(struct steam_backend *,const char *root,uint32_t,const struct steam_install_callbacks *);
 void steam_install_discard(const char *,struct steam_download_view *,const struct steam_install_callbacks *);
 int steam_install_present(const char *root,uint32_t app);

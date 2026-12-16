@@ -3,7 +3,13 @@
 .global wine_nx_fex_continue_context
 .type wine_nx_fex_continue_context, %function
 wine_nx_fex_continue_context:
+#ifdef __SWITCH2__
+    /* A debugger breakpoint need not reach the user exception entry.
+     * The wrapper recognizes this exact PC and restores all registers. */
+    .inst 0x0000fec0 // udf #0xfec0
+#else
     brk #0xfec0
+#endif
     b .
 .size wine_nx_fex_continue_context, . - wine_nx_fex_continue_context
 

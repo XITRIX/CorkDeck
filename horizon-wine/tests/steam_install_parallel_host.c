@@ -110,7 +110,7 @@ void fixture_pool_destroy(struct steam_cdn *p) {
 static void small_manifest(const char *root,unsigned int files,int mixed){
   unsigned char payload[32768],metadata[128],mapping[1024],chunk[128],sha[20],end[4];
   struct steam_wire_writer pay={payload,sizeof(payload),0,0},meta={metadata,sizeof(metadata),0,0};
-  char path[1024],name[64];unsigned int i;FILE *f;
+  char path[1024],name[128];unsigned int i;FILE *f;
   fixtures(root); /* also constructs both real encrypted CDN chunks */
   for(i=0;i<files;++i){
     struct steam_wire_writer map={mapping,sizeof(mapping),0,0},w={chunk,sizeof(chunk),0,0};
@@ -118,6 +118,7 @@ static void small_manifest(const char *root,unsigned int files,int mixed){
     size_t size=mixed&&i==9 ? 128 : mixed&&(i==7||i==8) ? 0 : 64;
     unsigned int part,parts=size==128 ? 2 : size ? 1 : 0;
     snprintf(name,sizeof(name),i ? "tiny/%03u.dat" : "game.exe",i);
+    if(mixed==4 && i==1) strcpy(name,UE_THIRD "Vorbis/Win64/VS2015/libvorbisfile_64.dll");
     if(mixed){
       if(i==7)strcpy(name,"dir");
       if(i==8)strcpy(name,"dir/empty.dat");
@@ -140,8 +141,10 @@ static void small_manifest(const char *root,unsigned int files,int mixed){
     }
     steam_wire_bytes(&pay,1,mapping,map.size);
   }
-  steam_wire_uint(&meta,1,124);steam_wire_uint(&meta,2,999);steam_wire_uint(&meta,4,0);steam_wire_uint(&meta,5,files*64);
-  snprintf(path,sizeof(path),"%s/steam/manifests/123/124-999.manifest",root);f=fopen(path,"wb");assert(f);
+  steam_wire_uint(&meta,1,mixed==4 ? 9876 : 124);steam_wire_uint(&meta,2,999);steam_wire_uint(&meta,4,0);steam_wire_uint(&meta,5,files*64);
+  snprintf(path,sizeof(path),"%s/steam/manifests/%s",root,
+           mixed==4 ? "7654/9876-999.manifest" : "123/124-999.manifest");
+  assert(parents(path));f=fopen(path,"wb");assert(f);
   section(f,0x71f617d0,payload,pay.size);section(f,0x1f4812be,metadata,meta.size);section(f,0x1b81b817,sha,20);
   put32(end,0x32c415ab);assert(fwrite(end,1,4,f)==4&&!fclose(f));
 }
@@ -204,6 +207,53 @@ static void small_installer_tests(void){
    for(i=0;i<sizeof(dirs)/sizeof(*dirs);++i){snprintf(path,sizeof(path),"%s/%s",root,dirs[i]);assert(!rmdir(path));}}
   assert(!rmdir(root));puts("40 small-file installs across metadata batches: concurrency 1/2/4/16, shared auth, exact SD bytes, executable registration, interruption/resume and explicit discard passed");
 }
+static void repair_tests(void) {
+  char root[]="/tmp/steam-repair-XXXXXX", folder[1024], marker[1024], dll[1024], exe[1024];
+  struct steam_backend b={.account=99,.concurrency=2};
+  struct steam_install_callbacks cb={.tick=fixture_tick,.progress=fixture_progress};
+  unsigned char saved[64];
+  assert(mkdtemp(root));
+  small_manifest(root,3,4);
+  assert(steam_storage_plan(root,7654,"Fixture",folder) && mkdirs(folder));
+  assert(path(marker,sizeof(marker),folder,"autorun-steam-install.ini"));
+  assert(path(dll,sizeof(dll),folder,UE_THIRD "Vorbis/Win64/VS2015/libvorbisfile_64.dll"));
+  assert(path(exe,sizeof(exe),folder,"game.exe"));
+  assert(steam_storage_record(root,7654,folder));
+  /* Only the two installed depots are eligible. A different owner or
+   * one stale manifest must prevent any partial repair. */
+  {
+    struct steam_app catalog = {.count=3, .depots={
+      {.id=22,.manifest=33}, {.id=44,.manifest=55}, {.id=66,.manifest=77}}};
+    FILE *f=fopen(marker,"w");
+    assert(f && fputs("autorun_steam_install=1\nappid=7654\ndepot.66=77\ndepot.44=55\n",f)>=0 && !fclose(f));
+    assert(!repair_depots(folder,&catalog,123));
+    catalog.depots[1].manifest++;
+    assert(!repair_depots(folder,&catalog,7654));
+    catalog.depots[1].manifest--;
+    assert(repair_depots(folder,&catalog,7654));
+    assert(catalog.count==2 && catalog.depots[0].id==44 && catalog.depots[1].id==66);
+  }
+  requests=auth_required=0;
+  for(unsigned rev=998;rev<=999;rev++) {
+    FILE *f=fopen(marker,"w");
+    assert(f && fprintf(f,"autorun_steam_install=1\nappid=7654\ndepot.9876=%u\n",rev)>0 && !fclose(f));
+    if(rev==998) {
+      assert(!steam_install_repair_libraries(&b,root,7654,&cb,7));
+      assert(!requests && access(dll,F_OK));
+    }
+  }
+  assert(steam_install_repair_libraries(&b,root,7654,&cb,7));
+  assert(requests==1 && result.total==64 && access(exe,F_OK));
+  FILE *f=fopen(dll,"rb");
+  assert(f && fread(saved,1,64,f)==64 && !memcmp(saved,data+64,64) && !fclose(f));
+  f=fopen(dll,"wb");
+  assert(f && fputs("keep",f)>=0 && !fclose(f));
+  assert(steam_install_repair_libraries(&b,root,7654,&cb,7));
+  f=fopen(dll,"rb");
+  assert(f && fread(saved,1,64,f)==4 && !memcmp(saved,"keep",4) && !fclose(f));
+  assert(requests==1 && !result.total && !steam_storage_uninstall(root,7654,NULL,NULL));
+}
+
 int main(void) {
   char root[] = "/tmp/steam-parallel-install-XXXXXX", stage[1024], final[1024],
        name[1152];
@@ -213,6 +263,8 @@ int main(void) {
                                        .progress = fixture_progress};
   unsigned char readback[128];
   unsigned int i;
+  repair_tests();
+  requests=0;
   assert(!serial_fixture_main());
   small_installer_tests();
   assert(mkdtemp(root));

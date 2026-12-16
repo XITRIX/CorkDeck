@@ -21,6 +21,9 @@ struct steam_provider {
     /* Attempts in a row that failed and verified nothing new, and the download to begin anew once its files are gone. */
     uint32_t fail_app,restart_app;uint64_t fail_downloaded;unsigned int fail_count;char restart_language[32];
     char language[32], install_language[32];
+    unsigned repair_mask;
+    struct steam_download_view repair_view;
+    SDL_atomic_t repair_cancel;
     int language_inherited;
     unsigned int concurrency;
     uint32_t inspect_app, remove_app;
@@ -59,6 +62,43 @@ static int connection_tick(void *context)
 }
 static int download_tick(void *context)
 {struct steam_provider *p=context;return !SDL_AtomicGet(&p->download_cancel)&&connection_tick(context);}
+static int repair_tick(void *context)
+{
+    struct steam_provider *p=context;
+    return !SDL_AtomicGet(&p->repair_cancel) && connection_tick(p);
+}
+static void repair_progress(void *context,const struct steam_download_view *view)
+{
+    struct steam_provider *p=context;
+    SDL_LockMutex(p->mutex);
+    p->repair_view=*view;
+    SDL_UnlockMutex(p->mutex);
+}
+int steam_provider_repair(struct steam_provider *p,uint32_t app,unsigned mask)
+{
+    int accepted=0;
+    SDL_LockMutex(p->mutex);
+    if(app && mask && p->view.state==STEAM_ONLINE && p->root[0] &&
+       !p->install_app && !p->auto_app && !p->remove_view.busy && !p->repair_mask &&
+       !steam_download_active(p->download.state)) {
+        p->repair_view=(struct steam_download_view){.state=STEAM_DOWNLOAD_PLANNING,.app_id=app};
+        SDL_AtomicSet(&p->repair_cancel,0);
+        p->repair_mask=mask;
+        accepted=1;
+    }
+    SDL_UnlockMutex(p->mutex);
+    return accepted;
+}
+int steam_provider_repair_status(struct steam_provider *p,struct steam_download_view *out,int cancel)
+{
+    int pending;
+    SDL_LockMutex(p->mutex);
+    if(cancel) SDL_AtomicSet(&p->repair_cancel,1);
+    *out=p->repair_view;
+    pending=p->repair_mask!=0;
+    SDL_UnlockMutex(p->mutex);
+    return pending;
+}
 static int download_discard_requested(void *context)
 {return SDL_AtomicGet(&((struct steam_provider *)context)->download_cancel);}
 static void download_progress(void *context,const struct steam_download_view *view)
@@ -194,7 +234,8 @@ authenticated:
     while(!cancelled(p)) {
       finish_discard(p);
       int refresh;
-      uint32_t install_app, inspect_app, remove_app;
+      uint32_t install_app, inspect_app, remove_app, repair_app;
+      unsigned repair_mask;
       char install_language[32];
       char vault_pass[128] = {0};
       int save;
@@ -218,6 +259,8 @@ authenticated:
             p->download=(struct steam_download_view){.state=STEAM_DOWNLOAD_PLANNING,.app_id=p->install_app};
             strcpy(p->download.language,p->install_language);
         }
+        repair_app = p->repair_view.app_id;
+        repair_mask = p->repair_mask;
         install_app = p->install_app;
         strcpy(install_language, p->install_language);
         p->install_app = 0;
@@ -338,6 +381,20 @@ authenticated:
           if (!connection_tick(p))
             goto done;
         }
+        if (repair_mask) {
+            struct steam_backend backend={.cm=cm,.account=auth->steam_id,.session=session,.cell_id=cell,.job=job};
+            struct steam_install_callbacks cb={.context=p,.tick=repair_tick,.progress=repair_progress};
+            SDL_LockMutex(p->mutex);
+            strcpy(backend.language,p->language);
+            backend.concurrency=p->concurrency;
+            SDL_UnlockMutex(p->mutex);
+            steam_install_repair_libraries(&backend,p->root,repair_app,&cb,repair_mask);
+            job=backend.job;
+            last=p->last_heartbeat;
+            SDL_LockMutex(p->mutex);
+            p->repair_mask=0;
+            SDL_UnlockMutex(p->mutex);
+        }
         if(install_app){
             struct steam_backend backend={.cm=cm,.account=auth->steam_id,.session=session,.cell_id=cell,.job=job};
             strcpy(backend.language,install_language);
@@ -389,6 +446,12 @@ authenticated:
         SDL_Delay(50);
     }
 done:
+    SDL_LockMutex(p->mutex);
+    if (p->repair_mask) {
+        p->repair_view.state=STEAM_DOWNLOAD_ERROR;
+        p->repair_mask=0;
+    }
+    SDL_UnlockMutex(p->mutex);
     /* Only transport loss retries token logon. Server rejection/protocol faults
      * stop immediately. No password/Guard replay, no automatic install replay. */
     if(!cancelled(p)&&auth&&auth->state==STEAM_AUTH_TOKENS&&retries<3&&

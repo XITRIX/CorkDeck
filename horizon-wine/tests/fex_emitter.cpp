@@ -34,6 +34,14 @@ int main()
     using namespace ARMEmitter;
     for (unsigned kind = 0; kind < 6; kind++)
     {
+#ifdef NX_TEST_STAGED
+        if (kind) {
+            assert(!wine_nx_fex_jit_close(rx));
+            assert(!wine_nx_fex_jit_create(size, &exec, &write));
+            rx = static_cast<uint8_t *>(exec);
+            rw = static_cast<uint8_t *>(write);
+        }
+#endif
         std::memset(rw, 0, size);
         Emitter emitter(rx, size);
         ForwardLabel label;
@@ -56,6 +64,38 @@ int main()
         assert(result == ((kind == 1 || kind == 2) ? target : 42));
         assert(emitter.GetBufferBase() == rx);
     }
+#ifdef NX_TEST_STAGED
+    // Exercise immutable linking and invalidation through a writable target.
+    assert(!wine_nx_fex_jit_close(rx));
+    assert(!wine_nx_fex_jit_create(size, &exec, &write));
+    rx = static_cast<uint8_t *>(exec);
+    rw = static_cast<uint8_t *>(write);
+    Emitter code(rx, size);
+    ForwardLabel slot, slow;
+    code.ldr(XReg::x2, &slot);
+    code.ldar(XReg::x2, XReg::x2);
+    assert(code.cbz(Size::i64Bit, Reg::r2, &slow) == BranchEncodeSucceeded::Success);
+    code.br(XReg::x2);
+    assert(code.Bind(&slow));
+    code.movz(WReg::w0, 7);
+    code.ret();
+    uint64_t *cell = reinterpret_cast<uint64_t *>(rw+24);
+    code.dc64(0);
+    code.dc64(0);
+    assert(code.Bind(&slot));
+    code.dc64(reinterpret_cast<uintptr_t>(cell));
+    uintptr_t fast = code.GetCursorAddress<uintptr_t>();
+    code.movz(WReg::w0, 42);
+    code.ret();
+    code.ClearICache(rx, code.GetCursorOffset());
+    auto run = reinterpret_cast<unsigned(*)(void)>(rx);
+    assert(run()==7);
+    __atomic_store_n(cell,fast,__ATOMIC_RELEASE);
+    assert(run()==42);
+    __atomic_store_n(cell,0,__ATOMIC_RELEASE);
+    assert(run()==7);
+    std::puts("FEX staged link: miss, linked hit and unlink without code rewriting passed");
+#endif
     uint8_t plain[32] {};
     Buffer buffer(plain, sizeof(plain));
     buffer.EmitString("abc");

@@ -14,10 +14,12 @@
 #include <vector>
 #include <algorithm>
 #include "steam/steam_api.h"
+#include "steam/steam_gameserver.h"
 #include "interface_headers.inc"
 
 static bool ready;
 static bool screenshots_hooked;
+static bool input_ready;
 static uint32 appid;
 static uint64 account;
 static uintptr_t generation=1;
@@ -34,6 +36,21 @@ static EUserHasLicenseForAppResult owns_license(uint64 user,uint32 game) {
 }
 static EUserHasLicenseForAppResult owns_license(CSteamID user,uint32 game) {return owns_license(user.ConvertToUint64(),game);}
 struct Guard { Guard(){ EnterCriticalSection(&mutex); } ~Guard(){ LeaveCriticalSection(&mutex); } };
+
+/* No Steam-managed devices are registered in the local session. Games can
+ * still initialize Steam Input and use their ordinary input paths. */
+static bool start_input() {
+    Guard guard;
+    if (!ready) return false;
+    if (!input_ready) fprintf(stderr, "[STEAM LOCAL] Steam Input initialized with no Steam-managed devices\n");
+    input_ready = true;
+    return true;
+}
+static bool stop_input() {
+    Guard guard;
+    input_ready = false;
+    return ready;
+}
 
 static bool ini(const char *key, char *out, unsigned size) {
     return GetPrivateProfileStringA("autorun",key,"",out,size,config)>0;
@@ -207,6 +224,19 @@ static bool request_stats() {
 #else
 #define ABI_THISCALL
 #endif
+static SteamNetworkingMicroseconds local_network_timestamp() {
+    LARGE_INTEGER ticks, rate;
+    if(!QueryPerformanceFrequency(&rate) || rate.QuadPart<=0 || !QueryPerformanceCounter(&ticks))
+        return (SteamNetworkingMicroseconds)GetTickCount64()*1000;
+    return (ticks.QuadPart/rate.QuadPart)*1000000 + (ticks.QuadPart%rate.QuadPart)*1000000/rate.QuadPart;
+}
+static ESteamNetworkingAvailability local_relay_status(SteamRelayNetworkStatus_t *details) {
+    if(details) {
+        *details={};
+        details->m_eAvail=details->m_eAvailNetworkConfig=details->m_eAvailAnyRelay=k_ESteamNetworkingAvailability_CannotTry;
+    }
+    return k_ESteamNetworkingAvailability_CannotTry;
+}
 #include "interfaces.inc"
 static void *lookup_known(const char *version) {
     if(!ready || !version)return nullptr;
@@ -227,9 +257,13 @@ static void *legacy(const char *key,const char *fallback) {
     char version[128]; return lookup(ini(key,version,sizeof(version))?version:fallback);
 }
 extern "C" {
+S_API_EXPORT ISteamNetworkingUtils *SteamAPI_SteamNetworkingUtils_v004(){return (ISteamNetworkingUtils*)lookup("SteamNetworkingUtils004");}
+S_API_EXPORT ISteamNetworkingSockets012 *SteamAPI_SteamNetworkingSockets_v012(){return (ISteamNetworkingSockets012*)lookup("SteamNetworkingSockets012");}
+S_API_EXPORT ISteamNetworkingSockets *SteamAPI_SteamNetworkingSockets_v013(){return (ISteamNetworkingSockets*)lookup("SteamNetworkingSockets013");}
+S_API_EXPORT ISteamNetworkingMessages *SteamAPI_SteamNetworkingMessages_v002(){return (ISteamNetworkingMessages*)lookup("SteamNetworkingMessages002");}
 S_API_EXPORT steam_bool S_CALLTYPE SteamAPI_Init(){return initialize();}
 S_API_EXPORT steam_bool S_CALLTYPE SteamAPI_InitSafe(){return initialize();}
-S_API_EXPORT void S_CALLTYPE SteamAPI_Shutdown(){Guard g; ready=false;screenshots_hooked=false;++generation;for(auto&r:registrations)if(!r.call)CCallbackMgr::unregister_callback(r.ptr);registrations.clear();results.clear();}
+S_API_EXPORT void S_CALLTYPE SteamAPI_Shutdown(){Guard g; ready=false;screenshots_hooked=false;input_ready=false;++generation;for(auto&r:registrations)if(!r.call)CCallbackMgr::unregister_callback(r.ptr);registrations.clear();results.clear();}
 S_API_EXPORT HSteamUser S_CALLTYPE SteamAPI_GetHSteamUser(){return ready?1:0;}
 S_API_EXPORT HSteamPipe S_CALLTYPE SteamAPI_GetHSteamPipe(){return ready?1:0;}
 /* Asked before SteamAPI_Init as often as after it: a game that finds no client
@@ -285,6 +319,11 @@ S_API_EXPORT ISteamHTTP* SteamGameServerHTTP(){return (ISteamHTTP*)legacy("http"
 S_API_EXPORT ISteamUGC* SteamGameServerUGC(){return (ISteamUGC*)legacy("ugc",STEAMUGC_INTERFACE_VERSION);}
 S_API_EXPORT ISteamInventory* SteamGameServerInventory(){return (ISteamInventory*)legacy("inventory",STEAMINVENTORY_INTERFACE_VERSION);}
 S_API_EXPORT ISteamApps* SteamGameServerApps(){return (ISteamApps*)legacy("apps",STEAMAPPS_INTERFACE_VERSION);}
+// Local play has no dedicated server or server callback queue. Keep these
+// imports callable while reporting the server as unavailable.
+S_API_EXPORT steam_bool S_CALLTYPE SteamInternal_GameServer_Init(uint32,uint16,uint16,uint16,EServerMode,const char*){return false;}
+S_API_EXPORT HSteamUser S_CALLTYPE SteamGameServer_GetHSteamUser(){return 0;}
+S_API_EXPORT void S_CALLTYPE SteamGameServer_RunCallbacks(){}
 S_API_EXPORT void SteamGameServer_Shutdown(){}
 S_API_EXPORT void S_CALLTYPE SteamAPI_RegisterCallback(CCallbackBase*p,int id){Guard g; if(p&&registrations.size()<128){registrations.erase(std::remove_if(registrations.begin(),registrations.end(),[p](auto&r){return r.ptr==p&&!r.call;}),registrations.end());CCallbackMgr::register_callback(p,id);registrations.push_back({p,id,0});}}
 S_API_EXPORT void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase*p){Guard g;if(p)CCallbackMgr::unregister_callback(p);registrations.erase(std::remove_if(registrations.begin(),registrations.end(),[p](auto&r){return r.ptr==p&&!r.call;}),registrations.end());}

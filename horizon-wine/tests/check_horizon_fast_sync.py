@@ -40,6 +40,18 @@ fixture = r'''
 #include <time.h>
 #include <unistd.h>
 #include "horizon_threads.h"
+#define NX_WAIT_TRACE 1
+#include "game_trace.h"
+#include "wait_trace.h"
+struct game_trace nx_game;
+__thread int nx_game_owner;
+__thread uint64_t nx_last_guest;
+__thread unsigned nx_last_tid;
+static struct nx_wait_edge last_edge;
+void nx_worker_wait(unsigned tid,const struct nx_wait_edge *edge) { (void)tid; (void)edge; }
+void nx_wait_submit(const struct nx_wait_edge *edge) { last_edge=*edge; }
+#define armGetSystemTick() clock_ticks()
+#define armTicksToNs(t) ((uint64_t)(t)*100)
 #include "horizon_msg_queue.h"
 #include "horizon_win_timers.h"
 #include "horizon_completion.h"
@@ -51,13 +63,17 @@ fixture = r'''
 #define HORIZON_SERVER_POLL_INTERVAL 10000LL
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 struct horizon_user_apc { unsigned size; unsigned char call[64]; };
+struct context_data { uint64_t regs[160]; };
 struct horizon_server_object {
+    struct context_data *thread_contexts;
+    unsigned thread_context_count, thread_context_valid;
     int type, manual_reset, signaled;
-    unsigned refs, count, max;
+    unsigned refs, count, max, id;
     struct horizon_mutex_state mutex;
     struct horizon_thread_state thread;
     struct horizon_server_object *thread_next;
     struct horizon_sync_link *waiters;
+    unsigned int event_creator, event_setter, event_resetter, event_sets, event_resets;
     union { struct horizon_user_apc *apc; struct horizon_user_apc *apc_first; };
     long long timer_when;
     unsigned timer_period;
@@ -209,12 +225,20 @@ static void horizon_server_quit_check_locked(void) {
     wine_nx_quit_requested = 0;
 }
 '''
+fixture += r'''
+static char wait_line[192];
+static void wine_nx_runtime_trace(const char *line) {
+    assert(!pthread_mutex_trylock(&horizon_server_objects_mutex));
+    pthread_mutex_unlock(&horizon_server_objects_mutex);
+    snprintf(wait_line,sizeof(wait_line),"%s",line);
+}
+'''
 fixture += ''.join(definition(name) for name in (
-    'horizon_server_sleep_locked',
+    'horizon_describe_pending_wait', 'horizon_server_sleep_locked',
     'horizon_server_unlink_timer_locked', 'horizon_server_update_timers_locked',
     'horizon_sync_notify_legacy_locked', 'horizon_sync_notify_locked', 'horizon_sync_notify_async_locked',
     'horizon_server_sync_lock',
-    'horizon_server_signal_changed_locked', 'horizon_sync_release_thread',
+    'horizon_server_signal_changed_locked', 'horizon_sync_release_thread', 'horizon_release_worker_sync',
     'horizon_sync_init_thread_key', 'horizon_sync_get_thread_locked'))
 fixture = fixture.replace('&horizon_server_objects_cond.cond', '&horizon_server_objects_cond').replace(
     '&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
@@ -224,7 +248,7 @@ functions = "".join(definition("horizon_server_" + name) for name in (
     "select_status", "select_polls_locked", "select_signals"))
 functions += ''.join(definition('horizon_sync_' + name) for name in (
     'unqueue_locked', 'queue_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
-functions += definition('horizon_server_handle_select') + definition('horizon_server_sync_call')
+functions += '#undef HORIZON_STANDALONE_SYNTAX\n' + definition('horizon_server_handle_select') + definition('horizon_server_sync_call')
 functions = functions.replace('&waiter->cond.cond', '&waiter->cond').replace('&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
 tests = r'''
 static unsigned call(unsigned tid, const void *req, const void *data, unsigned size, void *reply, void *extra) {
@@ -248,6 +272,23 @@ static unsigned wait_for(unsigned tid, unsigned h, long long timeout, int alerta
     if (status == HORIZON_STATUS_USER_APC) assert(extra[0] == 0x3c);
     return status;
 }
+static void *context_wait(void *arg) {
+    unsigned count = (uintptr_t)arg;
+    struct { unsigned char apc[HORIZON_APC_RESULT_SIZE]; unsigned op, handle;
+             struct context_data snapshots[2]; } data = { .op=HORIZON_SELECT_WAIT, .handle=1 };
+    struct { unsigned char call[HORIZON_APC_CALL_SIZE]; struct context_data snapshots[2]; } extra = {0};
+    struct horizon_select_request r = { .header = { .req=HORIZON_REQ_SELECT, .reply_size=sizeof(extra) },
+        .timeout=INT64_MAX, .size=8 };
+    struct horizon_select_reply reply;
+    union { uint64_t align; unsigned char bytes[HORIZON_SERVER_FIXED_MESSAGE_SIZE]; } buffer;
+    data.snapshots[count-1].regs[7] = 123;
+    r.header.request_size = HORIZON_APC_RESULT_SIZE + 8 + count*sizeof(struct context_data);
+    assert(!call(8,&r,&data,r.header.request_size,&buffer,&extra));
+    memcpy(&reply,&buffer,sizeof(reply));
+    assert(reply.header.reply_size == HORIZON_APC_CALL_SIZE + count*sizeof(struct context_data));
+    assert(extra.snapshots[count-1].regs[7] == 456);
+    return NULL;
+}
 static void *worker(void *arg) {
     (void)arg;
     for (int i = 0; i < 3000; i++) {
@@ -259,6 +300,7 @@ static void *worker(void *arg) {
 struct wait_job { unsigned handle, second, status; int all, alertable; long long timeout; };
 static void *queued_wait(void *arg) {
     struct wait_job *job = arg;
+    nx_game_owner = 1;
     if (!job->second) job->status = wait_for(8, job->handle, job->timeout, job->alertable);
     else {
         struct horizon_select_request r = { .header = { .req = HORIZON_REQ_SELECT, .request_size = HORIZON_APC_RESULT_SIZE + 12 },
@@ -303,6 +345,18 @@ static void queued_tests(void) {
     pthread_mutex_unlock(&horizon_server_objects_mutex);
     assert(!pthread_join(a, NULL) && !first.status);
 
+    nx_last_tid=4; nx_last_guest=0x141234567;
+    nx_game.rip=0x1411c497c;
+    objects[1].event_creator=12;
+    assert(!pthread_create(&a, NULL, queued_wait, &first));
+    await_queue(1); pthread_mutex_unlock(&horizon_server_objects_mutex);
+    usleep(20000);
+    assert(!event(4,1,HORIZON_SET_EVENT));
+    assert(!pthread_join(a,NULL) && !first.status);
+    assert(last_edge.notifier==4 && last_edge.signal_rip==nx_last_guest);
+    assert(last_edge.creator==12 && last_edge.rip==nx_game.rip && last_edge.handle==1);
+    assert(!last_edge.status && last_edge.signal>=last_edge.start && last_edge.end>=last_edge.signal);
+    objects[1].signaled=0;
     objects[1].manual_reset = 0;
     assert(!pthread_create(&a, NULL, queued_wait, &first));
     await_queue(1); pthread_mutex_unlock(&horizon_server_objects_mutex);
@@ -507,6 +561,21 @@ int main(void) {
     threads[0].refs = threads[1].refs = 1; threads[0].thread_next = &threads[1];
     objects[1].type = objects[2].type = HORIZON_SERVER_OBJECT_EVENT;
     objects[3].type = HORIZON_SERVER_OBJECT_MUTEX;
+    unsigned words[5] = { HORIZON_SELECT_WAIT, 1 };
+    horizon_describe_pending_wait(4,HORIZON_REQ_SELECT,words);
+    assert(strstr(wait_line,"kind=auto-event"));
+    words[1] = 3;
+    objects[3].mutex.owner = 8;
+    objects[3].mutex.count = 1;
+    horizon_describe_pending_wait(4,HORIZON_REQ_SELECT,words);
+    assert(strstr(wait_line,"kind=mutex target_tid=8 signaled=0"));
+    objects[3].mutex.owner = objects[3].mutex.count = 0;
+    words[1] = 5;
+    objects[5].type = HORIZON_SERVER_OBJECT_THREAD;
+    objects[5].thread.tid = 128;
+    horizon_describe_pending_wait(4,HORIZON_REQ_SELECT,words);
+    assert(strstr(wait_line,"kind=thread target_tid=128"));
+    objects[5].type = objects[5].thread.tid = 0;
     objects[4].type = HORIZON_SERVER_OBJECT_SEMAPHORE; objects[4].max = 2;
     struct horizon_query_event_request query = { .header.req = HORIZON_REQ_QUERY_EVENT, .handle = 1 };
     horizon_fast_sync_enabled = 0;
@@ -520,6 +589,31 @@ int main(void) {
     assert(!horizon_server_sync_call(4, &query, NULL, 0, &reply, NULL));
     assert(threads[0].refs == 1);
     threads[0].thread.terminated = 0;
+    for (unsigned count=1; count<=2; ++count) {
+        pthread_t ctx;
+        threads[1].thread.started = 1;
+        assert(!pthread_create(&ctx,NULL,context_wait,(void *)(uintptr_t)count));
+        await_queue(1);
+        threads[1].thread.suspend = 1;
+        horizon_server_signal_changed_locked();
+        long long deadline = clock_ticks() + 10000000;
+        while (!threads[1].thread_context_valid) {
+            pthread_mutex_unlock(&horizon_server_objects_mutex);
+            usleep(100);
+            pthread_mutex_lock(&horizon_server_objects_mutex);
+            assert(clock_ticks() < deadline);
+        }
+        assert(!horizon_sync_waiters && threads[1].thread_context_count == count);
+        assert(threads[1].thread_contexts[count-1].regs[7] == 123);
+        threads[1].thread_contexts[count-1].regs[7] = 456;
+        threads[1].thread.suspend = 0;
+        horizon_server_signal_changed_locked();
+        pthread_mutex_unlock(&horizon_server_objects_mutex);
+        assert(!event(4,1,HORIZON_SET_EVENT));
+        assert(!pthread_join(ctx,NULL));
+        assert(!threads[1].thread_context_valid && !threads[1].thread_contexts);
+        threads[1].thread.started = 0;
+    }
     assert(!event(4, 1, HORIZON_SET_EVENT));
     assert(!call(4, &query, NULL, 0, &reply, NULL));
     assert(((struct horizon_query_event_reply *)&reply)->state == 1);
@@ -622,8 +716,9 @@ int main(void) {
     assert(!horizon_server_handle_query_event(&standard, (const unsigned char *)&query));
     assert(pipe_replies == 1);
     horizon_server_current = NULL;
-    assert(!pthread_setspecific(horizon_sync_thread_key, NULL));
-    horizon_sync_release_thread(horizon_sync_thread);
+    assert(!horizon_release_worker_sync());
+    assert(!pthread_getspecific(horizon_sync_thread_key) && !horizon_sync_thread);
+    assert(!horizon_release_worker_sync());
     assert(threads[0].refs == 1 && threads[1].refs == 1);
     puts("Horizon direct sync: dispatch, events, mutexes, semaphores, APCs, deadlines and 6000 cross-thread waits passed");
 }
@@ -633,7 +728,7 @@ with tempfile.TemporaryDirectory(prefix="wine-nx-fast-sync-") as tmp:
     c.write_text(constants + "\n" + types + fixture + functions + tests)
     for sanitizer in ("address,undefined", "thread"):
         subprocess.run(["clang", "-Wall", "-Wextra", "-Werror", "-pthread", "-fsanitize=" + sanitizer,
-                        "-I" + str(root / "dlls/ntdll/unix"), str(c), "-o", str(exe)], check=True)
+                        "-I" + str(root / "dlls/ntdll/unix"), "-I" + str(root / "horizon-wine/source"), str(c), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=60)
 
 source = (root / "dlls/ntdll/unix/server.c").read_text()
@@ -651,7 +746,9 @@ static struct thread_data thread_data = { .tid = 42 };
 enum { REQ_select, REQ_event_op, REQ_query_event, REQ_release_mutex, REQ_query_mutex,
        REQ_release_semaphore, REQ_query_semaphore, REQ_other };
 union apc_result { uint64_t words[8]; };
-struct request_header { unsigned req, request_size; };
+struct context_data { uint64_t regs[160]; };
+union apc_call { uint64_t words[8]; };
+struct request_header { unsigned req, request_size, reply_size; };
 struct __server_request_info {
     union {
         union {
@@ -706,6 +803,27 @@ int main(void)
     horizon_fast_sync_enabled = 1;
     quitting = 0;
     assert(horizon_sync_call(&req) && quit_calls == 2 && reads == 2);
+    wine_nx_quit_requested = 0;
+    unsigned char payload[72 + 2*sizeof(struct context_data)] = {0}, out[sizeof(payload)];
+    req.data_count = 3;
+    req.data[0].ptr = payload; req.data[0].size = sizeof(union apc_result);
+    req.data[1].ptr = payload+64; req.data[1].size = 8;
+    req.data[2].ptr = payload+72;
+    req.reply_data = out;
+    req.u.req.select_request.size = 8;
+    for (unsigned i=1; i<=2; ++i) {
+        req.u.req.request_header.req = REQ_select;
+        req.data[2].size = i*sizeof(struct context_data);
+        req.u.req.request_header.request_size = 72+req.data[2].size;
+        req.u.req.request_header.reply_size = sizeof(union apc_call)+req.data[2].size-1;
+        assert(!horizon_sync_call(&req));
+        req.u.req.request_header.reply_size++;
+        assert(horizon_sync_call(&req));
+        req.u.req.request_header.req = REQ_select;
+        req.u.req.request_header.request_size--;
+        req.data[2].size--;
+        assert(!horizon_sync_call(&req));
+    }
     puts("Horizon direct sync client: teardown before TEB access, cancelled quit, mode and payload bounds passed");
 }
 '''

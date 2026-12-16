@@ -20,7 +20,7 @@ unsigned int steam_prereq_inspect(const char *game,const char *executable,const 
 /* What a program's own file imports that is neither beside it nor in the
  * Windows folder of its architecture: what the loader will not find. Returns 0
  * when the file could not be read; a count of 0 is then no answer. */
-struct steam_prereq_missing { unsigned int count,vc14,architecture,limited; char names[6][64]; };
+struct steam_prereq_missing { unsigned int count,vc14,architecture,limited; char names[6][64]; unsigned int repair, delayed; };
 int steam_prereq_missing(const char *root,const char *executable,struct steam_prereq_missing *);
 /* Whether the automatic installation was already tried for an architecture; mark records that it is. */
 int steam_prereq_tried(const char *root,unsigned int arch,int mark);

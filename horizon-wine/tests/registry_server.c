@@ -212,14 +212,22 @@ static void test_machine_identity(void)
     }
     puts("Machine identity: NetBIOS/DNS defaults and saved overrides passed");
 }
-static void read_file(const char *path, char *buffer, size_t size)
+static char *read_file(const char *path)
 {
     FILE *file = fopen(path, "rb");
-    size_t len;
+    long size;
+    char *buffer;
     assert(file);
-    len = fread(buffer, 1, size - 1, file);
-    buffer[len] = 0;
+    assert(!fseek(file, 0, SEEK_END));
+    size = ftell(file);
+    assert(size >= 0);
+    rewind(file);
+    buffer = malloc((size_t)size + 1);
+    assert(buffer);
+    assert(fread(buffer, 1, (size_t)size, file) == (size_t)size);
+    buffer[size] = 0;
     fclose(file);
+    return buffer;
 }
 /* Keys and values survive a restart in Wine's format, after saves over
  * existing hives and a stop between removing a hive and moving its successor in. */
@@ -249,7 +257,7 @@ static void test_save_and_load(void)
     unsigned char binary[100], odd_data[3] = {1, 2, 3}, one[4] = {1, 0, 0, 0};
     unsigned int dword = 0x12345678, i;
     struct horizon_reg_key *key, *user;
-    char path[512], tmp[512], user_file[512], text_file[8192];
+    char path[512], tmp[512], user_file[512], *text_file;
 
     for (i = 0; i < sizeof(binary); i++) binary[i] = i * 7;
     check_value(machine_key(), profiles, sizeof(profiles)-2, profiles_name, sizeof(profiles_name)-2,
@@ -291,14 +299,16 @@ static void test_save_and_load(void)
 
     horizon_registry_flush();  /* persist the batched mutations */
     assert(access(tmp, F_OK) && !access(path, F_OK));
-    read_file(path, text_file, sizeof(text_file));
+    text_file = read_file(path);
     assert(strstr(text_file, "WINE REGISTRY Version 2\n;; All keys relative to \\\\Machine\n") == text_file);
     assert(strstr(text_file, "\n[Software\\\\Classes\\\\CLSID\\\\{4315d437-5b8c-11d0-bd3b-00a0c911ce86}\\\\InprocServer32] "));
     assert(strstr(text_file, "\n\"quote\\\"back\\\\slash\"=\"line\\nnext \\\"q\\\" \\\\ \\x263aa \\xe9g \\x00e9b \\0017 \\1\"\n"));
-    read_file(user_file, text_file, sizeof(text_file));
+    free(text_file);
+    text_file = read_file(user_file);
     assert(strstr(text_file, "WINE REGISTRY Version 2\n;; All keys relative to \\\\User\\\\S-1-5-21-0-0-0-1000\n") == text_file);
     assert(strstr(text_file, "\n[Software\\\\Wine\\\\Drivers] "));
 
+    free(text_file);
     reload();
     check_value(machine_key(), physx, sizeof(physx) - 2, core_path, sizeof(core_path) - 2,
                 HORIZON_REG_SZ, custom_engine, sizeof(custom_engine));

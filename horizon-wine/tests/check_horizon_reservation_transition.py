@@ -167,6 +167,7 @@ static int add_lazy_file_mapping(void *p, size_t size, int prot, int fd, off_t o
 '''
 fixture += function('static int add_lazy_mapping_locked(')
 fixture += function('static BOOL horizon_commit_lazy_fault(')
+fixture += function('static BOOL chunk_anonymous_mapping(')
 fixture += function('static void *horizon_mmap_fixed(')
 fixture += r'''
 static void setup(void)

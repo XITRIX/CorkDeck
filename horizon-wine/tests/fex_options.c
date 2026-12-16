@@ -22,6 +22,12 @@ int main(void)
         else main_count++;
     }
     assert( main_count == 7 && advanced_count == 12 );
+    option = nx_fex_options + NX_FEX_DYNAMIC_L1;
+#ifdef __SWITCH2__
+    assert( !strcmp( nx_fex_option_default( option ), "0" ) );
+#else
+    assert( !strcmp( nx_fex_option_default( option ), "1" ) );
+#endif
     option = nx_fex_options + NX_FEX_TSO;
     assert( !strcmp( option->name, "FEX_TSOENABLED" ) );
     assert( !strcmp( nx_fex_option_default( option ), "1" ) );

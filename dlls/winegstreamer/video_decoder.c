@@ -108,6 +108,8 @@ struct video_decoder
     BOOL allocator_initialized;
     IMFTransform *copier;
     IMFMediaBuffer *temp_buffer;
+    BOOL system_memory_output;
+    UINT movie_height;
 
     DMO_MEDIA_TYPE dmo_input_type;
     DMO_MEDIA_TYPE dmo_output_type;
@@ -669,7 +671,16 @@ static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFM
         IMFMediaType_Release(decoder->input_type);
     IMFMediaType_AddRef((decoder->input_type = type));
 
-    if (SUCCEEDED(IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size)))
+    hr = IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &frame_size);
+    /* Electra can omit size on input. Negotiate the requested movie size before
+     * it allocates the texture and sample buffers. Preserve other aspects. */
+    if (decoder->movie_height && (FAILED(hr) || frame_size == ((UINT64)1920 << 32 | 1080) ||
+            frame_size == ((UINT64)2560 << 32 | 1440)))
+    {
+        frame_size = decoder->movie_height == 360 ? ((UINT64)640 << 32 | 360) : ((UINT64)1280 << 32 | 720);
+        hr = S_OK;
+    }
+    if (SUCCEEDED(hr))
     {
         if (FAILED(hr = IMFMediaType_SetUINT64(decoder->stream_type, &MF_MT_FRAME_SIZE, frame_size)))
             WARN("Failed to update stream type frame size, hr %#lx\n", hr);
@@ -841,6 +852,7 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
     switch (message)
     {
     case MFT_MESSAGE_SET_D3D_MANAGER:
+        if (decoder->system_memory_output) return param ? E_NOTIMPL : S_OK;
         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
             return hr;
 
@@ -1726,7 +1738,21 @@ HRESULT h264_decoder_create(REFIID riid, void **out)
             video_decoder_output_types, ARRAY_SIZE(video_decoder_output_types), NULL, &decoder)))
         return hr;
 
-    if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &CODECAPI_AVDecVideoAcceleration_H264, TRUE)))
+    /* CorkDeck supplies decoded NV12 in ordinary memory. Some D3D11
+     * implementations cannot allocate the video surfaces used by the
+     * sample copier. Let MF negotiate CPU buffers for those callers. */
+    {
+        char value[2];
+        decoder->system_memory_output = GetEnvironmentVariableA("WINE_NX_MF_SYSTEM_MEMORY",
+                value, sizeof(value)) == 1 && value[0] >= '1' && value[0] <= '3';
+        if (decoder->system_memory_output)
+            decoder->movie_height = value[0] == '3' ? 360 : value[0] == '2' ? 720 : 0;
+    }
+    if ((decoder->system_memory_output &&
+            (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, FALSE)) ||
+             FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, FALSE)))) ||
+            FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &CODECAPI_AVDecVideoAcceleration_H264,
+                    !decoder->system_memory_output)))
     {
         IMFTransform_Release(&decoder->IMFTransform_iface);
         return hr;
