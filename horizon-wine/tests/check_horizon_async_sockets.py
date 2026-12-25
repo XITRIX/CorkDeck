@@ -37,7 +37,7 @@ def definition(name):
 
 defines = '\n'.join(line for line in source.splitlines()
                     if re.match(r'#define HORIZON_(STATUS_\w+ |APC_|ASYNC_STALE|NT_ERROR|WS_AF_INET6?\b|'
-                                r'IOCTL_AFD_WINE_(GET_INFO|[GS]ET_IPV6_V6ONLY)\b)', line))
+                                r'NAMED_PIPE_|AFD_POLL_(READ|OOB|WRITE)\b|IOCTL_AFD_WINE_(GET_INFO|[GS]ET_IPV6_V6ONLY)\b)', line))
 
 # The select handler takes a result before anything else, and hands out a
 # system APC before it would wait, but not before a signal-and-wait signals.
@@ -46,7 +46,7 @@ assert select.index('horizon_server_async_result_locked') < select.index('for (i
 assert select.index('horizon_server_async_apc_locked') < select.index('HORIZON_SELECT_ALERTABLE')
 assert select.index('horizon_server_signal_object_locked') < select.index('horizon_server_async_apc_locked')
 # Closing a socket cancels what waits on it; the ioctl handler tells what ends at once.
-assert 'horizon_async_cancel( &horizon_asyncs, handle' in definition('horizon_server_close_object_handle_locked')
+assert 'horizon_async_cancel( &horizon_asyncs, horizon_process.id, handle' in definition('horizon_server_close_object_handle_locked')
 ioctl = definition('horizon_server_handle_ioctl')
 assert 'horizon_server_ioctl_start' in ioctl and 'horizon_server_ioctl_done' in ioctl
 for code in ('LISTEN', 'WINE_ACCEPT', 'WINE_ACCEPT_INTO', 'WINE_SET_SO_REUSEADDR', 'WINE_SET_TCP_NODELAY'):
@@ -60,9 +60,13 @@ functions = '\n\n'.join(definition(name) for name in (
     'horizon_server_get_sock_fd', 'horizon_sock_ioctl_create',
     'horizon_sock_ioctl_family',
     'horizon_server_async_create_locked', 'horizon_server_async_free_locked',
+    'horizon_pipe_message_take', 'horizon_pipe_stream_take', 'horizon_pipe_poll_read_locked', 'horizon_pipe_queue', 'horizon_pipe_connected_locked',
+    'horizon_server_handle_socket_io', 'horizon_server_handle_set_async_direct_result',
+    'horizon_server_handle_get_async_result',
     'horizon_sock_ioctl_connect',
     'horizon_server_accepted_sock_locked', 'horizon_sock_accept_output_locked',
     'horizon_sock_accept_async_locked', 'horizon_sock_connect_async_locked', 'horizon_sock_poll_asyncs_locked',
+    'horizon_drop_process_asyncs_locked', 'horizon_sock_poll_process_asyncs_locked', 'horizon_sock_poll_all_asyncs_locked',
     'horizon_sock_ioctl_listen', 'horizon_sock_ioctl_accept', 'horizon_sock_ioctl_accept_into',
     'horizon_server_ioctl_start', 'horizon_server_ioctl_done', 'horizon_server_select_signals',
     'horizon_async_finish_locked', 'horizon_server_async_result_locked', 'horizon_server_async_apc_locked'))
@@ -77,6 +81,7 @@ fixture = r'''
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -93,8 +98,18 @@ fixture = r'''
 
 @HEADER@
 @SOCKADDR@
+#define min(a,b) ((a)<(b)?(a):(b))
+#define FILE_READ_DATA 1
+#define FILE_SHARE_READ 1
+#define FILE_SHARE_WRITE 2
+@PIPE@
+static struct horizon_pipe channel = { .mutex=PTHREAD_MUTEX_INITIALIZER, .can_read=PTHREAD_COND_INITIALIZER,
+    .can_write=PTHREAD_COND_INITIALIZER, .duplex=1, .messages=1, .write_open=1 };
+static struct horizon_pipe *horizon_pipe_from_fd(int fd) { assert(fd==123); return &channel; }
+static void horizon_sync_notify_async_locked(void) {}
 
-enum { HORIZON_SERVER_OBJECT_EVENT = 1, HORIZON_SERVER_OBJECT_COMPLETION, HORIZON_SERVER_OBJECT_SOCK };
+enum { HORIZON_SERVER_OBJECT_EVENT = 1, HORIZON_SERVER_OBJECT_COMPLETION, HORIZON_SERVER_OBJECT_SOCK,
+       HORIZON_SERVER_OBJECT_NAMED_PIPE };
 enum { HORIZON_SELECT_NONE, HORIZON_SELECT_WAIT, HORIZON_SELECT_WAIT_ALL, HORIZON_SELECT_SIGNAL_AND_WAIT };
 
 struct horizon_server_request_header { int req; unsigned int request_size; unsigned int reply_size; };
@@ -103,8 +118,10 @@ struct horizon_server_request_header { int req; unsigned int request_size; unsig
 struct horizon_server_object
 {
     int type, refs, file_fd;
+    int file_peer_fd;
+    unsigned int pipe_flags;
     struct { int signaled; } event;
-    unsigned int file_access, file_options;
+    unsigned int file_access, file_options, file_sharing;
     int sock_bound, sock_nonblocking;
     int sock_family, sock_type, sock_protocol, sock_v6only;
     struct horizon_server_object *sock_event;
@@ -116,18 +133,36 @@ struct horizon_server_object
     struct horizon_server_object *thread_next;
 };
 struct horizon_server_handle_entry { unsigned int handle; struct horizon_server_object *object; };
-struct horizon_server_connection { unsigned int tid; };
+struct process { unsigned int id; struct process *next; };
+static struct process horizon_root_process;
+struct horizon_server_connection { unsigned int tid; int reply_fd; unsigned int pid; struct process *owner; };
+static struct horizon_server_connection *horizon_server_current;
+#define horizon_process (*(horizon_server_current ? horizon_server_current->owner : &horizon_root_process))
+#ifndef ARRAY_SIZE
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof(*(x)))
+#endif
+static struct recv_socket_reply io_reply;
+static const void *expected_data;
+static unsigned char returned_data[128];
+static int horizon_server_write_reply( int fd, const void *reply, size_t size, const void *data, size_t bytes )
+{
+    assert( size <= sizeof(io_reply) && data == expected_data && bytes <= sizeof(returned_data) );
+    if (bytes) memcpy(returned_data, data, bytes);
+    memset( &io_reply, 0, sizeof(io_reply) );
+    memcpy( &io_reply, reply, size );
+    return 0;
+}
 
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct horizon_async_list horizon_asyncs;
 static unsigned int horizon_async_apc_ids;
 static struct horizon_server_object *horizon_server_threads;
 static struct horizon_server_object objects[32];
-static struct horizon_server_handle_entry entries[32];
+static struct horizon_server_handle_entry entries[32], peer_entries[32];
 static unsigned int next_handle = 1;
 static unsigned long long fake_now = 1000000;
 static int woken, freed, forgotten[8], nforgotten;
-static struct { void *port; unsigned long long key, value; unsigned int status; unsigned long long info; } posts[16];
+static struct { void *port; unsigned long long key, value; unsigned int status; unsigned long long info; } posts[32];
 static int nposts;
 static struct { unsigned int tid; unsigned char call[64]; } user_apcs[4];
 static int nuser_apcs;
@@ -144,8 +179,9 @@ static void horizon_client_forget_fd( unsigned int handle ) { forgotten[nforgott
 
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked( unsigned int handle )
 {
-    if (!handle || handle >= next_handle || !entries[handle].object) return NULL;
-    return &entries[handle];
+    struct horizon_server_handle_entry *table = horizon_process.id == 80 ? peer_entries : entries;
+    if (!handle || handle >= next_handle || !table[handle].object) return NULL;
+    return &table[handle];
 }
 
 static struct horizon_server_handle_entry *horizon_server_create_handle_locked( int type )
@@ -324,7 +360,7 @@ int main( void )
             HORIZON_STATUS_BUFFER_TOO_SMALL );
     assert( horizon_sock_ioctl_accept_into( &owner, &data, (unsigned char *)params, sizeof(params), 64 ) ==
             HORIZON_STATUS_PENDING );
-    async = horizon_async_find_user( &horizon_asyncs, 0xa1 );
+    async = horizon_async_find_user( &horizon_asyncs, 0, 0xa1 );
     assert( async && async->state == HORIZON_ASYNC_QUEUED && async->pending && async->port == port );
     assert( port->refs == 3 );
     assert( !horizon_sock_poll_asyncs_locked( listener_h, listener ) );
@@ -419,7 +455,7 @@ int main( void )
     async = horizon_server_async_create_locked( &owner, &data, HORIZON_ASYNC_READ, HORIZON_ASYNC_IO );
     async->state = HORIZON_ASYNC_QUEUED;
     async->pending = 1;
-    assert( horizon_async_cancel( &horizon_asyncs, target_h, 0, 0, fake_now, 1 ) == 1 );
+    assert( horizon_async_cancel( &horizon_asyncs, 0, target_h, 0, 0, fake_now, 1 ) == 1 );
     apc = horizon_server_async_apc_locked( &owner, call );
     assert( u32( call + 4 ) == HORIZON_ASYNC_STATUS_HANDLES_CLOSED && u32( call + 24 ) == 0 );
     send_result( apc, HORIZON_ASYNC_STATUS_HANDLES_CLOSED, 0 );
@@ -433,7 +469,7 @@ int main( void )
     params[0] = target2_h; params[1] = 8; params[2] = 32;
     assert( horizon_sock_ioctl_accept_into( &owner, &data, (unsigned char *)params, sizeof(params), 8 + 64 ) ==
             HORIZON_STATUS_PENDING );
-    async = horizon_async_find_user( &horizon_asyncs, 0xe1 );
+    async = horizon_async_find_user( &horizon_asyncs, 0, 0xe1 );
     client2 = connect_to( &listen_addr, &client_port );
     usleep( 20000 );
     assert( !horizon_sock_poll_asyncs_locked( listener_h, listener ) );
@@ -458,7 +494,7 @@ int main( void )
             HORIZON_STATUS_DEVICE_NOT_READY );
     listener->sock_nonblocking = 0;
     assert( horizon_sock_ioctl_accept( &owner, &data, out, sizeof(out), &out_size ) == HORIZON_STATUS_PENDING );
-    async = horizon_async_find_user( &horizon_asyncs, 0xf1 );
+    async = horizon_async_find_user( &horizon_asyncs, 0, 0xf1 );
     client3 = connect_to( &listen_addr, &client_port );
     assert( poll_ready( listener_h ) );
     assert( async->out_size == 4 && async->out_status == HORIZON_STATUS_SUCCESS );
@@ -558,7 +594,7 @@ int main( void )
         params[0] = into_h; params[1] = 0; params[2] = 28 + 16;
         assert( horizon_sock_ioctl_accept_into( &owner, &data, (unsigned char *)params, sizeof(params),
                                                 2 * (28 + 16) ) == HORIZON_STATUS_PENDING );
-        accept6 = horizon_async_find_user( &horizon_asyncs, 0x61 );
+        accept6 = horizon_async_find_user( &horizon_asyncs, 0, 0x61 );
         assert( !connect_call( v6_h, connect6, sizeof(connect6), 1 ) );
         assert( poll_ready( listener_h ) );
         /* [len][sockaddr_in6 ::ffff:127.0.0.1:listener] [len][sockaddr_in6 ::ffff:127.0.0.1:client] */
@@ -607,7 +643,7 @@ int main( void )
             assert( status == HORIZON_STATUS_PENDING || status == HORIZON_STATUS_SUCCESS );
             if (status == HORIZON_STATUS_PENDING)
             {
-                async = horizon_async_find_user( &horizon_asyncs, 0x71 );
+                async = horizon_async_find_user( &horizon_asyncs, 0, 0x71 );
                 assert( async && async->kind == HORIZON_ASYNC_CONNECT && async->pending );
                 assert( poll_ready( connect_h ) );
                 assert( async->state == HORIZON_ASYNC_READY && async->status == HORIZON_STATUS_SUCCESS );
@@ -621,10 +657,218 @@ int main( void )
         close( entries[connect_listener_h].object->file_fd );
     }
 
+    /* Two reads with data already in flight. A later WSARecv must not run
+     * directly while the first is still with ntdll, queued or in an APC. */
+    {
+        struct recv_socket_request read_req = {0};
+        struct send_socket_request write_req = {0};
+        struct set_async_direct_result_request result = {0};
+        int pair[2], before = nposts;
+        unsigned int h = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_SOCK )->handle;
+        struct horizon_server_object *s = entries[h].object;
+        assert( !socketpair( AF_UNIX, SOCK_STREAM, 0, pair ) );
+        s->file_fd = pair[0];
+        s->file_completion = port;
+        s->file_completion_flags = HORIZON_FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
+        read_req.__header.req = REQ_recv_socket;
+        read_req.async.handle = h;
+        read_req.async.user = read_req.async.apc_context = 0x501;
+        read_req.force_async = 1;
+        horizon_server_handle_socket_io( &owner, (const void *)&read_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_ALERTED && io_reply.wait );
+        result.handle = io_reply.wait;
+        assert( send( pair[1], "ABC", 3, 0 ) == 3 );
+        read_req.async.user = read_req.async.apc_context = 0x502;
+        horizon_server_handle_socket_io( &other, (const void *)&read_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_PENDING && !io_reply.wait );
+        assert( !horizon_sock_poll_asyncs_locked( h, s ) );
+        result.status = HORIZON_STATUS_PENDING;
+        horizon_server_handle_set_async_direct_result( &owner, (const void *)&result );
+        read_req.force_async = 0;
+        horizon_server_handle_socket_io( &other, (const void *)&read_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_DEVICE_NOT_READY && !io_reply.wait );
+        /* Writes are independent of pending reads. */
+        write_req.__header.req = REQ_send_socket;
+        write_req.async.handle = h;
+        horizon_server_handle_socket_io( &other, (const void *)&write_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_ALERTED && io_reply.wait );
+        result.handle = io_reply.wait;
+        result.status = HORIZON_STATUS_SUCCESS;
+        horizon_server_handle_set_async_direct_result( &other, (const void *)&result );
+        for (int i = 0; i < 3; i++)
+        {
+            assert( poll_ready( h ) );
+            apc = horizon_server_async_apc_locked( i ? &other : &owner, call );
+            assert( apc && u64( call + 8 ) == 0x501+i );
+            if (!i)
+            {
+                read_req.force_async = 1;
+                read_req.async.user = read_req.async.apc_context = 0x503;
+                horizon_server_handle_socket_io( &other, (const void *)&read_req );
+                assert( io_reply.__header.error == HORIZON_STATUS_PENDING && !io_reply.wait );
+            }
+            assert( !horizon_sock_poll_asyncs_locked( h, s ) );
+            assert( recv( pair[0], buffer, 1, 0 ) == 1 && buffer[0] == 'A'+i );
+            send_result( apc, HORIZON_STATUS_SUCCESS, 1 );
+            assert( nposts == before+i+1 && posts[before+i].value == 0x501+i );
+        }
+        /* ntdll can enqueue the remainder of a short send before reporting
+         * the direct result. Keep the remainder behind that first send. */
+        write_req.async.user = write_req.async.apc_context = 0x601;
+        horizon_server_handle_socket_io( &owner, (const void *)&write_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_ALERTED && io_reply.wait );
+        result.handle = io_reply.wait;
+        write_req.async.user = write_req.async.apc_context = 0x602;
+        write_req.flags = SERVER_SOCKET_IO_FORCE_ASYNC;
+        horizon_server_handle_socket_io( &other, (const void *)&write_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_PENDING && !io_reply.wait );
+        assert( !horizon_sock_poll_asyncs_locked( h, s ) );
+        result.information = 1;
+        horizon_server_handle_set_async_direct_result( &owner, (const void *)&result );
+        assert( nposts == before+3 && poll_ready( h ) );
+        apc = horizon_server_async_apc_locked( &other, call );
+        assert( apc && u64( call + 8 ) == 0x602 );
+        send_result( apc, HORIZON_STATUS_SUCCESS, 1 );
+        assert( nposts == before+4 && posts[before+3].value == 0x602 );
+        read_req.async.handle = 0;
+        horizon_server_handle_socket_io( &owner, (const void *)&read_req );
+        assert( io_reply.__header.error == HORIZON_STATUS_INVALID_HANDLE && !io_reply.wait );
+        close( pair[0] );
+        close( pair[1] );
+    }
+    /* Wine RPC listens with an event, then uses a zero-length read before
+     * taking the header and payload from one message. */
+    {
+        unsigned int h = horizon_server_create_handle_locked( HORIZON_SERVER_OBJECT_NAMED_PIPE )->handle;
+        struct horizon_server_object *s = entries[h].object;
+        struct async_data req = { .handle=h, .user=0x700, .iosb=0x900, .event=event_h };
+        s->file_access = FILE_READ_DATA;
+        s->file_fd = 123;
+        s->file_peer_fd = 124;
+        s->file_sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        s->pipe_flags = HORIZON_NAMED_PIPE_SERVER_END | 3;
+        assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_LISTEN, 0 ) == HORIZON_STATUS_PENDING );
+        assert( !entries[event_h].object->event.signaled && !horizon_async_any_queued(&horizon_asyncs) );
+        s->file_peer_fd = -1;
+        /* Client's table has an unrelated endpoint in the same slot. */
+        struct process peer={.id=80};
+        struct horizon_server_object second=*s;
+        struct async_data same=req;
+        same.event=0;
+        second.file_peer_fd=125;
+        peer_entries[h]=(struct horizon_server_handle_entry){h,&second};
+        horizon_root_process.next=&peer;
+        other.pid=peer.id;
+        other.owner=&peer;
+        horizon_server_current=&other;
+        assert(!horizon_async_cancel(&horizon_asyncs,80,h,0,0,1,1));
+        assert(!horizon_async_find_user(&horizon_asyncs,80,req.user));
+        assert(!horizon_async_find_id(&horizon_asyncs,80,horizon_asyncs.head->id));
+        assert(!horizon_async_next_queued(&horizon_asyncs,80,h,HORIZON_ASYNC_READ));
+        /* Both clients use the same handle, IOSB and callback address. */
+        assert(horizon_pipe_queue(&other,&same,HORIZON_ASYNC_PIPE_LISTEN,0)==HORIZON_STATUS_PENDING);
+        struct horizon_async *peer_op=horizon_async_find_user(&horizon_asyncs,80,req.user);
+        assert(peer_op && peer_op!=horizon_asyncs.head);
+        horizon_pipe_connected_locked(s);
+        assert(peer_op->state==HORIZON_ASYNC_QUEUED);
+        assert(!horizon_async_ready_for(&horizon_asyncs,80,owner.tid,~0ull,1));
+        assert(!horizon_server_async_apc_locked(&other,call));
+        assert(horizon_async_cancel(&horizon_asyncs,80,h,req.iosb,0,1,1)==1);
+        assert(peer_op->status==HORIZON_ASYNC_STATUS_CANCELLED && horizon_asyncs.ready==2);
+        horizon_drop_process_asyncs_locked(80);
+        assert(horizon_asyncs.ready==1 && !horizon_asyncs.head->next);
+        horizon_server_current=NULL;
+        other.pid=0;
+        apc = horizon_server_async_apc_locked( &owner, call );
+        assert( apc && u32(call+4)==HORIZON_STATUS_SUCCESS && u64(call+16)==req.iosb );
+        send_result( apc, HORIZON_STATUS_SUCCESS, 0 );
+        assert( entries[event_h].object->event.signaled );
+        assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_LISTEN, 0 ) == HORIZON_STATUS_PIPE_CONNECTED );
+        assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_READ, 0 ) == HORIZON_STATUS_PENDING );
+        assert( !horizon_server_async_apc_locked( &owner, call ) );
+        memcpy(channel.buffer,"\x05\0\0\0hello",9);
+        channel.used=channel.tail=9;
+        assert( horizon_sock_poll_all_asyncs_locked() && channel.used==9 );
+        assert(!horizon_server_current);
+        apc = horizon_server_async_apc_locked( &owner, call );
+        assert( apc && u32(call+4)==HORIZON_STATUS_SUCCESS && !u32(call+24) );
+        send_result( apc, HORIZON_STATUS_SUCCESS, 0 );
+        for (int i=0;i<2;i++)
+        {
+            assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_READ, i ? 5840 : 2 ) == HORIZON_STATUS_PENDING );
+            apc = horizon_server_async_apc_locked( &owner, call );
+            async = horizon_async_find_apc(&horizon_asyncs,0, apc);
+            assert( async && u32(call+4)==HORIZON_STATUS_ALERTED && u32(call+24)==(i ? 3 : 2) );
+            assert( async->out_status==(i ? HORIZON_STATUS_SUCCESS : HORIZON_STATUS_BUFFER_OVERFLOW) );
+            assert( !memcmp(async->out,i ? "llo" : "he",async->out_info) );
+            struct get_async_result_request fetch = { .user_arg=req.user, .__header.reply_size=5840 };
+            expected_data = async->out;
+            assert(!horizon_server_handle_get_async_result(&owner, (const unsigned char *)&fetch));
+            expected_data = NULL;
+            assert(!async->out && io_reply.__header.error==async->out_status);
+            assert(io_reply.__header.reply_size==async->out_info);
+            assert(!memcmp(returned_data,i ? "llo" : "he",async->out_info));
+            send_result( apc, async->out_status, async->out_info );
+        }
+        assert( !channel.used && !channel.message_left );
+        assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_READ, 10 ) == HORIZON_STATUS_PENDING );
+        assert( horizon_async_cancel(&horizon_asyncs,0, h,req.iosb,0,fake_now,0)==1 );
+        apc = horizon_server_async_apc_locked( &owner, call );
+        assert( apc && u32(call+4)==HORIZON_ASYNC_STATUS_CANCELLED );
+        send_result( apc, HORIZON_ASYNC_STATUS_CANCELLED, 0 );
+        /* SCM uses a byte-mode control pipe. A short reply must complete
+         * without consuming bytes from a subsequent control request. */
+        s->pipe_flags=HORIZON_NAMED_PIPE_SERVER_END;
+        s->file_peer_fd=124;
+        channel.messages=0;
+        assert(horizon_pipe_queue(&owner,&req,HORIZON_ASYNC_PIPE_LISTEN,0)==HORIZON_STATUS_PENDING);
+        s->file_peer_fd=-1;
+        horizon_pipe_connected_locked(s);
+        apc=horizon_server_async_apc_locked(&owner,call);
+        assert(apc && u32(call+4)==HORIZON_STATUS_SUCCESS);
+        send_result(apc,HORIZON_STATUS_SUCCESS,0);
+        assert(horizon_pipe_queue(&owner,&req,HORIZON_ASYNC_PIPE_READ,256)==HORIZON_STATUS_PENDING);
+        assert(!horizon_pipe_poll_read_locked(horizon_asyncs.head));
+        channel.head=HORIZON_PIPE_BUFFER_SIZE-2;
+        memcpy(channel.buffer+channel.head,"ab",2);
+        memcpy(channel.buffer,"cd",2);
+        channel.used=4; channel.tail=2;
+        assert(horizon_pipe_poll_read_locked(horizon_asyncs.head));
+        apc=horizon_server_async_apc_locked(&owner,call);
+        async=horizon_async_find_apc(&horizon_asyncs,0,apc);
+        assert(async && async->out_info==4 && !memcmp(async->out,"abcd",4));
+        assert(!async->out_status && !channel.used && channel.head==channel.tail);
+        send_result(apc,HORIZON_STATUS_SUCCESS,4);
+        /* The poller has to select the peer's table even from the root. */
+        second.file_peer_fd=-1;
+        s->file_fd=-1;
+        other.pid=peer.id;
+        horizon_server_current=&other;
+        assert(horizon_pipe_queue(&other,&same,HORIZON_ASYNC_PIPE_READ,256)==HORIZON_STATUS_PENDING);
+        horizon_server_current=NULL;
+        memcpy(channel.buffer,"pong",4);
+        channel.head=0; channel.tail=channel.used=4;
+        assert(horizon_sock_poll_all_asyncs_locked() && !horizon_server_current);
+        assert(!horizon_async_find_user(&horizon_asyncs,0,req.user));
+        peer_op=horizon_async_find_user(&horizon_asyncs,80,req.user);
+        assert(peer_op && peer_op->out_size==4 && !memcmp(peer_op->out,"pong",4));
+        horizon_drop_process_asyncs_locked(80);
+        assert(!horizon_asyncs.ready && !horizon_asyncs.head);
+        horizon_root_process.next=NULL;
+        other.owner=NULL;
+        other.pid=0;
+        s->file_fd=123;
+        channel.write_open=0;
+        assert( horizon_pipe_queue( &owner, &req, HORIZON_ASYNC_PIPE_READ, 10 ) == HORIZON_STATUS_PENDING );
+        apc = horizon_server_async_apc_locked( &owner, call );
+        assert( apc && u32(call+4)==HORIZON_STATUS_PIPE_BROKEN );
+        send_result( apc, HORIZON_STATUS_PIPE_BROKEN, 0 );
+        assert( entries[event_h].object->refs==1 );
+    }
     assert( !horizon_asyncs.head && port->refs == 3 );
     close( client ); close( client2 ); close( client3 );
     printf( "overlapped sockets: AcceptEx, accept, pending recv, completion routine, cancel and ConnectEx "
-            "end on the port as Windows ends them; IPv6 and nonblocking connect semantics passed\n" );
+            "passed; IPv6, nonblocking connect, ordered reads and writes, and completion counts passed\n" );
     return 0;
 }
 '''
@@ -632,7 +876,11 @@ int main( void )
 fixture = (fixture.replace('@DEFINES@', defines)
                   .replace('@HEADER@', declarations() + wire_struct('async_data') + '\n' + header)
                   .replace('@SOCKADDR@', sockaddr_header)
-                  .replace('@SELECT@', wire_struct('select_request'))
+                  .replace('@PIPE@', source[source.index('#define HORIZON_PIPE_BUFFER_SIZE'):source.index('struct horizon_pipe_file\n')])
+                  .replace('@SELECT@', '\n'.join(wire_struct(name) for name in
+                           ('select_request', 'recv_socket_request', 'recv_socket_reply', 'send_socket_request',
+                            'set_async_direct_result_request', 'set_async_direct_result_reply', 'get_async_result_request')) +
+                           '\n#define SERVER_SOCKET_IO_FORCE_ASYNC 0x01\n')
                   .replace('@FUNCTIONS@', functions))
 
 with tempfile.TemporaryDirectory(prefix='wine-nx-async-sockets-') as tmp:

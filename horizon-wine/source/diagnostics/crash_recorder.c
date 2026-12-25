@@ -35,11 +35,40 @@ static const char execution_event[] = "fex_exec";
 static const char read_event[] = "gc_io";
 static const char worker_event[] = "worker_start";
 static const char alloc_event[] = "worker_alloc";
+static const char startup_alloc_event[] = "startup_alloc";
+static const char conflict_event[] = "vm_conflict", following_event[] = "vm_following";
 static struct record ring[SLOTS];
 static atomic_uint sequence, dropped;
 static atomic_bool enabled, first_fault;
 static uint64_t base, start;
 static __thread uint64_t last_sample, guest_pc;
+static __thread unsigned ec_tid, ec_calls, ec_blocks, ec_allocs;
+static __thread unsigned ec_continues, startup_files;
+static __thread unsigned ec_waits;
+static atomic_bool ec_started;
+static atomic_uint_fast64_t ec_first_wait;
+/* Keep the whole bounded sample in native.log as well. The regular stack
+ * ring can lose the last batch on an abrupt exit during the handoff. */
+enum { EC_LAUNCH_CALLS = 64, EC_LAUNCH_BLOCKS = 48 };
+static __thread unsigned ec_queued, launch_calls, launch_blocks;
+static __thread unsigned launch_files, launch_reads, launch_results;
+static int ec_launch_interval(uint64_t now);
+
+/* Preserve the start of the handoff even if HOS ends the session before
+ * the regular recorder drains. Zero denotes the initial thread here. */
+static void launch_note(const char *step, uintptr_t value)
+{
+#ifdef __SWITCH2__
+    nx_native_worker(0, step, value);
+#else
+    (void)step;
+    (void)value;
+#endif
+}
+static unsigned startup_handle;
+static __thread uint64_t last_startup_alloc;
+static __thread uintptr_t ec_entry;
+static __thread int ec_translated;
 static __thread uint64_t instructions, calls, guest_rsp, target, last_progress;
 static AppletHookCookie cookie;
 static FILE *output;
@@ -238,7 +267,7 @@ static void capture_record(int service, const char *event, unsigned int tid, uns
         r->target = target;
         /* Service snapshots describe the last spilled CPU state. A compiled
          * block address on this thread need not have executed at all. */
-        if (service && wine_nx_saved_worker_context) {
+        if (service && !ec_tid && wine_nx_saved_worker_context) {
             unsigned eip = 0, esp = 0;
             unsigned thread = wine_nx_saved_worker_context(&eip, &esp);
             if (thread) {
@@ -269,7 +298,7 @@ static void capture(const char *event, unsigned int tid, unsigned int code, uint
 
 static void capture_service(const char *event, unsigned code, uintptr_t fn, unsigned detail, int urgent)
 {
-    capture_record(1,event,0,code,0,fn,0,0,detail,urgent);
+    capture_record(1,event,ec_tid,code,0,fn,0,0,detail,urgent);
 }
 
 void nx_crash_managed_gc(const char *line)
@@ -300,6 +329,10 @@ static int after_collection(uint64_t started, uint64_t *previous)
 
 void nx_crash_managed_read(uintptr_t file, uintptr_t buffer, unsigned requested, unsigned returned, unsigned status)
 {
+    if (launch_calls && launch_reads < 8 && ec_launch_interval(armGetSystemTick())) {
+        ++launch_reads;
+        launch_note("EC read completed status/bytes", ((uint64_t)status << 32) | returned);
+    }
     /* Sample actual regular-file completions independently of the syscall
      * throttle. Keep separate budgets for short reads and errors. */
     static __thread uint64_t previous;
@@ -392,13 +425,22 @@ void nx_crash_vk_leave(unsigned int serial, unsigned int status, uintptr_t fn)
     capture_service("vk_leave",status,fn,serial,0);
 }
 
-void nx_crash_wine_continue(uintptr_t pc, uintptr_t sp, unsigned int flags)
+void nx_crash_wine_continue(uintptr_t pc, uintptr_t sp, unsigned int flags, int route)
 {
     static atomic_uint samples;
     extern int wine_nx_fex_active;
     if (!wine_nx_fex_active || !atomic_load_explicit(&enabled, memory_order_relaxed)) return;
-    if (atomic_fetch_add_explicit(&samples, 1, memory_order_relaxed) >= 32) return;
-    capture("wine_continue", 0, flags, pc, 0, 0, sp, 0, 0);
+    /* Earlier DLL threads can exhaust the process sample limit. Preserve
+     * the first two continuations from each executable worker separately. */
+    if (ec_continues && !atomic_load_explicit(&display_count,memory_order_relaxed)) {
+        --ec_continues;
+        if (ec_calls < 8) ec_calls = 8;
+#ifdef __SWITCH2__
+        nx_native_worker(ec_tid, route == 2 ? "EC continue local stack" :
+                         route == 1 ? "EC continue guest stack" : "EC continue native", pc);
+#endif
+    } else if (atomic_fetch_add_explicit(&samples, 1, memory_order_relaxed) >= 32) return;
+    capture("wine_continue", ec_tid, flags, pc, 0, 0, sp, route, 0);
 }
 
 void nx_crash_wine_raise(unsigned int code, uintptr_t address, int first_chance)
@@ -415,6 +457,9 @@ void nx_crash_wine_raise(unsigned int code, uintptr_t address, int first_chance)
  * Keep this window independent of later Vulkan focus requests. */
 static _Atomic uint64_t fex_start, fex_window = 12000000000ULL;
 static atomic_uint startup_delay_ms;
+static atomic_bool ec_rearmed, ec_entry_rearmed;
+static atomic_uint ec_workers, vm_probes;
+static __thread uint64_t pending_conflict;
 void nx_crash_startup_delay(unsigned ms)
 {
     atomic_store(&startup_delay_ms, ms > 9000 ? 9000 : ms);
@@ -426,6 +471,73 @@ void nx_crash_fex_start(void)
     atomic_store(&fex_window,12000000000ULL + 1000000ULL * atomic_exchange(&startup_delay_ms,0));
     atomic_store(&fex_start,armGetSystemTick());
     __atomic_store_n(&nx_fex_sampling,1,__ATOMIC_RELEASE);
+}
+
+/* The first native worker after a slow client startup can arrive after
+ * the initial translation window. Reopen once, never for a running game. */
+int nx_crash_ec_worker_start(unsigned tid, uintptr_t entry)
+{
+    if (!atomic_load_explicit(&enabled,memory_order_acquire) || atomic_load(&display_count) ||
+        atomic_load(&managed_startup) || atomic_load(&ec_workers)>=64) return 0;
+    uint64_t now=armGetSystemTick(), begin=atomic_load(&fex_start);
+    if (now<start || armTicksToNs(now-start)>=60000000000ULL ||
+        atomic_fetch_add(&ec_workers,1)>=64) return 0;
+    ec_tid = tid;
+    ec_queued = 0;
+    ec_blocks = 0;
+    ec_allocs = 0;
+    ec_continues = 0;
+    ec_waits = 0;
+    ec_translated = 0;
+    /* The main executable may start its first worker after dozens of
+     * client and RPC threads. Reserve a short trace for those workers. */
+    ec_entry = atomic_load_explicit(&images[0].ready,memory_order_acquire) &&
+               entry - images[0].address < images[0].size ? entry : 0;
+    ec_calls = ec_entry ? 4 : 0;
+    if (begin && now>=begin && armTicksToNs(now-begin)>=atomic_load(&fex_window) &&
+        !atomic_exchange(&ec_rearmed,true)) nx_crash_fex_start();
+    return 1;
+}
+
+/* Called with the server lock held. Publish scalar values only. A blocked
+ * worker can be healthy while the initial thread continues loading. */
+void nx_crash_ec_wait(unsigned tid, const char *step, uintptr_t object)
+{
+    if (!ec_entry || !ec_translated || tid != ec_tid || ec_queued >= 4 ||
+        !atomic_load_explicit(&enabled, memory_order_relaxed) ||
+        atomic_load_explicit(&display_count, memory_order_relaxed)) return;
+    ++ec_queued;
+    uint_fast64_t expected = 0;
+    atomic_compare_exchange_strong_explicit(&ec_first_wait, &expected, armGetSystemTick(),
+                                            memory_order_relaxed, memory_order_relaxed);
+#ifdef __SWITCH2__
+    nx_native_worker(tid, step, object);
+#else
+    (void)step;
+    (void)object;
+#endif
+}
+
+/* The previous 25 ms sampling interval could miss the entire handoff.
+ * Sample only the launching thread, for at most half a second once. */
+static int ec_launch_interval(uint64_t now)
+{
+    uint64_t tick = atomic_load_explicit(&ec_first_wait, memory_order_relaxed);
+    return tick && now >= tick && armTicksToNs(now - tick) < 500000000ULL &&
+           atomic_load_explicit(&enabled, memory_order_relaxed) &&
+           !atomic_load_explicit(&display_count, memory_order_relaxed) &&
+           threadGetCurHandle() == startup_handle;
+}
+
+void nx_crash_ec_file(unsigned id, unsigned kind, unsigned bytes)
+{
+    if (!launch_calls || launch_files >= 12 || !ec_launch_interval(armGetSystemTick())) return;
+    ++launch_files;
+    if (id == 0x06)
+        launch_note(kind ? "EC read high buffer bytes" : "EC read low buffer bytes", bytes);
+    else
+        launch_note(id == 0x11 ? "EC file query class/bytes" : "EC volume query class/bytes",
+                    ((uint64_t)kind << 32) | bytes);
 }
 
 /* Single profiler producer, after resume. Never walk a different thread's
@@ -577,12 +689,83 @@ static unsigned worker_permission(uintptr_t address)
     return UINT32_MAX;
 }
 
+/* Report the next allocation on the same thread, without assuming that
+ * it retries the conflicting request. Never read or probe guest memory. */
+static void record_conflict(uintptr_t requested, uintptr_t mapped, uintptr_t size,
+                            unsigned type, unsigned prot, unsigned status)
+{
+    int conflict = requested && status==0xc0000018u;
+    if (!pending_conflict && !conflict) return;
+    uint64_t now=armGetSystemTick(), prior=pending_conflict;
+    pending_conflict=0;
+    if (!atomic_load_explicit(&enabled,memory_order_acquire) || atomic_load(&display_count) ||
+        now<start || armTicksToNs(now-start)>=60000000000ULL) return;
+    if (conflict && atomic_load(&vm_probes)<64 && atomic_fetch_add(&vm_probes,1)<64)
+        pending_conflict=now;
+    else if (!prior || prior<start || now<prior || armTicksToNs(now-prior)>100000000ULL) return;
+    struct record *r=claim_record(0);
+    if (!r) return;
+    r->event=pending_conflict ? conflict_event : following_event;
+    r->handle=threadGetCurHandle();
+    r->code=status;
+    r->vm.address=requested;
+    r->vm.mapped=mapped;
+    r->vm.size=size;
+    r->vm.type=type;
+    r->vm.prot=prot;
+    atomic_store_explicit(&r->state,READY,memory_order_release);
+}
+
+/* Clock polls can take the last sample before a loader allocation. Record
+ * its outcome independently and check the returned range after the VM lock
+ * is released. Only the launch thread and newly translated EC entries are
+ * eligible. A translation address is not a sampled instruction pointer. */
+static void record_startup_alloc(uintptr_t requested, uintptr_t mapped, uintptr_t size,
+                                 unsigned type, unsigned prot, unsigned status)
+{
+    if (!atomic_load_explicit(&enabled,memory_order_acquire) ||
+        atomic_load_explicit(&display_count,memory_order_relaxed) ||
+        atomic_load_explicit(&managed_startup,memory_order_relaxed) ||
+        !atomic_load_explicit(&fex_start,memory_order_relaxed)) return;
+    unsigned handle=threadGetCurHandle();
+    if (handle!=startup_handle && !ec_allocs) return;
+    uint64_t now=armGetSystemTick();
+    if (now<start || armTicksToNs(now-start)>=60000000000ULL) return;
+    if (handle==startup_handle) {
+        if (last_startup_alloc && now>=last_startup_alloc &&
+            armTicksToNs(now-last_startup_alloc)<25000000ULL) return;
+        last_startup_alloc=now;
+    } else --ec_allocs;
+    struct record *r=claim_record(0);
+    if (!r) return;
+    r->event=startup_alloc_event;
+    r->handle=handle;
+    r->tid=ec_tid;
+    r->code=status;
+    r->vm.address=requested;
+    r->vm.mapped=mapped;
+    r->vm.size=size;
+    r->vm.type=type;
+    r->vm.prot=prot;
+    r->vm.firstperm=r->vm.lastperm=UINT32_MAX;
+    uintptr_t begin=requested ? requested : mapped;
+    if (!status && mapped && size && size-1<=UINTPTR_MAX-begin) {
+        r->vm.firstperm=worker_permission(begin);
+        r->vm.lastperm=worker_permission(begin+size-1);
+    }
+    atomic_store_explicit(&r->state,READY,memory_order_release);
+}
+
 /* Sampling syscalls every 25 ms hides immediate allocation retries. Keep
  * bounded result records per late worker, without reading guest pointers. */
 void nx_crash_managed_alloc(uintptr_t requested, uintptr_t mapped, uintptr_t size,
                             unsigned type, unsigned prot, unsigned status)
 {
-    if (!managed_worker_tick || worker_allocs>=16) return;
+    if (!managed_worker_tick || worker_allocs>=16) {
+        record_conflict(requested,mapped,size,type,prot,status);
+        record_startup_alloc(requested,mapped,size,type,prot,status);
+        return;
+    }
     uint64_t now=armGetSystemTick();
     if (now<managed_worker_tick || armTicksToNs(now-managed_worker_tick)>=2000000000ULL) {
         managed_worker_tick=0;
@@ -687,6 +870,31 @@ int nx_crash_sys_enter(unsigned int id, uintptr_t handler)
         capture_service("sys_enter",id,handler,0,0);
         return 1;
     }
+    if (id!=0x31 && id!=0x34 && launch_calls<EC_LAUNCH_CALLS && ec_launch_interval(now)) {
+        ++launch_calls;
+        launch_note("EC launch syscall", id);
+        capture_service("sys_enter",id,handler,0,0);
+        return 1;
+    }
+    /* Clock calls tend to win the launch thread's sampling interval. Pair
+     * the first file calls after the worker starts, without reading paths. */
+    if ((id==0x55 || id==0x33 || id==0x06) && startup_files<16 &&
+        atomic_load_explicit(&ec_started,memory_order_relaxed) && threadGetCurHandle()==startup_handle &&
+        !atomic_load_explicit(&display_count,memory_order_relaxed)) {
+        ++startup_files;
+        capture_service("sys_enter",id,handler,0,0);
+        return 1;
+    }
+    if (ec_calls && !atomic_load_explicit(&display_count,memory_order_relaxed) &&
+        id != 0x31 && id != 0x34) {
+        --ec_calls;
+#ifdef __SWITCH2__
+        if (ec_translated && ec_calls >= 4)
+            nx_native_worker(ec_tid, "EC syscall after translation", id);
+#endif
+        capture_service("sys_enter",id,handler,0,0);
+        return 1;
+    }
     /* A whole worker handoff can fit between two clock samples. Record
      * paired thread creation, suspension and context calls before display. */
     if ((id==0x4e || id==0x8b || id==0xfb || id==0x52 || id==0x9d || id==0xe4) &&
@@ -727,7 +935,19 @@ int nx_crash_sys_enter(unsigned int id, uintptr_t handler)
 
 void nx_crash_sys_leave(unsigned int id, uintptr_t handler, unsigned int result)
 {
+    if (launch_calls && launch_results < launch_calls && ec_launch_interval(armGetSystemTick())) {
+        ++launch_results;
+        launch_note("EC launch returned id/status", ((uint64_t)id << 32) | result);
+    }
     capture_service("sys_leave",id,handler,result,0);
+    /* The shared stack trace rotates on the next launch. Retain the result
+     * of the first waits in the worker's own session report as well. */
+    if (id==0x04 && ec_waits && !atomic_load_explicit(&display_count,memory_order_relaxed)) {
+        --ec_waits;
+#ifdef __SWITCH2__
+        nx_native_worker(ec_tid,"EC single wait returned",result);
+#endif
+    }
     if (id==0x06 && !result) {
         /* First sampled successful NtReadFile per thread after the GC log.
          * No file names, buffer contents or extra calls into Wine. */
@@ -756,6 +976,34 @@ void nx_crash_fex_compile(uint64_t rip, uint64_t block, uint32_t esp)
     guest_pc = rip;
     guest_rsp = esp;
     target = block;
+    /* Wine's loader can consume the whole first group of calls before FEX
+     * publishes the entry block. Keep a separate, bounded view of the next
+     * translations and calls. A cache hit need not publish a block at all. */
+    if (ec_entry && (!ec_translated || ec_blocks) &&
+        !atomic_load_explicit(&display_count,memory_order_relaxed)) {
+        if (!ec_translated && rip == ec_entry) {
+            ec_translated = 1;
+            ec_calls = 8;
+            ec_blocks = 12;
+            ec_allocs = 8;
+            ec_continues = 2;
+            ec_waits = 4;
+            atomic_store_explicit(&ec_started,true,memory_order_relaxed);
+            if (!__atomic_load_n(&nx_fex_sampling,__ATOMIC_ACQUIRE) &&
+                !atomic_exchange(&ec_entry_rearmed,true)) nx_crash_fex_start();
+#ifdef __SWITCH2__
+            nx_native_worker(ec_tid, "EC entry translated", rip);
+#endif
+        } else if (ec_blocks) {
+            --ec_blocks;
+#ifdef __SWITCH2__
+            if (ec_blocks >= 8) nx_native_worker(ec_tid, "EC next translation", rip);
+#endif
+            HERE("fex_compile",ec_tid,0,0);
+            last_sample = armGetSystemTick();
+            return;
+        }
+    }
     /* Wine registers the main image before loading ntdll. Persist the first
      * translation in that range even if it falls between periodic samples. */
     static atomic_bool seen_main;
@@ -778,6 +1026,15 @@ void nx_crash_fex_compile(uint64_t rip, uint64_t block, uint32_t esp)
         return;
     }
     uint64_t now = armGetSystemTick();
+    if (launch_blocks < EC_LAUNCH_BLOCKS && ec_launch_interval(now) &&
+        (!last_sample || now < last_sample || armTicksToNs(now - last_sample) >= 500000ULL)) {
+        ++launch_blocks;
+        launch_note("EC launch translation", rip);
+        /* Do not walk guest stacks or mistake code publication for a fault. */
+        capture("fex_compile",0,0,0,0,0,0,0,0);
+        last_sample=now;
+        return;
+    }
     uint64_t interval = sample_interval(now);
     static __thread uint64_t last_gc_compile;
     if (after_collection(now,&last_gc_compile)) {
@@ -792,7 +1049,7 @@ void nx_crash_fex_compile(uint64_t rip, uint64_t block, uint32_t esp)
         interval = 1000000ULL;
     if (last_sample && armTicksToNs(now - last_sample) < interval) return;
     last_sample = now;
-    HERE("fex_compile",managed_worker_tid,0,0);
+    HERE("fex_compile",ec_tid ? ec_tid : managed_worker_tid,0,0);
 }
 
 void nx_crash_sample(uint64_t rip)
@@ -872,6 +1129,19 @@ void nx_crash_start(void)
     atomic_store(&gc_tick,0);
     atomic_store(&display_tick,0);
     atomic_store(&worker_exit_tick,0);
+    atomic_store(&ec_rearmed,false);
+    atomic_store(&ec_entry_rearmed,false);
+    atomic_store(&ec_started,false);
+    atomic_store(&ec_first_wait,0);
+    ec_queued=launch_calls=launch_blocks=0;
+    launch_files=launch_reads=launch_results=0;
+    ec_waits=ec_continues=startup_files=0;
+    atomic_store(&ec_workers,0);
+    startup_handle=threadGetCurHandle();
+    last_startup_alloc=ec_allocs=0;
+    ec_tid=ec_calls=ec_blocks=ec_entry=ec_translated=0;
+    atomic_store(&vm_probes,0);
+    pending_conflict=0;
     last_vm_report = 0;
     for (unsigned i=0; i<sizeof(vm_errors)/sizeof(*vm_errors); ++i) {
         atomic_store(&vm_errors[i].count,0);
@@ -1199,8 +1469,22 @@ void nx_crash_drain(void (*send_line)(const char *))
         if (i == NORMAL-1) dirty |= drain_gpu(send_line);
         struct record *r = &ring[i];
         if (atomic_load_explicit(&r->state, memory_order_acquire) != READY) continue;
-        if (r->event == worker_event || r->event == alloc_event || r->event == read_event) {
-            if (r->event == worker_event)
+        if (r->event == worker_event || r->event == alloc_event || r->event == startup_alloc_event || r->event == read_event ||
+            r->event == conflict_event || r->event == following_event) {
+            if (r->event == startup_alloc_event)
+                snprintf(line,sizeof(line),
+                    "[STACK] event=startup_alloc seq=%u ms=%llu handle=%x tid=%u code=%x base=%llx pc=0 requested=%llx mapped=%llx size=%llx type=%x prot=%x firstperm=%x lastperm=%x frames=",
+                    r->sequence,(unsigned long long)(armTicksToNs(r->tick-start)/1000000),
+                    r->handle,r->tid,r->code,(unsigned long long)base,(unsigned long long)r->vm.address,
+                    (unsigned long long)r->vm.mapped,(unsigned long long)r->vm.size,r->vm.type,r->vm.prot,
+                    r->vm.firstperm,r->vm.lastperm);
+            else if (r->event == conflict_event || r->event == following_event)
+                snprintf(line,sizeof(line),
+                    "[STACK] event=%s seq=%u ms=%llu handle=%x code=%x base=%llx pc=0 requested=%llx mapped=%llx size=%llx type=%x prot=%x frames=",
+                    r->event,r->sequence,(unsigned long long)(armTicksToNs(r->tick-start)/1000000),
+                    r->handle,r->code,(unsigned long long)base,(unsigned long long)r->vm.address,
+                    (unsigned long long)r->vm.mapped,(unsigned long long)r->vm.size,r->vm.type,r->vm.prot);
+            else if (r->event == worker_event)
                 snprintf(line,sizeof(line),
                     "[STACK] event=worker_start seq=%u ms=%llu handle=%x tid=%u code=%x base=%llx pc=0 stackptr=%llx low=%llx high=%llx guestlow=%x guesthigh=%x frames=",
                     r->sequence,(unsigned long long)(armTicksToNs(r->tick-start)/1000000),

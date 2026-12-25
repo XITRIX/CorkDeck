@@ -14,7 +14,20 @@ fixture=r"""
 struct ui { int unused; };
 struct steam_session_view {int present,automatic,saving,error;} state;
 struct steam_auth {int valid;};
-static int provider=1,mock_choice,entered_mock,clears,asked,settings,load_error;
+struct steam_provider {int online;} fake,*provider=&fake;
+struct steam_status_view {int state;};
+enum { STEAM_ERROR=2 };
+static int qr_approved,qr_attempts,automatic_failed,load_error;
+#define steam_ui_online() (provider->online)
+#define steam_provider_status(p,v) ((v)->state=automatic_failed?STEAM_ERROR:0)
+#define ui_confirm(...) qr_approved
+#define launch_qr(ui) (qr_attempts++,provider->online=qr_approved)
+static unsigned steam_provider_prepare_launch(struct steam_provider *p,struct steam_auth *a){
+    assert(p==provider && p->online);
+    a->valid=2;
+    return load_error;
+}
+static int mock_choice,entered_mock,clears,asked,settings;
 #define RUNTIME_DIR "fixture"
 static unsigned steam_session_load(const char *root,const char *pass,struct steam_auth *a){
     assert(!strcmp(root,RUNTIME_DIR) && !strcmp(pass,"fixture"));
@@ -47,10 +60,25 @@ int main(void){
     assert(play());clear_engine_unlock();assert(!launch_auth);
     state.automatic=1;asked=0;assert(play() && !asked && !launch_auth);
     state.saving=1;assert(!play() && !asked);
+    state.saving=0;automatic_failed=1;
+    assert(!play() && !launch_auth && !qr_attempts);
+    qr_approved=1;assert(play() && launch_auth->valid==2 && qr_attempts==1);
+    clear_engine_unlock();
+    state.automatic=0;mock_choice=2;
+    assert(play() && launch_auth->valid==2 && qr_attempts==1);
+    assert(!take_engine_unlock("other.exe") && !launch_auth);
+    provider->online=0;qr_approved=0;assert(!play() && !launch_auth && qr_attempts==2);
+    qr_approved=1;assert(play() && qr_attempts==3);
+    a=take_engine_unlock("game.exe");
+    assert(a && a->valid==2 && !take_engine_unlock("game.exe"));
+    steam_auth_clear(a);free(a);
+    state.present=0;load_error=3403;
+    assert(!play() && !launch_auth && qr_attempts==3);
+    assert(unlock_engine_once("game.exe","pass",provider) && !launch_auth);
 }
 """
 with tempfile.TemporaryDirectory() as d:
     exe=Path(d)/'check'
     subprocess.run(['cc','-fsanitize=address,undefined','-x','c','-','-o',exe],input=fixture,text=True,check=True)
     subprocess.run([exe],check=True)
-print("One-launch unlock, wrong passphrase, cancellation, target mismatch, cleanup and automatic sign-in passed")
+print("One-launch unlock, wrong passphrase, cancellation, target mismatch, cleanup, live, QR and automatic sign-in passed")

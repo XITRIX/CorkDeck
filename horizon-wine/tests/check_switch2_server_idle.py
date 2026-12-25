@@ -19,7 +19,7 @@ struct horizon_pipe {
     int write_open, used, read_waiters;
     struct horizon_server_connection *parked;
 };
-struct horizon_server_connection {int thread; struct horizon_pipe *request_pipe;};
+struct horizon_server_connection {int thread; struct horizon_pipe *request_pipe;u64 parked_at,resumed_at;};
 static struct horizon_pipe pipe_state = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 1};
 static struct {unsigned connections;} horizon_lifecycle = {21};
 static u64 now;
@@ -55,6 +55,16 @@ int main(void) {
     assert(horizon_server_idle(&c) && now==13000000000ULL && pipe_state.parked==&c);
     wine_nx_server_stats(&live,&deferred,&parks,&resumes);
     assert(live==9 && deferred>0 && !parks && !resumes);
+    grow=0;horizon_lifecycle.connections=26;
+    assert(c.parked_at==now);
+    pipe_state.parked=NULL;c.resumed_at=now;
+    assert(horizon_server_idle(&c) && now==16000000000ULL);
+    pipe_state.parked=NULL;c.resumed_at=now;
+    horizon_lifecycle.connections=32;
+    assert(horizon_server_idle(&c) && now==17000000000ULL);
+    pipe_state.parked=NULL;c.resumed_at=now;
+    horizon_lifecycle.connections=26;fex=0;
+    assert(horizon_server_idle(&c) && now==18000000000ULL);
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

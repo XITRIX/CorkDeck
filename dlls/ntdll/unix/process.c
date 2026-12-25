@@ -816,12 +816,18 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         /* One process on this system: the runtime remembers what was asked for. */
         extern int wine_nx_note_child_program( const char *, const WCHAR *, unsigned int ) __attribute__((weak));
 
+        int handoff = wine_nx_note_child_program ?
+            wine_nx_note_child_program( unix_name, params->CommandLine.Buffer,
+                                        params->CommandLine.Length / sizeof(WCHAR) ) : 0;
+        if (handoff < 0)
+        {
+            status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
         /* Taken as the program to run next: the caller gets two real objects,
          * already signalled, for a program that as far as waiting goes is over.
          * They are not a process and a thread, and say so when asked for more. */
-        if (&wine_nx_note_child_program &&
-            wine_nx_note_child_program( unix_name, params->CommandLine.Buffer,
-                                        params->CommandLine.Length / sizeof(WCHAR) ) &&
+        if (handoff &&
             !NtCreateEvent( &process_handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE ))
         {
             if (!NtCreateEvent( &thread_handle, EVENT_ALL_ACCESS, NULL, NotificationEvent, TRUE ))
@@ -1237,37 +1243,14 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                 if (!info) ret = STATUS_ACCESS_VIOLATION;
                 else
                 {
-#ifdef __SWITCH__
-                    /* wineserver is stubbed on Horizon: synthesize the reply from
-                     * locals so DllMain doesn't get a NULL PebBaseAddress and fault. */
+#if defined(__SWITCH__) && !defined(__SWITCH2__)
                     TEB *current_teb = NtCurrentTeb();
-
-#ifdef __SWITCH2__
-                    /* A completed launcher child may be an event. Never
-                     * identify it (or a closed handle) as the current PID. */
-                    if (handle != NtCurrentProcess())
-                    {
-                        ULONG_PTR mask;
-                        ret = horizon_query_process_affinity( wine_server_obj_handle( handle ), &mask );
-                        if (ret) break;
-                    }
-                    memset( &pbi, 0, sizeof(pbi) );
-#endif
                     pbi.ExitStatus = STATUS_PENDING;
                     pbi.PebBaseAddress = peb ? peb : (current_teb ? current_teb->Peb : NULL);
                     pbi.AffinityMask = affinity_mask;
-                    pbi.BasePriority = 8 /* NORMAL_PRIORITY_CLASS */;
-                    pbi.UniqueProcessId = current_teb ?
-                        (ULONG_PTR)current_teb->ClientId.UniqueProcess : 0;
-                    /* The native launcher starts the root Wine process directly.
-                     * It has no Windows parent, matching the process snapshot. */
+                    pbi.BasePriority = 8;
+                    pbi.UniqueProcessId = current_teb ? (ULONG_PTR)current_teb->ClientId.UniqueProcess : 0;
                     pbi.InheritedFromUniqueProcessId = 0;
-#ifdef __SWITCH2__
-                    nx_process_history.basic_queries++;
-                    nx_process_history.last_pid = pbi.UniqueProcessId;
-                    nx_process_history.last_parent = pbi.InheritedFromUniqueProcessId;
-#endif
-                    ret = STATUS_SUCCESS;
 #else
                     SERVER_START_REQ(get_process_info)
                     {
@@ -1290,8 +1273,18 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                         }
                     }
                     SERVER_END_REQ;
+#ifdef __SWITCH2__
+                    if (ret) break;
+                    /* CorkDeck enters the loader before init_process_done
+                     * publishes the PEB. Only the local pseudo handle can
+                     * use this boot-time fallback. */
+                    if (!pbi.PebBaseAddress && handle == NtCurrentProcess())
+                        pbi.PebBaseAddress = peb ? peb : NtCurrentTeb()->Peb;
+                    nx_process_history.basic_queries++;
+                    nx_process_history.last_pid = pbi.UniqueProcessId;
+                    nx_process_history.last_parent = pbi.InheritedFromUniqueProcessId;
 #endif
-
+#endif
                     memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
                     len = sizeof(PROCESS_BASIC_INFORMATION);
                 }

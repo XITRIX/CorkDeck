@@ -42,12 +42,13 @@ static unsigned horizon_thread_desktop, horizon_process_winstation;
 #define HORIZON_SERVER_OBJECT_FILE 1
 #define HORIZON_SERVER_OBJECT_COMPLETION 2
 #define HORIZON_SERVER_OBJECT_SOCK 3
+#define HORIZON_SERVER_OBJECT_NAMED_PIPE 12
 /* Closing a socket ends what waits on it (check_horizon_async_sockets.py); no socket here. */
 static struct { void *head; } horizon_asyncs;
 static unsigned long long horizon_async_now(void) { return 0; }
-static unsigned horizon_async_cancel(void *list, unsigned sock, unsigned long long iosb, unsigned tid,
+static unsigned horizon_async_cancel(void *list, unsigned pid, unsigned sock, unsigned long long iosb, unsigned tid,
                                      unsigned long long now, int closing) {
-    (void)list; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
+    (void)list; (void)pid; (void)sock; (void)iosb; (void)tid; (void)now; (void)closing; return 0; }
 #define horizon_trace(...) ((void)0)
 ''' + object_header + r'''
 struct horizon_server_object {
@@ -146,6 +147,7 @@ static void stress_table(void)
 tests = r'''
 int main(void)
 {
+    assert(horizon_find_process_locked(0) == &horizon_root_process);
     char path[] = "/tmp/wine-nx-delete-XXXXXX";
     stress_table();
     int fd = mkstemp(path); assert(fd >= 0); close(fd);

@@ -37,14 +37,15 @@ typedef const void *LPCVOID;
 typedef struct { struct { unsigned short Length, MaximumLength; WCHAR *Buffer; } SectionFileName; } MEMORY_SECTION_NAME;
 enum { STATUS_SUCCESS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED,
        STATUS_INVALID_ADDRESS, STATUS_OBJECT_TYPE_MISMATCH, STATUS_FILE_INVALID, STATUS_NO_MEMORY,
-       STATUS_NAME_TOO_LONG, STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH };
+       STATUS_NAME_TOO_LONG, STATUS_ACCESS_VIOLATION, STATUS_INFO_LENGTH_MISMATCH, STATUS_NOT_SUPPORTED };
 #define PROCESS_QUERY_INFORMATION 0x400
 #define HORIZON_CURRENT_PROCESS_HANDLE 0xffffffffu
 #define HORIZON_SERVER_OBJECT_PROCESS 1
 struct horizon_server_connection { unsigned pid; int reply_fd; };
-struct horizon_server_object { int type, refs; char *file_name; };
+static int horizon_process, other_process;
+struct horizon_server_object { int type, refs; char *file_name; int *process; };
 struct horizon_server_handle_entry { struct horizon_server_object *object; unsigned access; };
-static struct horizon_server_object process = { .type = HORIZON_SERVER_OBJECT_PROCESS };
+static struct horizon_server_object process = { .type = HORIZON_SERVER_OBJECT_PROCESS, .process = &horizon_process };
 static struct horizon_server_handle_entry handle = { &process, PROCESS_QUERY_INFORMATION };
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked(unsigned h)
 { return h == 42 ? &handle : NULL; }
@@ -126,6 +127,9 @@ int main(void)
     assert(query(42,v->base-1,sizeof(buf)) == STATUS_INVALID_ADDRESS);
     assert(query(42,v->base+v->size,sizeof(buf)) == STATUS_INVALID_ADDRESS);
     assert(query(9,v->base,sizeof(buf)) == STATUS_INVALID_HANDLE);
+    process.process = &other_process;
+    assert(query(42,v->base,sizeof(buf)) == STATUS_NOT_SUPPORTED);
+    process.process = &horizon_process;
     handle.access = 0x1000;
     assert(query(42,v->base,sizeof(buf)) == STATUS_ACCESS_DENIED);
     handle.access = PROCESS_QUERY_INFORMATION;

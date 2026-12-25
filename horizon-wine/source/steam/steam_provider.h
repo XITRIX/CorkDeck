@@ -48,6 +48,9 @@ struct steam_status_view { enum steam_status state; unsigned int error,guard_typ
 struct steam_provider *steam_provider_create(void);
 void steam_provider_destroy(struct steam_provider *);
 int steam_provider_login(struct steam_provider *,const char *,const char *);
+struct steam_auth;
+unsigned steam_provider_prepare_launch(struct steam_provider *,struct steam_auth *);
+void steam_provider_cancel_sign_in(struct steam_provider *);
 int steam_provider_login_qr(struct steam_provider *);
 /* Sensitive ephemeral challenge: never log or persist. Empty when unavailable. */
 void steam_provider_challenge(struct steam_provider *,char out[512]);

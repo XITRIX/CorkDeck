@@ -112,7 +112,23 @@ int main(void)
     {char root[]="/tmp/steam-provider-vault-XXXXXX";struct steam_provider *p;struct steam_session_view v;
      strcpy(a.refresh_token,"e30.eyJzdWIiOiI3NjU2MTE5ODAwMDAwMDAwMCJ9.signature");assert(mkdtemp(root));
      assert(!steam_session_save(root,"synthetic local vault passphrase",&a));p=steam_provider_create();assert(p&&steam_provider_set_root(p,root));
-     steam_provider_session_status(p,&v);assert(v.present);steam_provider_destroy(p);assert(steam_session_present(root));
+     steam_provider_session_status(p,&v);assert(v.present);
+     struct steam_auth launch={0};
+     assert(steam_provider_prepare_launch(p,&launch));
+     p->online_auth=&a;a.state=STEAM_AUTH_TOKENS;
+     strcpy(a.access_token,"unused");strcpy(a.challenge,"unused");
+     state(p,STEAM_ONLINE,0,0,a.steam_id);
+     assert(!steam_provider_prepare_launch(p,&launch) && launch.steam_id==a.steam_id);
+     assert(!strcmp(a.refresh_token,launch.refresh_token) && !launch.access_token[0] && !launch.challenge[0]);
+     state(p,STEAM_ONLINE,0,0,a.steam_id+1);
+     assert(steam_provider_prepare_launch(p,&launch) && !launch.refresh_token[0]);
+     state(p,STEAM_ONLINE,0,0,a.steam_id);SDL_AtomicSet(&p->cancel,1);
+     assert(steam_provider_prepare_launch(p,&launch));
+     p->online_auth=NULL;
+     assert(steam_provider_login_qr(p));steam_provider_cancel_sign_in(p);
+     assert(!steam_session_load(root,"synthetic local vault passphrase",&launch));
+     steam_auth_clear(&launch);
+     steam_provider_destroy(p);assert(steam_session_present(root));
      p=steam_provider_create();assert(p&&steam_provider_set_root(p,root));steam_provider_logout(p);assert(!steam_session_present(root));steam_provider_destroy(p);assert(!rmdir(root));}
     {char root[]="/tmp/steam-auto-invalid-XXXXXX",path[768];struct steam_provider *p;struct steam_status_view status;FILE *f;
      assert(mkdtemp(root));snprintf(path,sizeof(path),"%s/steam-session.vault",root);

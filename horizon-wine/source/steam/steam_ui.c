@@ -1,5 +1,6 @@
 #include "steam_ui.h"
 #include "steam_provider.h"
+#include "steam_device_key.h"
 #include "steam_wire.h"
 #include "steam_library_ui.h"
 #include "steam_settings.h"
@@ -89,6 +90,18 @@ static const char *error_text(unsigned int code)
     case 3403:return "Wrong local vault passphrase or damaged vault. Retry unlock.";
     case 3404:return "Secure local session encryption failed.";
     case 3405:return "Use a local vault passphrase of 12 to 127 characters.";
+#ifdef __SWITCH2__
+    case STEAM_KEY_OPEN:return "Cannot open CorkDeck's console save.";
+    case STEAM_KEY_CREATE:return "Cannot create CorkDeck's internal cache.";
+    case STEAM_KEY_CACHE_OPEN:return "Cannot open CorkDeck's internal cache.";
+    case STEAM_KEY_CACHE_REOPEN:return "HOS created the internal cache but could not reopen it.";
+    case STEAM_KEY_COMMIT:return "HOS could not commit the key to internal storage.";
+    case STEAM_KEY_READ:return "The console key is missing or unreadable.";
+    case STEAM_KEY_WRITE:return "Cannot write the key to CorkDeck's internal cache.";
+    case STEAM_KEY_RANDOM:return "The system random number service failed.";
+    case STEAM_KEY_DERIVE:return "The console key is invalid or unavailable.";
+    case STEAM_KEY_VERIFY:return "The new encrypted session failed verification.";
+#endif
     default:return "Steam operation failed. See steam-diagnostic.log for the failed stage.";
     }
 }
@@ -102,10 +115,17 @@ static void session_action(struct ui *ui,int save)
         if(choice<0)return;
         automatic=choice==0;
         if(automatic&&!ui_confirm(ui,"Automatic Steam sign-in",
+#ifdef __SWITCH2__
+            "Store a random key in CorkDeck's internal cache and the encrypted session on SD. "
+            "Anyone using CorkDeck on this console can sign in. Clearing the cache requires signing in again. "
+            "The previous session is replaced only after verification.",
+#else
             "Encrypt the refresh token with this console's device key. "
             "CorkDeck reconnects after games, restart and updates. Copying only "
             "the SD card cannot unlock it. Other privileged homebrew on this "
-            "console can access it. Logout deletes the saved session.","Enable"))return;
+            "console can access it. Logout deletes the saved session.",
+#endif
+            "Enable"))return;
     }else{
         struct steam_session_view v;steam_provider_session_status(provider,&v);
         if(v.automatic){
@@ -139,6 +159,22 @@ saving:;
                 if(input.button==UI_B)ui_toast(ui,"Wait for the session save result.",2000);
             steam_provider_session_status(provider,&v);
             if(!v.saving){
+#ifdef __SWITCH2__
+                if(v.error>=STEAM_KEY_OPEN&&v.error<=STEAM_KEY_COMMIT){
+                    char message[256],detail[40]="";
+                    unsigned rc=steam_console_key_result();
+                    if(R_VALUE(rc)==MAKERESULT(2,4305)){
+                        ui_message(ui,"Steam session","HOS cannot open the internal key store (2002-4305). "
+                                   "Your saved session is unchanged. At Play, use your current sign-in or scan a Steam QR code.");
+                        break;
+                    }
+                    if(rc)snprintf(detail,sizeof(detail)," (HOS 0x%08x)",rc);
+                    snprintf(message,sizeof(message),"%s%s Your previous session was left unchanged.",
+                             error_text(v.error),detail);
+                    ui_message(ui,"Steam session",message);
+                    break;
+                }
+#endif
                 ui_message(ui,"Steam session",v.error?error_text(v.error):v.present?
                     (v.automatic?"Saved for automatic sign-in on this console.":"Saved on SD. Unlock with your local passphrase after restarting CorkDeck."):
                     "Session was not saved. Check connection and retry.");
@@ -462,13 +498,73 @@ static void form_field(struct ui *ui,int y,const char *label,const char *value,i
     if(selected)ui_outline(ui,101,y+27,536,62,8,3,blue);
     ui_text_fit(ui,ui->normal,122,y+30+(56-TTF_FontHeight(ui->normal))/2,494,value,filled?ui->value:ui->dim,0);
 }
+static void draw_steam_qr(struct ui *ui,const uint8_t *qr,int left,int top,int selected)
+{
+    SDL_Color blue=UI_ACCENT,white={255,255,255,255},black={0,0,0,255};
+    int size=qrcodegen_getSize(qr),scale=240/(size+8),span=(size+8)*scale;
+    int ox=left+(240-span)/2,oy=top+(240-span)/2,x,y;
+    ui_rounded(ui,ox-10,oy-10,span+20,span+20,8,white);
+    if(selected)ui_outline(ui,ox-14,oy-14,span+28,span+28,10,3,blue);
+    for(y=0;y<size;++y)for(x=0;x<size;++x)if(qrcodegen_getModule(qr,x,y))ui_fill(ui,ox+(x+4)*scale,oy+(y+4)*scale,scale,scale,black);
+}
+
+static int launch_qr(struct ui *ui)
+{
+    char challenge[512]={0},last[512]={0};
+    uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(12)]={0},temp[qrcodegen_BUFFER_LEN_FOR_VERSION(12)]={0};
+    struct steam_status_view view;
+    int online=0,valid=0;
+    steam_provider_status(provider,&view);
+    if(view.state!=STEAM_OFFLINE && view.state!=STEAM_ERROR){
+        ui_message(ui,"Steam sign-in","A sign-in is already in progress. Check Steam settings.");
+        return 0;
+    }
+    if(!steam_provider_login_qr(provider)){
+        ui_message(ui,"Steam sign-in","Unable to start Steam QR sign-in.");
+        return 0;
+    }
+    ui_start_screen(ui);
+    while(ui_begin_frame(ui)){
+        struct ui_input input;
+        while(ui_poll(ui,&input))
+            if(input.button==UI_B || (input.touch==UI_TOUCH_TAP && input.y<80))goto done;
+        steam_provider_status(provider,&view);
+        if(view.state==STEAM_ONLINE){online=1;break;}
+        if(view.state==STEAM_ERROR || view.state==STEAM_OFFLINE){
+            ui_message(ui,"Steam sign-in",view.error?error_text(view.error):"Steam sign-in ended.");
+            break;
+        }
+        steam_provider_challenge(provider,challenge);
+        if(strcmp(challenge,last)){
+            steam_secret_clear(qr,sizeof(qr));
+            valid=challenge[0] && qrcodegen_encodeText(challenge,temp,qr,qrcodegen_Ecc_MEDIUM,1,12,qrcodegen_Mask_AUTO,true);
+            steam_secret_clear(temp,sizeof(temp));
+            strcpy(last,challenge);
+            if(challenge[0]&&!valid){ui_message(ui,"Steam sign-in","Unable to display the QR code.");break;}
+        }
+        ui_background(ui);ui_header_back(ui,"Steam sign-in for this launch",NULL);
+        ui_text_centered(ui,ui->normal,ui->width/2,126,"Scan with the Steam mobile app and confirm to start the game.",ui->value);
+        if(valid)draw_steam_qr(ui,qr,(ui->width-240)/2,202,0);
+        ui_text_centered(ui,ui->normal,ui->width/2,502,status_text(view.state),ui->text);
+        ui_text_centered(ui,ui->small,ui->width/2,566,"Your saved Steam session will stay unchanged.",ui->dim);
+        struct ui_hint hints[]={{UI_B,"Cancel"}};
+        ui_footer(ui,hints,1);ui_present(ui);ui_wait(ui);
+    }
+done:
+    steam_secret_clear(challenge,sizeof(challenge));steam_secret_clear(last,sizeof(last));
+    steam_secret_clear(qr,sizeof(qr));steam_secret_clear(temp,sizeof(temp));
+    if(!online)steam_provider_cancel_sign_in(provider);
+    ui_start_screen(ui);
+    return online;
+}
+
 void steam_ui_open(struct ui *ui,const char *root)
 {
     struct steam_status_view view={0},previous={.state=(enum steam_status)-1};
     char account[128]={0},password[256]={0},challenge[512]={0},last[512]={0};
     uint8_t qr[qrcodegen_BUFFER_LEN_FOR_VERSION(12)]={0},temp[qrcodegen_BUFFER_LEN_FOR_VERSION(12)]={0};
     int saved=1,selected=3,valid_qr=0;
-    SDL_Color blue=UI_ACCENT,panel=UI_RAIL,white={255,255,255,255},black={0,0,0,255};
+    SDL_Color blue=UI_ACCENT,panel=UI_RAIL,white={255,255,255,255};
     if(!provider)provider=steam_provider_create();
     if(!provider){ui_message(ui,"Steam","Unable to create account provider.");return;}
     if(!steam_provider_set_root(provider,root)){ui_message(ui,"Steam","Invalid installation root.");return;}
@@ -485,7 +581,7 @@ void steam_ui_open(struct ui *ui,const char *root)
             if(input.touch==UI_TOUCH_TAP&&input.y<80)input.button=UI_B;
             if(input.button==UI_B){
                 if(vault.saving){ui_toast(ui,"Saving session. Wait for Saved on SD before leaving.",3000);break;}
-                if(view.state==STEAM_ONLINE&&!vault.present){
+                if(view.state==STEAM_ONLINE&&!vault.present&&!vault.error){
                     if(ui_confirm(ui,"Stay signed in?","Keep the sign-in on this console, encrypted with its own key, so CorkDeck reconnects by itself. Signing out deletes it.", "Stay signed in")){
                         if(steam_provider_save_automatic_session(provider))ui_toast(ui,"Saving the sign-in...",3000);
                         else ui_toast(ui,"Could not save the sign-in",3000);
@@ -553,11 +649,7 @@ void steam_ui_open(struct ui *ui,const char *root)
             ui_fill(ui,684,111,1,414,UI_RULE);
             ui_text(ui,ui->normal,728,144,vault.present?"SAVED STEAM SESSION":"OR SIGN IN WITH QR",ui->value);
             if(valid_qr){
-                int size=qrcodegen_getSize(qr),scale=240/(size+8),span=(size+8)*scale;
-                int ox=830+(240-span)/2,oy=206+(240-span)/2,x,y;
-                ui_rounded(ui,ox-10,oy-10,span+20,span+20,8,white);
-                if(selected==3)ui_outline(ui,ox-14,oy-14,span+28,span+28,10,3,blue);
-                for(y=0;y<size;++y)for(x=0;x<size;++x)if(qrcodegen_getModule(qr,x,y))ui_fill(ui,ox+(x+4)*scale,oy+(y+4)*scale,scale,scale,black);
+                draw_steam_qr(ui,qr,830,206,selected==3);
             }else{
                 ui_rounded(ui,830,206,240,240,8,(SDL_Color){33,44,58,255});
                 if(selected==3)ui_outline(ui,827,203,246,246,10,3,blue);
@@ -776,7 +868,7 @@ void steam_ui_sign_in(struct ui *ui,const char *root)
 /* Play never changes how the account is saved. The launcher provider
  * closes before Wine starts, so unlock the vault for this launch only. */
 int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
-                              unsigned (*unlock)(const char *,const char *))
+                              unsigned (*unlock)(const char *,const char *,struct steam_provider *))
 {
     struct steam_session_view vault;
     steam_ui_prepare(root);
@@ -786,10 +878,28 @@ int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
         ui_message(ui,"Steam sign-in","Wait for the session to finish saving, then press Play again.");
         return 0;
     }
-    if(vault.present && vault.automatic)return 1;
+    int online=steam_ui_online();
+    if(vault.present && vault.automatic){
+        struct steam_status_view view;
+        steam_provider_status(provider,&view);
+        if(view.state!=STEAM_ERROR)return 1;
+        if(!unlock || !ui_confirm(ui,"Automatic Steam sign-in failed",
+            "Sign in with Steam QR for this launch? Your saved session will stay unchanged.","Use Steam QR") ||
+            !launch_qr(ui))return 0;
+        unsigned error=unlock(exe,NULL,provider);
+        if(error)ui_message(ui,"Steam sign-in",error_text(error));
+        return !error;
+    }
     const char *choices[]={vault.present?"Unlock for this launch":"Open Steam settings",
-                           "Launch without the Steam engine"};
-    int choice=ui_menu(ui,"Steam engine sign-in",choices,2,0);
+                           "Launch without the Steam engine",
+                           online?"Use signed-in Steam account":"Sign in with Steam QR"};
+    int choice=ui_menu(ui,"Steam engine sign-in",choices,3,online?2:0);
+    if(choice==2){
+        if(!unlock || (!online && !launch_qr(ui)))return 0;
+        unsigned error=unlock(exe,NULL,provider);
+        if(error)ui_message(ui,"Steam sign-in",error_text(error));
+        return !error;
+    }
     if(choice!=0)return choice==1;
     if(!vault.present){
         steam_ui_settings(ui,root);
@@ -798,7 +908,7 @@ int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
     if(!unlock)return 0;
     char pass[128]={0};
     int entered=prompt("LOCAL VAULT - unlock for this launch",1,pass,sizeof(pass));
-    unsigned error=entered?unlock(exe,pass):0;
+    unsigned error=entered?unlock(exe,pass,NULL):0;
     steam_secret_clear(pass,sizeof(pass));
     if(error)ui_message(ui,"Steam sign-in",error_text(error));
     return entered && !error;

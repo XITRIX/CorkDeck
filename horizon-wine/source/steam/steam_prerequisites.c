@@ -278,6 +278,26 @@ unsigned int steam_prereq_depots(const char *game) {
   return mask;
 }
 
+#ifdef __SWITCH2__
+/* Wine's system32 is ARM64X. Like server/mapping.c, distinguish a hybrid
+ * image from a plain ARM64 DLL by its load configuration's CHPE pointer. */
+static int vc_arm64x(struct launcher_pe *pe, uint32_t nt_offset, unsigned int optional_size) {
+  enum { load_config = 112 + 10 * 8, chpe = 0xc8 };
+  unsigned char opt[load_config + 8], cfg[chpe + 8], version[4];
+  uint64_t base, metadata;
+  if (optional_size < sizeof(opt) ||
+      !launcher_pe_read_at(pe, (uint64_t)nt_offset + 24, opt, sizeof(opt)) ||
+      launcher_u32(opt + 108) <= 10 || launcher_u32(opt + load_config + 4) < sizeof(cfg) ||
+      !launcher_pe_read_rva(pe, launcher_u32(opt + load_config), cfg, sizeof(cfg)) ||
+      launcher_u32(cfg) < sizeof(cfg)) return 0;
+  base = launcher_u32(opt + 24) | ((uint64_t)launcher_u32(opt + 28) << 32);
+  metadata = launcher_u32(cfg + chpe) | ((uint64_t)launcher_u32(cfg + chpe + 4) << 32);
+  return metadata > base && metadata - base <= UINT32_MAX &&
+         launcher_pe_read_rva(pe, (uint32_t)(metadata - base), version, sizeof(version)) &&
+         launcher_u32(version) != 0;
+}
+#endif
+
 /* A stale filename or a DLL for the other architecture is not a usable
  * VC runtime. Keep other Wine builtins under the loader's machine rules. */
 static int vc_image(const char *path, unsigned int arch) {
@@ -287,8 +307,13 @@ static int vc_image(const char *path, unsigned int arch) {
   if (!launcher_pe_open(&pe, path)) return 0;
   ok = launcher_pe_read_at(&pe, 0, dos, sizeof(dos)) &&
        launcher_pe_read_at(&pe, launcher_u32(dos+60), nt, sizeof(nt)) &&
-       launcher_u16(nt+4) == (arch ? 0x8664 : 0x14c) &&
        launcher_u16(nt+24) == (arch ? 0x20b : 0x10b) && (launcher_u16(nt+22) & 0x2000);
+#ifdef __SWITCH2__
+  if (ok && arch && launcher_u16(nt+4) == 0xaa64)
+    ok = vc_arm64x(&pe, launcher_u32(dos+60), launcher_u16(nt+20));
+  else
+#endif
+    ok = ok && launcher_u16(nt+4) == (arch ? 0x8664 : 0x14c);
   launcher_pe_close(&pe);
   return ok;
 }

@@ -4,6 +4,9 @@
 void nx_crash_image(const char *persistent_name, uint64_t address, uint64_t size);
 void nx_crash_start(void);
 void nx_crash_fex_start(void);
+int nx_crash_ec_worker_start(unsigned tid, uintptr_t entry);
+void nx_crash_ec_wait(unsigned tid, const char *step, uintptr_t object);
+void nx_crash_ec_file(unsigned id, unsigned kind, unsigned bytes);
 void nx_crash_guest_image(uint64_t guest, uint64_t size);
 void nx_crash_startup_delay(unsigned ms);
 void nx_crash_execution(unsigned handle, unsigned tid, uint64_t pc, uint64_t lr, uint64_t sp, uint64_t rip, unsigned precise, uint32_t esp_sample, uint64_t return_sp);
@@ -34,7 +37,7 @@ void nx_crash_fex_compile(uint64_t rip, uint64_t block, uint32_t esp);
 unsigned int nx_crash_vk_enter(unsigned int index, uintptr_t fn);
 void nx_crash_vk_leave(unsigned int serial, unsigned int status, uintptr_t fn);
 void nx_crash_wine_raise(unsigned int code, uintptr_t address, int first_chance);
-void nx_crash_wine_continue(uintptr_t pc, uintptr_t sp, unsigned int flags);
+void nx_crash_wine_continue(uintptr_t pc, uintptr_t sp, unsigned int flags, int route);
 void nx_crash_worker(unsigned int tid, int status);
 void nx_crash_exception(uint64_t pc, uint64_t lr, uint64_t fp, uint64_t sp, uint64_t far, unsigned int esr);
 void nx_crash_progress(unsigned int tid, uint64_t entry, uint64_t rip, uint64_t rsp, uint64_t executed, int timeout);

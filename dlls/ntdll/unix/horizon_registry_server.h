@@ -7,6 +7,8 @@
 /* The runtime's folder: system.reg and user.reg are in its registry/, the
  * classes the payload ships in config/. The host test uses a scratch folder. */
 #include "horizon_wic_registry.h"
+#include "horizon_ole_registry.h"
+#include "horizon_prefix.h"
 #include "horizon_winrt_registry.h"
 #ifndef HORIZON_REGISTRY_DIR
 #include "horizon_runtime_paths.h"
@@ -304,6 +306,16 @@ static unsigned int horizon_registry_init(void)
             "[System\\\\CurrentControlSet\\\\Services\\\\Tcpip\\\\Parameters]\n"
             "\"Hostname\"=\"wine-nx\"\n"
             "\"Domain\"=\"\"\n"
+#ifdef __SWITCH2__
+            /* wine.inf's CurrentVersion defaults, before the user's hive. */
+            "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion]\n"
+            "\"ProgramFilesDir\"=\"C:\\\\Program Files\"\n"
+            "\"ProgramFilesDir (x86)\"=\"C:\\\\Program Files (x86)\"\n"
+            "\"ProgramW6432Dir\"=\"C:\\\\Program Files\"\n"
+            "\"CommonFilesDir\"=\"C:\\\\Program Files\\\\Common Files\"\n"
+            "\"CommonFilesDir (x86)\"=\"C:\\\\Program Files (x86)\\\\Common Files\"\n"
+            "\"CommonW6432Dir\"=\"C:\\\\Program Files\\\\Common Files\"\n"
+#endif
             "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\ProfileList]\n"
             "\"ProfilesDirectory\"=\"C:\\\\users\"\n"
             "[Software\\\\Classes\\\\CLSID\\\\{BCDE0395-E52F-467C-8E3D-C4579291692E}\\\\InprocServer32]\n"
@@ -322,6 +334,11 @@ static unsigned int horizon_registry_init(void)
         /* Wine's WIDL registers WinRT factories separately from COM CLSIDs.
          * Load their defaults before the installed classes and saved hives. */
         if (horizon_reg_load( &horizon_registry, machine, machine_seed, sizeof(machine_seed) - 1, &errors ) ||
+            horizon_reg_load( &horizon_registry, machine, prefix_machine, sizeof(prefix_machine) - 1, &errors ) ||
+            horizon_reg_load( &horizon_registry, user, prefix_user, sizeof(prefix_user) - 1, &errors ) ||
+            /* classes.reg provides the COM servers. Wine's DLL registration
+             * resources supply their per-interface proxy associations. */
+            horizon_reg_load( &horizon_registry, machine, ole_registry_hive, sizeof(ole_registry_hive) - 1, &errors ) ||
             horizon_reg_load( &horizon_registry, machine, winrt_registry_hive, sizeof(winrt_registry_hive) - 1, &errors ) ||
             horizon_reg_load( &horizon_registry, user, user_seed, sizeof(user_seed) - 1, &errors ) || errors)
         {
@@ -432,7 +449,7 @@ static int horizon_server_handle_registry_user( struct horizon_server_connection
 {
     const struct get_token_sid_request *req = (const void *)message;
     struct get_token_sid_reply reply = {0};
-    static const struct { unsigned char revision, count, authority[6]; unsigned int sub[5]; } sid =
+    struct { unsigned char revision, count, authority[6]; unsigned int sub[5]; } sid =
         {1, 5, {0,0,0,0,0,5}, {21,0,0,0,1000}};
     if (req->handle != 0xfffffffau && req->handle != 0xfffffffcu)
     {
@@ -446,8 +463,16 @@ static int horizon_server_handle_registry_user( struct horizon_server_connection
             reply.__header.error = 0xc0000022u; /* STATUS_ACCESS_DENIED / TOKEN_QUERY */
         pthread_mutex_unlock( &horizon_server_objects_mutex );
     }
-    if (!reply.__header.error && req->which_sid != 1)
-        reply.__header.error = HORIZON_STATUS_NOT_IMPLEMENTED;
+    if (!reply.__header.error && req->which_sid != 1) /* TokenUser */
+    {
+#ifdef __SWITCH2__
+        /* TokenPrimaryGroup is the domain users SID from get_token_groups.
+         * TokenOwner is the local user for this non-elevated token. */
+        if (req->which_sid == 5) sid.sub[4] = 513;
+        else if (req->which_sid != 4)
+#endif
+            reply.__header.error = HORIZON_STATUS_NOT_IMPLEMENTED;
+    }
     if (!reply.__header.error)
     {
         reply.sid_len = sizeof(sid);

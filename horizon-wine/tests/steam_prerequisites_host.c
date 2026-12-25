@@ -314,6 +314,39 @@ static void test_missing(const char *dir) {
   pe_fixture(exe, 1, 0, "api-ms-win-crt-runtime-l1-1-0.dll");
   assert(steam_prereq_missing(root, exe, &m) && !m.count);
 #ifdef __SWITCH2__
+  /* Steam can request both VC libraries via a shared depot even when
+   * the executable does not import either one directly. */
+  {
+    unsigned char image[1024];
+    FILE *f;
+    snprintf(p, sizeof(p), "%s/drive_c/windows/system32/msvcp140.dll", root);
+    pe_fixture(p, 1, 0, "kernel32.dll");
+    snprintf(p, sizeof(p), "%s/drive_c/windows/system32/vcruntime140.dll", root);
+    pe_fixture(p, 1, 0, "kernel32.dll");
+    assert(steam_prereq_check(root, exe, STEAM_PREREQ_VC14, &m) && !m.count);
+    f = fopen(p, "rb");
+    assert(f && fread(image, 1, sizeof(image), f) == sizeof(image) && !fclose(f));
+    image[69] = 0xaa; /* plain ARM64 */
+    write_file(p, image, sizeof(image));
+    assert(steam_prereq_check(root, exe, STEAM_PREREQ_VC14, &m) && m.vc14 && m.count == 1);
+    put32(image + 88 + 24, 0x80000000);
+    put32(image + 88 + 28, 1);
+    put32(image + 88 + 112 + 10 * 8, 0x1100);
+    put32(image + 88 + 112 + 10 * 8 + 4, 0xd0);
+    put32(image + 768, 0xd0);
+    put32(image + 768 + 0xc8, 0x800011e0);
+    put32(image + 768 + 0xcc, 1);
+    put32(image + 512 + 0x1e0, 2);
+    write_file(p, image, sizeof(image));
+    assert(steam_prereq_check(root, exe, STEAM_PREREQ_VC14, &m) && !m.vc14 && !m.count);
+    assert(!vc_image(p, 0));
+    put32(image + 768 + 0xcc, 2); /* invalid VA, even though its low RVA looks right */
+    write_file(p, image, sizeof(image));
+    assert(!vc_image(p, 1));
+    assert(!unlink(p));
+    snprintf(p, sizeof(p), "%s/drive_c/windows/system32/msvcp140.dll", root);
+    assert(!unlink(p));
+  }
   snprintf(exe, sizeof(exe), "%s/%s", dir, "TestProject/Binaries/Win64/TestProject-Win64-Shipping.exe");
   for (char *q = exe + strlen(dir) + 1; *q; ++q)
     if (*q == '/') { *q=0; assert(!mkdir(exe,0700)); *q='/'; }

@@ -122,10 +122,84 @@ struct exception_thread
     Thread *thread;
     ThreadFunc entry;
     void *arg;
+#ifdef __SWITCH2__
+    uintptr_t backing;
+    size_t stack_size;
+    unsigned handle;
+    void *(*pthread_entry)(void *);
+    pthread_t tid;
+    int started;
+#endif
     struct fex_exception_slot *slot;
     struct exception_thread *next;
 };
 static struct exception_thread *exception_threads;
+
+#ifdef __SWITCH2__
+/* libounce creates a native Thread synchronously in pthread_create. Tag only
+ * those creations, never infer pthread ownership from stack size or Thread
+ * layout. The SDK's trampoline otherwise hides the actual worker entry. */
+static __thread void *(*creating_pthread)(void *);
+extern int __real_pthread_create( pthread_t *, const pthread_attr_t *, void *(*)(void *), void * );
+
+int __wrap_pthread_create( pthread_t *tid, const pthread_attr_t *attr, void *(*entry)(void *), void *arg )
+{
+    void *(*previous)(void *) = creating_pthread;
+    int result;
+    creating_pthread = entry;
+    result = __real_pthread_create( tid, attr, entry, arg );
+    creating_pthread = previous;
+    return result;
+}
+
+/* Terminal loader handoff only. Normal Wine, driver and worker joins have
+ * already finished. libounce lacks pthread_detach, so a library dropping
+ * its last pthread_t still holds a kernel stack loan. Don't touch any if a
+ * live thread could still own a join. Never hold slots_lock across join. */
+int wine_nx_join_finished_pthreads(void)
+{
+    pthread_t pending[FEX_EXCEPTION_SLOTS];
+    unsigned count = 0;
+    int joined = 0;
+    if (pthread_mutex_trylock( &slots_lock )) return -1;
+    for (struct exception_thread *p = exception_threads; p; p = p->next)
+    {
+        int index;
+        if (R_FAILED( svcWaitSynchronization( &index, &p->handle, 1, 0 ) ))
+        {
+            pthread_mutex_unlock( &slots_lock );
+            return -1;
+        }
+        if (p->pthread_entry && p->started && !pthread_equal( p->tid, pthread_self() ))
+            pending[count++] = p->tid;
+    }
+    pthread_mutex_unlock( &slots_lock );
+    for (unsigned i = 0; i < count; ++i)
+        if (!pthread_join( pending[i], NULL )) ++joined;
+    return joined;
+}
+
+/* At shutdown, distinguish still-borrowed native stacks from other heap
+ * loans. Only inspect our snapshots. A caller-owned Thread can be gone
+ * by the time the final memory report runs. Never wait on a parked owner. */
+int wine_nx_borrowed_stack( uintptr_t base, size_t size, unsigned *handle,
+                            uintptr_t *entry, size_t *stack_size )
+{
+    struct exception_thread *owner;
+    if (!size || pthread_mutex_trylock( &slots_lock )) return 0;
+    for (owner = exception_threads; owner; owner = owner->next)
+        if (owner->backing && owner->backing >= base && owner->backing - base < size)
+        {
+            *handle = owner->handle;
+            *entry = owner->pthread_entry ? (uintptr_t)owner->pthread_entry : (uintptr_t)owner->entry;
+            *stack_size = owner->stack_size;
+            break;
+        }
+    int found = owner != NULL;
+    pthread_mutex_unlock( &slots_lock );
+    return found;
+}
+#endif
 
 static void exception_thread_entry( void *arg )
 {
@@ -134,6 +208,13 @@ static void exception_thread_entry( void *arg )
     wrapped_slot = start->slot;
     __asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );
     pthread_mutex_lock( &slots_lock );
+#ifdef __SWITCH2__
+    if (start->pthread_entry)
+    {
+        start->tid = pthread_self();
+        start->started = 1;
+    }
+#endif
     publish_slot( start->slot, tls );
     pthread_mutex_unlock( &slots_lock );
     start->entry( start->arg );
@@ -165,10 +246,18 @@ Result __wrap_threadCreate( Thread *thread, ThreadFunc entry, void *arg, void *s
     pthread_mutex_unlock( &slots_lock );
     if (!start->slot) { free( start ); return MAKERESULT( Module_Libnx, LibnxError_OutOfMemory ); }
     start->thread = thread;
+#ifdef __SWITCH2__
+    start->pthread_entry = creating_pthread;
+#endif
     start->entry = entry;
     start->arg = arg;
     rc = __real_threadCreate( thread, exception_thread_entry, start, stack, size, priority, core );
     if (R_FAILED(rc)) { detach( start->slot ); free( start ); return rc; }
+#ifdef __SWITCH2__
+    start->backing = (uintptr_t)thread->stack_mem;
+    start->stack_size = thread->stack_sz;
+    start->handle = thread->handle;
+#endif
     pthread_mutex_lock( &slots_lock );
     start->next = exception_threads;
     exception_threads = start;

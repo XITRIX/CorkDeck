@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that PE32 CLR startup selects automatic code checks and FEX recognizes Wine Mono."""
+"""Check x64 and PE32 automatic code checks and Wine Mono recognition."""
 import os
 from pathlib import Path
 import subprocess
@@ -8,7 +8,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 src = (root / "source/runtime.c").read_text()
 assert "WINE_MONO_AOT=interp" not in src
-assert "nx_fex_program_value( option," in src and "runtime_guest_image.size != 0, runtime_managed_x86" in src
+assert "nx_fex_program_value( option," in src and "main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64, runtime_guest_image.size != 0, runtime_managed_x86" in src
 a = src.index("static int managed_x86_image(")
 b = src.index("\n}", a) + 2
 detect = r'''
@@ -44,19 +44,26 @@ int main(void)
     assert(!strcmp(nx_fex_runtime_value(smc,"none",1),"none"));
     assert(!strcmp(nx_fex_runtime_value(smc,"full",1),"full"));
     assert(!strcmp(nx_fex_runtime_value(smc,"auto",0),"none"));
+    // AMD64 has neither a PE32 alias nor a managed x86 header.
+    assert(!strcmp(nx_fex_program_value(smc,NULL,1,0,0),"mtrack"));
+    assert(!strcmp(nx_fex_program_value(smc,"AUTO",1,0,0),"mtrack"));
+    assert(!strcmp(nx_fex_program_value(smc,"invalid",1,0,0),"mtrack"));
+    assert(!strcmp(nx_fex_program_value(smc,"none",1,0,0),"none"));
+    assert(!strcmp(nx_fex_program_value(smc,"Full",1,0,0),"full"));
+    assert(!strcmp(nx_fex_program_value(smc,"MTrack",1,0,0),"mtrack"));
     for (int alias=0;alias<2;alias++) {
-        assert(!strcmp(nx_fex_program_value(smc,NULL,alias,1),"mtrack"));
-        assert(!strcmp(nx_fex_program_value(smc,NULL,alias,0),alias ? "mtrack" : "none"));
+        assert(!strcmp(nx_fex_program_value(smc,NULL,0,alias,1),"mtrack"));
+        assert(!strcmp(nx_fex_program_value(smc,NULL,0,alias,0),alias ? "mtrack" : "none"));
         for (int i=0;i<NX_FEX_OPTION_COUNT;i++) {
             const struct nx_fex_option *opt=nx_fex_options+i;
             const int ordered=i==NX_FEX_TSO || i==NX_FEX_VECTOR_TSO || i==NX_FEX_MEMCPY_TSO || i==NX_FEX_HALF_BARRIER;
             const int off=i==NX_FEX_X87_REDUCED;
             const char *expected=ordered ? "1" : off ? "0" : nx_fex_runtime_value(opt,NULL,1);
-            assert(!strcmp(nx_fex_program_value(opt,NULL,alias,1),expected));
-            assert(!strcmp(nx_fex_program_value(opt,"invalid",alias,1),expected));
-            assert(!strcmp(nx_fex_program_value(opt,NULL,alias,0),nx_fex_runtime_value(opt,NULL,alias)));
+            assert(!strcmp(nx_fex_program_value(opt,NULL,0,alias,1),expected));
+            assert(!strcmp(nx_fex_program_value(opt,"invalid",0,alias,1),expected));
+            assert(!strcmp(nx_fex_program_value(opt,NULL,0,alias,0),nx_fex_runtime_value(opt,NULL,alias)));
             for (int v=0;v<opt->value_count;v++)
-                assert(!strcmp(nx_fex_program_value(opt,opt->values[v],alias,1),
+                assert(!strcmp(nx_fex_program_value(opt,opt->values[v],0,alias,1),
                                nx_fex_runtime_value(opt,opt->values[v],1)));
         }
     }
@@ -101,4 +108,4 @@ with tempfile.TemporaryDirectory() as tmp:
                         "-fsanitize=address,undefined", "-I", str(root / "source"), str(path),
                         "-o", str(path.with_suffix(""))], check=True)
         subprocess.run([str(path.with_suffix(""))], check=True)
-print("PE32 CLR bounds, SMC settings and Wine Mono module recognition passed")
+print("PE32 CLR bounds, AMD64 and x86 SMC settings and Wine Mono module recognition passed")

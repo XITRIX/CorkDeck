@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def generate(root=ROOT, table=False):
+def generate(root=ROOT, table=False, pipe=False):
     sources = {f: (root / "server" / f).read_text() for f in
                ("object.h", "object.c", "handle.c", "thread.c", "event.c", "semaphore.c", "mutex.c")}
     chunks = [sources["object.c"].split("*/", 1)[0] + "*/\n",
@@ -22,7 +22,7 @@ def generate(root=ROOT, table=False):
         if name.startswith("struct "):
             pattern = "^" + name + r"\n\{.*?^\};"
         else:
-            pattern = (r"^(?:static )?(?:inline )?(?:void|obj_handle_t|int|unsigned int|struct object|struct thread|struct handle_entry) [*]?" +
+            pattern = (r"^(?:static )?(?:inline )?(?:void|obj_handle_t|int|unsigned int|struct object|struct thread|struct handle_entry|struct handle_table) [*]?" +
                        name + r"\([^;{]*\)\n\{.*?^\}")
         matches = list(re.finditer(pattern, text, re.M | re.S))
         if len(matches) != 1:
@@ -33,6 +33,12 @@ def generate(root=ROOT, table=False):
             code = "static " + code
         chunks.append(f'\n#line {text.count(chr(10), 0, match.start()) + 1} "server/{file}"\n{code}\n')
 
+    if pipe:
+        sources["named_pipe.c"] = (root / "server/named_pipe.c").read_text()
+        chunks[0] = sources["named_pipe.c"].split("*/", 1)[0] + "*/\n"
+        take("named_pipe.c", "pipe_end_get_connection_attribute")
+        return "".join(chunks)
+
     if table:
         for name in ("MIN_HANDLE_ENTRIES", "MAX_HANDLE_ENTRIES", "HANDLE_OBFUSCATOR",
                      "RESERVED_SHIFT", "RESERVED_CLOSE_PROTECT", "RESERVED_INHERIT", "RESERVED_ALL"):
@@ -41,6 +47,22 @@ def generate(root=ROOT, table=False):
         for name in ("index_to_handle", "handle_to_index", "handle_is_global", "handle_global_to_local",
                      "grow_handle_table", "alloc_entry", "get_handle", "shrink_handle_table", "close_handle", "set_handle_flags"):
             take("handle.c", name)
+        chunks.append("#ifdef HORIZON_WINE_SERVER_H\n")
+        for name in ("handle_table_destroy", "close_process_handles", "alloc_handle_table",
+                     "inherit_handle", "copy_handle_table"):
+            take("handle.c", name)
+        chunks.append("#endif\n")
+        # Keep Wine's complete fixed reply. The Horizon transport owns the
+        # handle lookup, object lock and variable-size image payload.
+        process = (root / "server/process.c").read_text()
+        handler, = re.findall(r"^DECL_HANDLER\(get_process_info\)\n\{.*?^\}", process, re.M | re.S)
+        fields, = re.findall(r"^        reply->pid\s*=.*?(?=^        if \(get_reply_max_size\(\)\))",
+                             handler, re.M | re.S)
+        chunks.append("#ifdef HORIZON_PROCESS_REQUESTS\n"
+                      "static inline unsigned int get_process_id( struct process *process ) { return process->id; }\n"
+                      "static void horizon_fill_process_info( struct process *process, struct get_process_info_reply *reply )\n{\n"
+                      f'#line {process.count(chr(10), 0, process.index(fields)) + 1} "server/process.c"\n'
+                      + fields + "}\n#endif\n")
         chunks.append("#if defined(__SWITCH2__) && !defined(HORIZON_STANDALONE_SYNTAX)\n")
         take("object.h", "map_access")
         take("handle.c", "struct enum_handle_info")
@@ -73,3 +95,5 @@ if __name__ == "__main__":
     Path(sys.argv[1]).write_text(generate())
     if len(sys.argv) > 2:
         Path(sys.argv[2]).write_text(generate(table=True))
+    if len(sys.argv) > 3:
+        Path(sys.argv[3]).write_text(generate(pipe=True))

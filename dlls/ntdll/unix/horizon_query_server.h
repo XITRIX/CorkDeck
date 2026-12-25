@@ -104,13 +104,13 @@ static int horizon_server_handle_system_handles( struct horizon_server_connectio
     struct get_system_handles_reply reply = {0};
     struct enum_handle_info info = {0};
     struct handle_info *data = NULL;
-    unsigned int i;
+    struct process *owner;
     int result;
 
     /* Count and copy in one critical section. No host addresses on the wire. */
     pthread_mutex_lock( &horizon_server_objects_mutex );
-    horizon_process.id = connection->pid;
-    enum_handles( &horizon_process, &info );
+    if (!horizon_root_process.id) horizon_root_process.id = connection->pid;
+    for (owner = &horizon_root_process; owner; owner = owner->next) enum_handles( owner, &info );
     reply.count = info.count;
     if (reply.count > req->__header.reply_size / sizeof(*data))
         reply.__header.error = STATUS_BUFFER_TOO_SMALL;
@@ -119,14 +119,17 @@ static int horizon_server_handle_system_handles( struct horizon_server_connectio
     else if (reply.count)
     {
         info.handle = data;
-        enum_handles( &horizon_process, &info );
-        /* Wine emits slot order and translates handle flags to OBJ_* bits.
-         * Apply Horizon's handle base and access metadata only. */
-        for (i = 0; i < reply.count; ++i)
+        for (owner = &horizon_root_process; owner; owner = owner->next)
         {
-            int index = handle_to_index( data[i].handle );
-            data[i].access = horizon_reported_access( horizon_handles.entries[index].node );
-            data[i].handle += HORIZON_HANDLE_BASE;
+            struct handle_info *entry = info.handle;
+            enum_handles( owner, &info );
+            /* Numeric handles can coincide. Resolve each row in its owner's table. */
+            for (; entry < info.handle; ++entry)
+            {
+                int index = handle_to_index( entry->handle );
+                entry->access = horizon_reported_access( owner->handles->entries[index].node );
+                entry->handle += HORIZON_HANDLE_BASE;
+            }
         }
         reply.__header.reply_size = reply.count * sizeof(*data);
     }
@@ -198,6 +201,9 @@ static unsigned int horizon_check_primary_token( unsigned int handle, unsigned i
     struct horizon_server_handle_entry *entry;
     unsigned int status = 0;
 
+    /* Process and effective-token pseudo handles refer to the current
+     * identity. There is no thread impersonation on this server. */
+    if (access == TOKEN_QUERY && (handle == 0xfffffffcu || handle == 0xfffffffau)) return 0;
     pthread_mutex_lock( &horizon_server_objects_mutex );
     if (!(entry = horizon_server_find_handle_locked( handle ))) status = STATUS_INVALID_HANDLE;
     else if (entry->object->type != HORIZON_SERVER_OBJECT_TOKEN) status = STATUS_OBJECT_TYPE_MISMATCH;
@@ -205,6 +211,57 @@ static unsigned int horizon_check_primary_token( unsigned int handle, unsigned i
     else if (entry->object != horizon_primary_token) status = STATUS_NOT_SUPPORTED;
     pthread_mutex_unlock( &horizon_server_objects_mutex );
     return status;
+}
+
+/* Adapt server/token.c get_token_groups to the single local identity.
+ * Keep Wine's ordinary interactive groups and logon SID, without granting
+ * the administrator membership or privileges of token_create_admin(). */
+static int horizon_server_handle_token_groups( struct horizon_server_connection *connection,
+                                               const unsigned char *message )
+{
+    const struct get_token_groups_request *req = (const void *)message;
+    struct get_token_groups_reply reply = {0};
+    enum { enabled = SE_GROUP_MANDATORY | SE_GROUP_ENABLED_BY_DEFAULT | SE_GROUP_ENABLED };
+    static const struct { unsigned int attrs; struct sid sid; } groups[] =
+    {
+        { enabled, { SID_REVISION, 1, SECURITY_WORLD_SID_AUTHORITY, { SECURITY_WORLD_RID } } },
+        { enabled, { SID_REVISION, 1, SECURITY_LOCAL_SID_AUTHORITY, { SECURITY_LOCAL_RID } } },
+        { enabled, { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } } },
+        { enabled, { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } } },
+        { enabled | SE_GROUP_OWNER, { SID_REVISION, 5, SECURITY_NT_AUTHORITY,
+                                     { SECURITY_NT_NON_UNIQUE, 0, 0, 0, DOMAIN_GROUP_RID_USERS } } },
+        { enabled, { SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS } } },
+        { enabled | SE_GROUP_LOGON_ID, { SID_REVISION, 3, SECURITY_NT_AUTHORITY, { SECURITY_LOGON_IDS_RID, 0, 0 } } }
+    };
+    unsigned int buffer[ARRAY_SIZE(groups) * (1 + sizeof(struct sid) / sizeof(unsigned int))], count = 0;
+
+    reply.__header.error = horizon_check_primary_token( req->handle, TOKEN_QUERY );
+    if (!reply.__header.error)
+    {
+        for (unsigned int i = 0; i < ARRAY_SIZE(groups); ++i)
+        {
+            if (req->attr_mask && !(groups[i].attrs & req->attr_mask)) continue;
+            buffer[count++] = groups[i].attrs;
+            reply.sid_len += offsetof( struct sid, sub_auth[groups[i].sid.sub_count] );
+        }
+        reply.attr_len = count * sizeof(*buffer);
+        if (reply.attr_len + reply.sid_len > req->__header.reply_size)
+            reply.__header.error = STATUS_BUFFER_TOO_SMALL;
+        else
+        {
+            unsigned char *dest = (unsigned char *)(buffer + count);
+            for (unsigned int i = 0; i < ARRAY_SIZE(groups); ++i)
+            {
+                const struct sid *sid = &groups[i].sid;
+                unsigned int len = offsetof( struct sid, sub_auth[sid->sub_count] );
+                if (req->attr_mask && !(groups[i].attrs & req->attr_mask)) continue;
+                memcpy( dest, sid, len );
+                dest += len;
+            }
+            reply.__header.reply_size = reply.attr_len + reply.sid_len;
+        }
+    }
+    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), buffer, reply.__header.reply_size );
 }
 
 static int horizon_server_handle_token_privileges( struct horizon_server_connection *connection,

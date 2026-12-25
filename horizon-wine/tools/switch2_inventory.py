@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the Switch 2 compatibility update and emit a host-side deployment inventory."""
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +26,10 @@ modules = {
     'syswow64/opengl32.dll': 'I386',
     'system32/secur32.dll': 'ARM64X',
     'syswow64/secur32.dll': 'I386',
+    'system32/nxscm.dll': 'ARM64X',
+    'syswow64/nxscm.dll': 'I386',
+    'system32/sechost.dll': 'ARM64X',
+    'syswow64/sechost.dll': 'I386',
     'system32/dinput.dll': 'ARM64X',
     'syswow64/dinput.dll': 'I386',
     'system32/dinput8.dll': 'ARM64X',
@@ -41,6 +46,7 @@ def require(ok, detail):
         raise SystemExit(detail)
 
 
+@lru_cache(None)
 def interface(path, machine):
     info = subprocess.check_output(['llvm-readobj', '--file-headers', '--coff-load-config',
                                     '--coff-exports', '--coff-imports', path], text=True)
@@ -48,13 +54,23 @@ def interface(path, machine):
             f'{path} requires {machine}')
     if machine == 'ARM64X':
         require(re.search(r'CHPEMetadataPointer: 0x[1-9A-Fa-f]', info), f'Missing hybrid metadata in {path}')
-    names = set(re.findall(r'^  Name: (.+)$', info, re.M))
+    names = {name for block in re.findall(r'^Export \{\n(.*?)^\}', info, re.M | re.S)
+             for name in re.findall(r'^  Name: (.+)$', block, re.M)}
     imports = set()
-    for block in re.findall(r'^Import \{\n(.*?)^\}', info, re.M | re.S):
+    for block in re.findall(r'^(?:Delay)?Import \{\n(.*?)^\}', info, re.M | re.S):
         dll = re.search(r'^  Name: (.+)$', block, re.M)[1].lower()
-        imports.update((dll, symbol) for symbol in re.findall(r'^  Symbol: (.+)$', block, re.M))
+        imports.update((dll, symbol) for symbol in re.findall(r'^ +Symbol: (.+)$', block, re.M))
     return names, imports
 
+
+# A full offline install includes the classes hive. Partial PE update trees
+# can still check the Wine source tables without the other installed DLLs.
+prefix_check = [sys.executable, root / 'tools/make-prefix.py', '--check']
+if args.previous and (args.previous.resolve().parents[1] / 'horizon-dlls/classes.reg').is_file():
+    prefix_check.extend(['--windows', args.previous])
+    subprocess.run([sys.executable, root / 'tools/make-ole-registry.py', args.previous.resolve(),
+                    root.parent / 'dlls/ntdll/unix/horizon_ole_registry.h', '--check'], check=True)
+subprocess.run(prefix_check, check=True)
 
 files = {}
 for name, (caller, callback) in cpu.items():
@@ -69,19 +85,47 @@ subprocess.run([sys.executable, root / 'tests/check_fex_contract.py', *(args.cpu
 for name, machine in modules.items():
     path = args.pe / name
     exports, imports = interface(path, machine)
+    if path.name == 'nxscm.dll':
+        rpc = {symbol.split()[0] for dll, symbol in imports if dll == 'rpcrt4.dll'}
+        require('wine_nx_start_scm' in exports and {'RpcServerRegisterIfEx', 'RpcServerUseProtseqEpW'} <= rpc,
+                f'{name} lacks the service manager entry point or listener')
+        if machine == 'ARM64X':
+            require('NdrServerCall2' not in rpc and
+                    {'NdrContextHandleInitialize', 'NdrServerContextNewMarshall', 'NdrServerContextNewUnmarshall'} <= rpc,
+                    f'{name} requires typed Wine server stubs on ARM64X')
+    if path.name in ('sechost.dll', 'secur32.dll'):
+        data = path.read_bytes()
+        require('WINE_NX_EMBED_SCM'.encode('utf-16le') in data, f'{name} lacks embedded SCM support')
+        if path.name == 'sechost.dll':
+            require(b'wine_nx_start_scm\0' in data, f'{name} lacks SCM startup')
+            if machine == 'ARM64X':
+                rpc = {symbol.split()[0] for dll, symbol in imports if dll == 'rpcrt4.dll'}
+                require({'NdrClientContextUnmarshall', 'NdrClientContextMarshall', 'NdrSendReceive'} <= rpc,
+                        f'{name} requires typed service client stubs on ARM64X')
     if args.previous:
-        prev_exports, prev_imports = interface(args.previous / name, machine)
+        if path.name == 'nxscm.dll' and not (args.previous / name).exists():
+            prev_exports, prev_imports = set(), set()
+        else:
+            prev_exports, prev_imports = interface(args.previous / name, machine)
         require(not (prev_exports - exports), f'{name} lost names {prev_exports - exports}')
         for dll, symbol in imports - prev_imports:
             # Check new dependencies against the installed provider for that architecture.
             allowed = {
                 ('secur32.dll', 'kernel32.dll'): {'GetEnvironmentVariableW'},
+                ('sechost.dll', 'kernelbase.dll'): {
+                    'FreeLibrary', 'GetEnvironmentVariableW', 'InitOnceExecuteOnce', 'LoadLibraryExW'
+                },
+                ('sechost.dll', 'ntdll.dll'): {'RtlIsCriticalSectionLockedByThread'},
+                ('sechost.dll', 'ucrtbase.dll'): {'memset'},
                 ('windows.gaming.input.dll', 'ntdll.dll'): {
                     'LdrGetDllHandle', 'RtlFindExportedRoutineByName', 'NtQueryVirtualMemory'
                 },
             }
             function = re.sub(r' \(\d+\)$', '', symbol)
-            require(function in allowed.get((path.name, dll), ()), f'{name} adds import {dll}!{symbol}')
+            typed_client = name == 'system32/sechost.dll' and dll == 'rpcrt4.dll' and (
+                function.startswith('Ndr') or function in ('NDRCContextBinding', 'RpcRaiseException'))
+            require(path.name == 'nxscm.dll' or typed_client or function in allowed.get((path.name, dll), ()),
+                    f'{name} adds import {dll}!{symbol}')
             provider = args.previous / Path(name).parent / dll
             provider_exports, _ = interface(provider, machine)
             require(function in provider_exports, f'Missing {symbol} in {provider}')

@@ -641,13 +641,27 @@ static DWORD scmdatabase_create(struct scmdatabase **db)
                           REG_OPTION_NON_VOLATILE, MAXIMUM_ALLOWED, NULL,
                           &(*db)->root_key, NULL);
     if (err != ERROR_SUCCESS)
+    {
+        (*db)->cs.DebugInfo->Spare[0] = 0;
+        DeleteCriticalSection(&(*db)->cs);
         free(*db);
+        *db = NULL;
+    }
 
     return err;
 }
 
 static void scmdatabase_destroy(struct scmdatabase *db)
 {
+#ifdef WINE_NX_EMBED_SCM
+    /* Only reached before the server has accepted clients. */
+    struct service_entry *entry, *next;
+    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &db->services, struct service_entry, entry)
+    {
+        list_remove(&entry->entry);
+        free_service_entry(entry);
+    }
+#endif
     RegCloseKey(db->root_key);
     db->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&db->cs);
@@ -671,13 +685,17 @@ static DWORD scmdatabase_load_services(struct scmdatabase *db)
 
         if (err != 0)
         {
+#ifdef WINE_NX_EMBED_SCM
+            /* A registry backend failure can affect every subsequent index. */
+            if (err != ERROR_MORE_DATA) return err;
+#endif
             WINE_ERR("Error %ld reading key %d name - skipping\n", err, i);
             continue;
         }
 
         err = service_create(szName, &entry);
         if (err != ERROR_SUCCESS)
-            break;
+            return err;
 
         WINE_TRACE("Loading service %s\n", wine_dbgstr_w(szName));
         err = RegOpenKeyExW(db->root_key, szName, 0, KEY_READ, &hServiceKey);
@@ -1276,6 +1294,28 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
     return 0;
 }
 
+#ifdef WINE_NX_EMBED_SCM
+/* Horizon runs one Windows application. Use the same database and RPC
+ * interface as services.exe without a system process, job or autostart. */
+DWORD WINAPI wine_nx_start_scm(void)
+{
+    DWORD err;
+
+    load_registry_parameters();
+    if ((err = scmdatabase_create(&active_database))) return err;
+    if (!(err = scmdatabase_load_services(active_database)))
+    {
+        WINE_MESSAGE("[NXSCM] database loaded services=%u\n", list_count(&active_database->services));
+        err = RPC_Init();
+    }
+    if (err)
+    {
+        scmdatabase_destroy(active_database);
+        active_database = NULL;
+    }
+    return err;
+}
+#else
 int __cdecl main(int argc, char *argv[])
 {
     static const WCHAR svcctl_started_event[] = SVCCTL_STARTED_EVENT;
@@ -1338,3 +1378,4 @@ int __cdecl main(int argc, char *argv[])
     WINE_TRACE("services.exe exited with code %ld\n", err);
     return err;
 }
+#endif

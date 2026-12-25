@@ -1,5 +1,6 @@
 #ifndef AUTORUN_STEAM_LOCAL_H
 #define AUTORUN_STEAM_LOCAL_H
+#include <stddef.h>
 /* Shared local SDK preparation for registered Steam installations. No login,
  * network/client process, game-name rule, EXE patch or credential export. */
 enum steam_local_result { STEAM_LOCAL_NONE, STEAM_LOCAL_READY,
@@ -38,8 +39,17 @@ unsigned steam_install_app_id(const char *executable);
 struct steam_engine_file { const char *name; unsigned long long size; const char *sha256; };
 extern const struct steam_engine_file steam_engine_files[STEAM_ENGINE_FILES];
 #ifdef __SWITCH2__
+#define STEAM_ENGINE_BIN64 "bin64"
+#define STEAM_ENGINE_SERVICE_FILES 4
+extern const struct steam_engine_file steam_engine_service_files[STEAM_ENGINE_SERVICE_FILES];
+/* Missing member bits, zero for verified, negative for conflicts or errors. */
+int steam_engine_service_missing(const char *folder, int create_bin);
+extern const struct steam_engine_file steam_engine_sdl64;
+int steam_engine_sdl64_target(const char *folder, char target[1024], int create);
+int steam_engine_sdl64_ready(const char *folder);
 unsigned steam_engine_settle_ms(const char *folder);
 int steam_engine_library_open(const char *folder, const char *exe, unsigned app);
+int steam_engine_library_launch(const char *exe, char *dos, size_t capacity, char *cmd, size_t cmd_size);
 unsigned steam_engine_library_close(void);
 #endif
 int steam_engine_program(const char *executable);

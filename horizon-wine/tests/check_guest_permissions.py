@@ -149,10 +149,73 @@ int main() {
     assert(!t.QueryExecutableRange(0x401020).Writable);
 }
 '''
+frontend = (src / "FEXCore/Source/Interface/Core/Frontend.cpp").read_text()
+walk = frontend.index("  uint64_t RemainingSize = Size;", frontend.index("Decoder::CheckRangeExecutable("))
+arm64ec = r'''
+#undef FEX_NX_GUEST_IMAGE
+#define FEX_HORIZON 1
+namespace FEXCore::Allocator {
+bool HorizonProtectCode(uint64_t, bool) { assert(false); return false; }
+}
+'''
+wide_checks = r'''
+// Exercise the decoder's range cache against the actual ARM64EC tracker.
+struct Decoder {
+    uint64_t ExecutableRangeBase{}, ExecutableRangeEnd{};
+    bool ExecutableRangeWritable{}, ExecutableRangeWriteTracked{};
+    Decoder *CTX=this, *SyscallHandler=this;
+    struct InvalidationTracker *Thread;
+    auto QueryGuestExecutableRange(struct InvalidationTracker *t, uint64_t addr) {
+        return t->QueryExecutableRange(addr);
+    }
+    int32_t check(uint64_t Address, uint64_t Size) {
+''' + frontend[walk:frontend.index("\n}", walk)] + r'''
+    }
+};
+int main() {
+    struct InvalidationTracker t;
+    t.DEPDisabled=false;
+    constexpr uint64_t base=0x140000000ull;
+    t.HandleMemoryProtectionNotification(base,0x5000,PAGE_EXECUTE_READ);
+    t.HandleMemoryProtectionNotification(base+0x1000,0x1000,PAGE_EXECUTE_READWRITE);
+    t.HandleMemoryProtectionNotification(base+0x3000,0x1000,PAGE_EXECUTE_WRITECOPY);
+    Decoder decoder{};
+    decoder.Thread=&t;
+    for (auto boundary : {base+0x1000, base+0x3000}) {
+        auto last=t.QueryExecutableRange(boundary-1);
+        assert(!last.Writable && last.Base==boundary-1 && last.Size==1);
+        for (int n=1; n<15; ++n) {
+            assert(decoder.check(boundary-n,15)==15 && decoder.ExecutableRangeWritable);
+            assert(decoder.check(boundary+4096,1)==1 && !decoder.ExecutableRangeWritable);
+            assert(decoder.check(boundary+4095,1)==1 && decoder.ExecutableRangeWritable);
+        }
+    }
+    assert(decoder.check(base+0x4fff,2)==-1);
+    // The decoder reuses a range for branches in either direction.
+    for (auto off : {0x2400,0x4800,0x3000,0x1fff,0x0fff}) {
+        auto r=t.QueryExecutableRange(base+off);
+        assert(r.Size && r.Base<=base+off && r.Base+r.Size>base+off);
+        assert(r.Writable==bool(off & 0x1000));
+        if (r.Base < base+(off & ~4095) || r.Base+r.Size > base+(off & ~4095)+4096) return 41;
+    }
+    t.HandleMemoryProtectionNotification(base+0x1010,7,PAGE_EXECUTE_READ);
+    if (t.QueryExecutableRange(base+0x1010).Writable) return 42;
+    t.HandleMemoryProtectionNotification(base+0x3000,4096,PAGE_NOACCESS);
+    assert(!t.QueryExecutableRange(base+0x3000).Size);
+}
+'''
 with tempfile.TemporaryDirectory() as d:
     out = Path(d)/'check'
     subprocess.run(['c++','-std=c++20','-fsanitize=address,undefined','-include',str(root/'fex/guest_image.h'),
                     '-x','c++','-','-o',str(out)],
                    input=intervals+fixture+update+query+read_check+'\n#define FEX_HORIZON 1\n'+mark+'\n'+notify+checks,text=True,check=True)
     subprocess.run([out],check=True)
+    wide_fixture=fixture.replace('bool DEPDisabled=true;', '''
+        bool DEPDisabled=true, PermissionSMC=false, SMCDetectionDisabled=false;
+        FEXCore::IntervalList<uint64_t> NativeWriteIntervals;''')
+    subprocess.run(['c++','-std=c++20','-fsanitize=address,undefined','-include',str(root/'fex/guest_image.h'),
+                    '-x','c++','-','-o',str(out)],
+                   input=intervals+wide_fixture+arm64ec+update+query+wide_checks,text=True,check=True)
+    subprocess.run([out],check=True)
+    print('ARM64EC cross-page decode, backward branches, mixed executable pages and restored RX protections passed')
 print('FEX mixed-page queries, DEP promotion, write restoration and no-access checks passed')

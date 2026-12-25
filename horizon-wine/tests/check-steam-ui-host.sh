@@ -24,6 +24,8 @@ export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/game-size.bmp" 8 "$build"
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/unused.bmp" 9 "$build"
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/export.bmp" 10 "$build"
+"$build/ui" "$root/../fonts/tahoma.ttf" "$build/qr-cancel.bmp" 22 "$build"
+"$build/ui" "$root/../fonts/tahoma.ttf" "$build/qr-approve.bmp" 23 "$build"
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/lan-url.bmp" 11 "$build"
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/language-alternative.bmp" 15 "$build"
 "$build/ui" "$root/../fonts/tahoma.ttf" "$build/language-base.bmp" 16 "$build"

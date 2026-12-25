@@ -58,7 +58,8 @@ typedef struct _EXCEPTION_RECORD
 } EXCEPTION_RECORD;
 
 struct test_peb { void *EcCodeBitMap; };
-static struct { struct { void *StackBase, *StackLimit; } Tib; } test_teb;
+static struct { unsigned char InSimulation; } cpu;
+static struct { struct { void *StackBase, *StackLimit; } Tib; typeof(cpu) *ChpeV2CpuAreaInfo; } test_teb;
 struct thread_data { typeof(test_teb) *teb; };
 static struct thread_data test_thread = { &test_teb };
 struct test_peb test_peb;
@@ -89,6 +90,8 @@ static int arm64ec;
 static uintptr_t address_start, address_end;
 static unsigned int failures;
 static int expect_local_frame;
+static int expect_local_guest;
+static CONTEXT dispatched_guest;
 static unsigned char dispatched_frame[0x470];
 
 int is_arm64ec(void)
@@ -135,6 +138,7 @@ void horizon_continue_context( const CONTEXT *context )
     ++continue_count;
     continued = *context;
     if (expect_local_frame) memcpy( dispatched_frame, (void *)context->Sp, sizeof(dispatched_frame) );
+    if (expect_local_guest) memcpy( &dispatched_guest, (void *)context->Sp, sizeof(dispatched_guest) );
 }
 
 void horizon_trace( const char *format, ... )
@@ -154,6 +158,8 @@ static void set_ec( uintptr_t address, int value )
 
 static void reset_mocks(void)
 {
+    test_teb.ChpeV2CpuAreaInfo = &cpu;
+    cpu.InSimulation = 0;
     memset( writes, 0, sizeof(writes) );
     memset( &continued, 0, sizeof(continued) );
     write_count = fail_write_call = partial_write_call = continue_count = is_ec_count = 0;
@@ -208,7 +214,7 @@ static void test_native_and_ec_routes(void)
     set_ec( context.Pc, 1 );
     report( "arm64ec-ec-pc-direct", signal_set_full_context( &context ) == STATUS_UNSUCCESSFUL &&
             continue_count == 1 && continued.Pc == context.Pc && continued.Sp == context.Sp &&
-            !write_count && is_ec_count == 1 );
+            !write_count && is_ec_count == 1 && !cpu.InSimulation );
     set_ec( context.Pc, 0 );
 }
 
@@ -225,18 +231,50 @@ static void test_guest_route_and_writes(void)
             write_count == 1 && writes[0].address == (void *)expected &&
             writes[0].size == sizeof(CONTEXT) && !memcmp( writes[0].data, &context, sizeof(context) ) &&
             continue_count == 1 && continued.Pc == (uintptr_t)pKiUserEmulationDispatcher &&
-            continued.Sp == expected );
+            continued.Sp == expected && cpu.InSimulation );
 
     reset_mocks();
     fail_write_call = 1;
     fail_write_status = injected;
     report( "context-write-error", signal_set_full_context( &context ) == injected &&
-            write_count == 1 && !continue_count );
+            write_count == 1 && !continue_count && !cpu.InSimulation );
 
     reset_mocks();
     partial_write_call = 1;
     report( "context-write-partial", signal_set_full_context( &context ) == STATUS_PARTIAL_COPY &&
-            write_count == 1 && !continue_count );
+            write_count == 1 && !continue_count && !cpu.InSimulation );
+
+    reset_mocks();
+    /* A saved ARM64 X18 must never replace the TEB used by BeginSimulation. */
+    context.ContextFlags |= 0x10;
+    report( "guest-dispatch-active-teb", signal_set_full_context( &context ) == STATUS_UNSUCCESSFUL &&
+            continued.X18 == (uintptr_t)&test_teb && continued.ContextFlags == CONTEXT_ARM64_FULL &&
+            ((CONTEXT *)expected)->ContextFlags == CONTEXT_ARM64_FULL &&
+            context.ContextFlags == (CONTEXT_ARM64_FULL | 0x10) );
+    context.ContextFlags = CONTEXT_ARM64_FULL;
+
+    reset_mocks();
+    test_teb.ChpeV2CpuAreaInfo = NULL;
+    fail_write_call = 1;
+    report( "guest-missing-cpu-area", signal_set_full_context( &context ) == STATUS_INVALID_PARAMETER &&
+            !write_count && !continue_count );
+
+    /* A same-stack NtContinue must not write through the live syscall frames.
+     * Fail the mock write before it can modify the host stack on regression. */
+    reset_mocks();
+    context.Sp = (uintptr_t)&context;
+    test_teb.Tib.StackLimit = (void *)(context.Sp - 0x100000);
+    test_teb.Tib.StackBase = &context + 1;
+    fail_write_call = 1;
+    fail_write_status = STATUS_INVALID_ADDRESS;
+    expect_local_guest = 1;
+    report( "guest-current-stack", signal_set_full_context( &context ) == STATUS_UNSUCCESSFUL &&
+            !write_count && continue_count == 1 && cpu.InSimulation &&
+            continued.Pc == (uintptr_t)pKiUserEmulationDispatcher && !(continued.Sp & 15) &&
+            continued.Sp + sizeof(CONTEXT) <= context.Sp &&
+            !memcmp( &dispatched_guest, &context, sizeof(context) ) );
+    expect_local_guest = 0;
+    test_teb.Tib.StackBase = test_teb.Tib.StackLimit = NULL;
 }
 
 static void test_arm64ec_bounds(void)
@@ -364,6 +402,7 @@ static void test_exception_on_user_stack(void)
         expect_local_frame = 0;
         set_ec( (uintptr_t)pKiUserExceptionDispatcher, 0 );
     }
+    test_teb.Tib.StackBase = test_teb.Tib.StackLimit = NULL;
     test_teb.Tib.StackBase = test_teb.Tib.StackLimit = NULL;
     arm64ec = 1;
 }

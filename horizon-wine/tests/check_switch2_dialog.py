@@ -5,6 +5,8 @@ import tempfile, subprocess
 source = (Path(__file__).resolve().parents[1] / "source/runtime.c").read_text()
 start = source.index("#define LOAD_DIALOG_NOTICE")
 end = source.index("/* Acquire the back buffer", start)
+a = source.index('int wine_nx_present_popup(')
+present = source[a:source.index('\n}',a)+2]
 code = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -32,16 +34,31 @@ static u64 tick=1;
 static int wine_nx_fb_ready,wine_nx_gl_window,wine_nx_fb_frames,wine_nx_console_active;
 #define WINE_NX_FB_W 1280
 #define WINE_NX_FB_H 720
-static int runtime_steam_load_failed;
+static int runtime_steam_load_failed, runtime_steam_dialog;
+static int egl_starts, egl_ok;
+static int start_window_presenter(void){ ++egl_starts;return egl_ok; }
+static int wine_nx_compositor_running(void){return egl_ok;}
 static int presents,compositor,attempts,create_rc,linear_rc,closed,quit;
 static pthread_mutex_t wine_nx_fb_mutex=PTHREAD_MUTEX_INITIALIZER;
 #ifdef __SWITCH2__
-''' + source[start:end] + r'''
+''' + source[start:end] + present + r'''
 int main(void) {
     void *win=(void *)1;
     const char *error="Steam Error | OK | Application load error 6:0000065432";
     create_rc=0x2559;
     assert(wine_nx_fb_init()==-1 && wine_nx_fb_init()==-1 && attempts==1);
+    wine_nx_note_load_dialog(win,"Steam Error | OK | Application load error S:0000065432",1);
+    assert(runtime_steam_dialog=='S');
+    egl_ok=1;
+    assert(wine_nx_present_popup(win) && popup_presenter==1 && egl_starts==1);
+    assert(!quit && access(LOAD_DIALOG_NOTICE,F_OK));
+    compositor=1;
+    assert(wine_nx_present_popup(win) && egl_starts==1);
+    assert(!wine_nx_present_popup((void *)2));
+    wine_nx_gl_window=1;assert(!wine_nx_present_popup(win));wine_nx_gl_window=0;
+    wine_nx_dialog_hidden(win);
+    assert(!wine_nx_present_popup(win));
+    compositor=popup_presenter=egl_ok=0;
     wine_nx_note_load_dialog(win,"Other dialog",0);
     assert(!popup_needs_presenter(win));
     wine_nx_note_load_dialog(win,"Message | OK",1);
@@ -60,9 +77,11 @@ int main(void) {
     presents=1;wine_nx_failed_dialog_frame(win);presents=0;
     compositor=1;wine_nx_failed_dialog_frame(win);compositor=0;
     assert(!quit && access(LOAD_DIALOG_NOTICE,F_OK));
+    assert(!wine_nx_present_popup(win) && egl_starts==2);
     wine_nx_failed_dialog_frame(win);wine_nx_failed_dialog_frame(win);
     assert(!popup_needs_presenter(win));
     assert(runtime_steam_load_failed && quit==1 && !access(LOAD_DIALOG_NOTICE,F_OK));
+    FILE *notice=fopen(LOAD_DIALOG_NOTICE,"r");assert(notice && fgetc(notice)=='6');fclose(notice);
     assert(!unlink(LOAD_DIALOG_NOTICE));
     tick+=500000000;
     assert(wine_nx_fb_init()==-1 && attempts==1);

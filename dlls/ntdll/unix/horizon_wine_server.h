@@ -41,6 +41,7 @@ struct thread
 {
     struct thread_wait *wait;
     struct horizon_sync_waiter *owner;
+    struct horizon_wait_binding *binding;
     struct list system_apc, user_apc, mutex_list;
     struct { int cooperative; } *context;
 };

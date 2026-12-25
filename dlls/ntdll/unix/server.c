@@ -2197,6 +2197,11 @@ void server_init_thread( struct thread_data *data )
         ULONG_PTR affinity = horizon_get_current_thread_affinity();
         horizon_pin_current_thread( affinity == get_system_affinity_mask() ? 0 : affinity );
         if (wine_nx_thread_register) wine_nx_thread_register( 'w', data->tid, data->teb );
+#ifdef __SWITCH2__
+        extern void wine_nx_ec_worker_start( unsigned int, uintptr_t ) __attribute__((weak));
+        if (is_arm64ec() && wine_nx_ec_worker_start)
+            wine_nx_ec_worker_start( data->tid, (uintptr_t)data->start );
+#endif
 #endif
         signal_start_thread( data->start, data->param, data->teb );
     }

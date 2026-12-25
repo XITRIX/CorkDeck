@@ -176,12 +176,13 @@ static BOOL start_samss(void)
     return ret;
 }
 
-/* The single-process Horizon host has neither services.exe nor SamSs.
+/* The single-process Horizon host has no SamSs, even with embedded SCM.
  * Avoid raising an RPC exception from DllMain just to discover that. */
 static BOOL local_lsass_unavailable(void)
 {
     WCHAR disabled[2];
-    return GetEnvironmentVariableW(L"WINE_NX_NO_LOCAL_SCM", disabled, 2) == 1 && disabled[0] == '1';
+    return (GetEnvironmentVariableW(L"WINE_NX_NO_LOCAL_SCM", disabled, 2) == 1 && disabled[0] == '1') ||
+           (GetEnvironmentVariableW(L"WINE_NX_EMBED_SCM", disabled, 2) == 1 && disabled[0] == '1');
 }
 
 #define LSASS_CALL_START \

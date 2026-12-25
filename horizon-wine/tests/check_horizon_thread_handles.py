@@ -50,8 +50,10 @@ fixture = r'''
 #define FIXME(...) ((void)0)
 ''' + definitions + '\n' + block(source, 'enum horizon_server_object_type\n') + ';\n' + r'''
 ''' + object_header + r'''
+#define HORIZON_PROCESS_REQUESTS
 struct horizon_server_object {
     struct object wine;
+    struct process *process;
     unsigned refs, id, mapping_access, file_access, linked_handles;
     int type, file_fd, file_peer_fd, completion_closed;
     struct horizon_server_object *thread_next;
@@ -71,8 +73,10 @@ static struct horizon_server_object *horizon_new_object(int type) {
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
 static ULONG_PTR horizon_get_system_affinity_mask(void) { return 7; }
 static union generic_reply wire_reply;
+static struct pe_image_info wire_image;
 static int horizon_server_write_reply(int fd, const void *data, size_t size, const void *extra, size_t extra_size) {
-    assert(fd == 0 && size <= sizeof(wire_reply) && !extra && !extra_size);
+    assert(fd == 0 && size <= sizeof(wire_reply) && extra_size <= sizeof(wire_image));
+    if (extra_size) memcpy(&wire_image,extra,extra_size);
     memset(&wire_reply, 0, sizeof(wire_reply));
     memcpy(&wire_reply, data, size);
     return 0;
@@ -105,6 +109,7 @@ helpers = block(source, 'static unsigned int horizon_token_map_access(') + '\n' 
     'static unsigned int horizon_server_find_typed_object_locked(',
     'static struct horizon_server_object *horizon_server_get_thread_locked(',
     'static unsigned int horizon_process_map_access(',
+    'static unsigned int horizon_check_process_access(',
     'static unsigned int horizon_check_process_query(',
     'unsigned int horizon_query_process_affinity(',
     'unsigned int horizon_process_snapshot(',
@@ -123,6 +128,8 @@ helpers = block(source, 'static unsigned int horizon_token_map_access(') + '\n' 
     'static int horizon_server_handle_get_next_thread('))
 fixture += r'''
 static struct horizon_server_handle_entry *horizon_server_find_handle_locked(unsigned);
+static struct horizon_server_handle_entry *horizon_server_create_handle_for_object_locked(struct horizon_server_object *);
+#include "horizon_process_identity.h"
 static void horizon_server_unlink_handle_locked(struct horizon_server_handle_entry *);
 static unsigned int horizon_server_close_object_handle_locked(unsigned handle) {
     struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked(handle);
@@ -142,7 +149,7 @@ unsigned int CDECL wine_server_call(void *ptr) {
     int status;
     switch (req->u.req.request_header.req) {
 '''
-for name in ('SET_HANDLE_INFO', 'DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD'):
+for name in ('SET_HANDLE_INFO', 'DUP_HANDLE', 'COMPARE_OBJECTS', 'GET_OBJECT_INFO', 'OPEN_THREAD', 'GET_NEXT_THREAD', 'GET_PROCESS_INFO'):
     dispatch += re.search(r'        case REQ_' + name.lower() + r':\n.*?            break;', source, re.S)[0]
 dispatch += r'''
     default: assert(0); return STATUS_NOT_IMPLEMENTED;
@@ -171,12 +178,14 @@ history_start = process.index('static __thread struct', process.index('/* Correl
 ntcalls += '\n' + process[history_start:process.index('} nx_process_history;', history_start)+len('} nx_process_history;')]
 basic = process[start:process.index('        break;\n', process.index('len = sizeof(PROCESS_BASIC_INFORMATION);', start))] + '        break;\n'
 affinity = process[process.index('    case ProcessAffinityMask:'):process.index('    case ProcessSessionInformation:')]
+ntcalls += '\n' + block((root / 'dlls/ntdll/unix/unix_private.h').read_text(), 'static inline BOOL is_machine_64bit(')
 ntcalls += r'''
 #define __SWITCH__
 #define __SWITCH2__
 static TEB teb;
 static PEB *peb;
 #define NtCurrentTeb() (&teb)
+#define is_old_wow64() 0
 #define get_system_affinity_mask horizon_get_system_affinity_mask
 NTSTATUS WINAPI NtQueryInformationProcess(HANDLE handle, PROCESSINFOCLASS class, void *info,
                                          ULONG size, ULONG *ret_len) {
@@ -490,13 +499,27 @@ static void test_process_affinity(void) {
                                      NULL) == STATUS_INFO_LENGTH_MISMATCH);
     assert(horizon_query_process_affinity(HORIZON_CURRENT_PROCESS_HANDLE, NULL) == HORIZON_STATUS_ACCESS_VIOLATION);
     assert(horizon_query_process_affinity(HORIZON_CURRENT_THREAD_HANDLE, &mask) == HORIZON_STATUS_INVALID_HANDLE);
-    connection.pid = request.pid = 23;
+    connection.pid = request.pid = horizon_root_process.id = 23;
+    horizon_root_process.exit_code=STATUS_PENDING;
+    horizon_root_process.affinity=7;
+    horizon_root_process.peb=0x200000;
+    horizon_root_process.base_priority=8;
+    horizon_root_process.start_time=1234;
+    horizon_root_process.machine=IMAGE_FILE_MACHINE_AMD64;
+    horizon_root_process.session_id=1;
     teb.ClientId.UniqueProcess=ULongToHandle(23);
     PROCESS_BASIC_INFORMATION pbi={0};
     assert(!NtQueryInformationProcess(NtCurrentProcess(),ProcessBasicInformation,&pbi,sizeof(pbi),NULL));
     assert(pbi.UniqueProcessId==23 && nx_process_history.last_pid==23 && !nx_process_history.last_parent);
-    assert(!pbi.InheritedFromUniqueProcessId);
+    assert(!pbi.InheritedFromUniqueProcessId && pbi.AffinityMask==7 && pbi.BasePriority==8);
+    assert(pbi.ExitStatus==STATUS_PENDING && pbi.PebBaseAddress==(PEB *)0x200000);
     assert(NtQueryInformationProcess(NULL,ProcessBasicInformation,&pbi,sizeof(pbi),NULL)==STATUS_INVALID_HANDLE);
+    struct horizon_server_handle_entry *event=horizon_server_create_handle_locked(HORIZON_SERVER_OBJECT_EVENT);
+    object=event->object;
+    assert(NtQueryInformationProcess(wine_server_ptr_handle(event->handle),ProcessBasicInformation,
+                                     &pbi,sizeof(pbi),NULL)==STATUS_OBJECT_TYPE_MISMATCH);
+    assert(!NtClose(wine_server_ptr_handle(event->handle)));
+    free(object);
     for (unsigned i = 0; i < sizeof(rights) / sizeof(rights[0]); ++i) {
         request.access = rights[i];
         assert(!horizon_server_handle_open_process(&connection, (const void *)&request));
@@ -514,8 +537,7 @@ static void test_process_affinity(void) {
         assert(!NtClose(alias));
         assert(!NtClose(wine_server_ptr_handle(handle)));
         assert(horizon_query_process_affinity(handle, &mask) == HORIZON_STATUS_INVALID_HANDLE);
-        assert(!object->refs);
-        free(object);
+        assert(object==horizon_root_process.identity && object->refs==1);
     }
     request.pid++;
     assert(!horizon_server_handle_open_process(&connection, (const void *)&request));
@@ -532,8 +554,54 @@ static void test_process_affinity(void) {
     unsigned count = 0;
     for (unsigned bit = 1; bit && bit <= mask; bit = 1u << ++count) assert(count < 32);
     assert(count == 3);
+    assert(object==horizon_root_process.identity);
+    struct get_process_info_request info={.handle=handle};
+    assert(!horizon_server_handle_get_process_info(&connection,(const void *)&info));
+    assert(wire_reply.get_process_info_reply.pid==23 && wire_reply.get_process_info_reply.start_time==1234);
+    assert(wire_reply.get_process_info_reply.session_id==1 && !wire_reply.get_process_info_reply.end_time);
+    assert(!NtCompareObjects(alias,NtCurrentProcess()));
+    struct process child={.id=27,.parent_id=23,.affinity=3,.exit_code=STATUS_PENDING,.peb=0x10000,
+                          .start_time=5678,.session_id=1,.machine=IMAGE_FILE_MACHINE_I386};
+    child.image_info.machine=child.machine;
+    child.image_info.base=0x400000;
+    child.image_info.entry_point=0x1000;
+    horizon_root_process.next=&child;
+    request.pid=child.id;
+    request.access=PROCESS_VM_WRITE;
+    assert(!horizon_server_handle_open_process(&connection,(const void *)&request));
+    assert(wire_reply.reply_header.error==HORIZON_STATUS_ACCESS_DENIED && !wire_reply.open_process_reply.handle);
+    request.access=PROCESS_QUERY_INFORMATION | SYNCHRONIZE;
+    assert(!horizon_server_handle_open_process(&connection,(const void *)&request));
+    assert(!wire_reply.reply_header.error);
+    struct horizon_server_handle_entry *observer=horizon_server_find_handle_locked(wire_reply.open_process_reply.handle);
+    assert(observer && observer->object!=object && (observer->access & PROCESS_QUERY_LIMITED_INFORMATION));
+    HANDLE other=wine_server_ptr_handle(observer->handle);
+    assert(!NtQueryInformationProcess(other,ProcessBasicInformation,&pbi,sizeof(pbi),NULL));
+    assert(pbi.UniqueProcessId==27 && pbi.InheritedFromUniqueProcessId==23);
+    assert(pbi.ExitStatus==STATUS_PENDING && pbi.PebBaseAddress==(PEB *)0x10000 && pbi.AffinityMask==3);
+    info.handle=observer->handle;
+    info.__header.reply_size=sizeof(wire_image);
+    assert(!horizon_server_handle_get_process_info(&connection,(const void *)&info));
+    assert(!wire_reply.reply_header.error && wire_reply.reply_header.reply_size==sizeof(wire_image));
+    assert(wire_image.machine==IMAGE_FILE_MACHINE_I386 && wire_image.base==0x400000 && wire_image.entry_point==0x1000);
+    child.exiting=1;
+    assert(!horizon_server_handle_open_process(&connection,(const void *)&request));
+    assert(wire_reply.reply_header.error==HORIZON_STATUS_INVALID_CID && !wire_reply.open_process_reply.handle);
+    horizon_root_process.next=NULL;
+    child.exit_code=42;
+    child.end_time=6789;
+    assert(!horizon_server_handle_get_process_info(&connection,(const void *)&info));
+    assert(wire_reply.reply_header.error==HORIZON_STATUS_PROCESS_IS_TERMINATING && !wire_reply.reply_header.reply_size);
+    assert(!NtQueryInformationProcess(other,ProcessBasicInformation,&pbi,sizeof(pbi),NULL));
+    assert(pbi.ExitStatus==42 && pbi.UniqueProcessId==27 && pbi.InheritedFromUniqueProcessId==23);
+    assert(!NtClose(other));
+    assert(child.identity->refs==1);
+    free(child.identity);
     assert(!NtClose(alias));
+    assert(object->refs==1);
     free(object);
+    horizon_root_process.identity=NULL;
+    horizon_root_process.id=0;
     connection.pid = saved_pid;
 }
 int main(void) {

@@ -4,6 +4,56 @@
  */
 _Static_assert( offsetof(struct horizon_server_object, wine) == 0, "Wine object header" );
 
+/* A direct select can run on a Windows stack. Never publish its stack
+ * address as a Horizon arbitration key or make a notifying thread follow
+ * pointers into that stack. Only blocking requests allocate this storage.
+ * The connection pins the Wine thread through unqueue and reply. */
+struct horizon_wait_binding
+{
+    struct horizon_sync_waiter waiter;
+    struct horizon_server_connection connection;
+    struct select_request request;
+    struct horizon_sync_link links[MAXIMUM_WAIT_OBJECTS];
+};
+
+static void horizon_release_wait_binding( struct thread *thread )
+{
+    if (!thread->binding) return;
+    assert( !thread->owner && !thread->wait && !thread->binding->waiter.queued );
+    pthread_cond_destroy( &thread->binding->waiter.cond );
+    free( thread->binding );
+    thread->binding = NULL;
+}
+
+static struct horizon_sync_waiter *horizon_bind_wait_locked( struct thread *thread,
+                                                             const struct horizon_sync_waiter *pending )
+{
+    struct horizon_wait_binding *binding = thread->binding;
+    struct horizon_server_connection *caller = pending->connection;
+    assert( !thread->owner && !thread->wait );
+    if (!binding)
+    {
+        if (!(binding = calloc( 1, sizeof(*binding) ))) return NULL;
+        if (pthread_cond_init( &binding->waiter.cond, NULL ))
+        {
+            free( binding );
+            return NULL;
+        }
+        thread->binding = binding;
+    }
+    /* Leave the native condition variable initialized across waits. */
+    memset( &binding->waiter, 0, offsetof( struct horizon_sync_waiter, cond ) );
+    binding->connection.owner = caller->owner;
+    binding->connection.pid = caller->pid;
+    binding->connection.tid = caller->tid;
+    binding->connection.thread = caller->thread;
+    binding->request = *pending->request;
+    binding->waiter.connection = &binding->connection;
+    binding->waiter.request = &binding->request;
+    binding->waiter.links = binding->links;
+    return &binding->waiter;
+}
+
 static struct horizon_sync_link *horizon_wait_link( struct wait_queue_entry *entry )
 {
     return &entry->wait->thread->owner->links[entry - entry->wait->queues];
@@ -44,7 +94,15 @@ static void horizon_wait_satisfied( struct object *obj, struct wait_queue_entry 
 
 static void horizon_destroy_payload( struct object *obj )
 {
+    struct horizon_server_object *object = (void *)obj;
+    if (object->type == HORIZON_SERVER_OBJECT_THREAD) horizon_release_wait_binding( &object->sync_thread );
     if (obj->ops == &mutex_sync_ops) mutex_sync_destroy( obj );
+    if (object->type == HORIZON_SERVER_OBJECT_PROCESS && object->process &&
+        object->process != &horizon_root_process)
+    {
+        assert( object->process->exiting && !object->process->handles );
+        free( object->process );
+    }
     horizon_server_free_object( (void *)obj );
 }
 
@@ -125,7 +183,7 @@ static int wake_thread( struct thread *thread )
 
     if (is_thread_suspended( thread ) ||
         ((waiter->request->flags & HORIZON_SELECT_ALERTABLE) && target->apc_first) ||
-        (horizon_asyncs.head && horizon_async_ready_for( &horizon_asyncs, waiter->connection->tid,
+        (horizon_asyncs.head && horizon_async_ready_for( &horizon_asyncs, waiter->connection->pid, waiter->connection->tid,
                                                        horizon_async_now(), HORIZON_ASYNC_STALE )))
     {
         horizon_sync_notify_locked( waiter );

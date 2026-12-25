@@ -14,6 +14,7 @@ def function(signature):
 fixture = r'''
 #include <assert.h>
 #include <string.h>
+static int runtime_steam_dialog, runtime_steam_service_missing;
 static int runtime_fault_kind, runtime_steam_load_failed, runtime_mono_missing;
 static unsigned wine_nx_program_exited, wine_nx_program_exit_code = ~0u;
 #define log_line(fmt, msg) ((void)(msg))
@@ -30,6 +31,14 @@ int main(void)
     expect(1, "closed by the application");
     wine_nx_program_exit_code = 0;
     expect(0, "ended without showing a frame");
+    runtime_steam_dialog = 'S';
+    expect(0, "ended without showing a frame");
+    wine_nx_program_exit_code = 0x53;
+    expect(0, "Steam application load error S:0000065432");
+    wine_nx_runtime_trace("[NXSCM] missing service=Steam Client Service access=4");
+    expect(0, "Steam application load error S:0000065432 (Steam Client Service lookup also failed)");
+    expect(1, "closed by the application");
+    runtime_steam_dialog = '6';
     runtime_steam_load_failed = 1;
     expect(0, "Steam application load error 6:0000065432");
     runtime_fault_kind = 1;

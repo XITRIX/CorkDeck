@@ -56,36 +56,36 @@ int main( void )
     horizon_async_add( &list, a );
     horizon_async_add( &list, b );
     horizon_async_add( &list, c );
-    assert( horizon_async_next_queued( &list, 8, HORIZON_ASYNC_READ ) == a );
-    assert( horizon_async_next_queued( &list, 8, HORIZON_ASYNC_WRITE ) == c );
-    assert( horizon_async_waiting_on( &list, 8, &read, &write ) && read && write );
-    assert( !horizon_async_waiting_on( &list, 9, &read, &write ) );
+    assert( horizon_async_next_queued( &list, 0, 8, HORIZON_ASYNC_READ ) == a );
+    assert( horizon_async_next_queued( &list, 0, 8, HORIZON_ASYNC_WRITE ) == c );
+    assert( horizon_async_waiting_on( &list, 0, 8, &read, &write ) && read && write );
+    assert( !horizon_async_waiting_on( &list, 0, 9, &read, &write ) );
 
     assert( horizon_async_any_queued( &list ) );
 
     /* While the first is with its thread, the second must not overtake it. */
     horizon_async_ready( &list, a, HORIZON_ASYNC_STATUS_ALERTED, 1000 );
     assert( list.ready == 1 );
-    assert( !horizon_async_next_queued( &list, 8, HORIZON_ASYNC_READ ) );
-    assert( horizon_async_ready_for( &list, 4, 1000, 200 ) == a );
+    assert( !horizon_async_next_queued( &list, 0, 8, HORIZON_ASYNC_READ ) );
+    assert( horizon_async_ready_for( &list, 0, 4, 1000, 200 ) == a );
     /* Another thread gets it only once it has waited for its own too long. */
-    assert( !horizon_async_ready_for( &list, 20, 1199, 200 ) );
+    assert( !horizon_async_ready_for( &list, 0, 20, 1199, 200 ) );
     assert( !horizon_async_any_stale( &list, 1199, 200 ) );
-    assert( horizon_async_ready_for( &list, 20, 1200, 200 ) == a );
+    assert( horizon_async_ready_for( &list, 0, 20, 1200, 200 ) == a );
     assert( horizon_async_any_stale( &list, 1200, 200 ) );
     horizon_async_run( &list, a, 77 );
     assert( !list.ready && a->state == HORIZON_ASYNC_RUNNING );
-    assert( !horizon_async_ready_for( &list, 4, 5000, 200 ) );
-    assert( horizon_async_find_apc( &list, 77 ) == a );
-    assert( !horizon_async_find_apc( &list, 0 ) );
-    assert( !horizon_async_next_queued( &list, 8, HORIZON_ASYNC_READ ) );
+    assert( !horizon_async_ready_for( &list, 0, 4, 5000, 200 ) );
+    assert( horizon_async_find_apc( &list, 0, 77 ) == a );
+    assert( !horizon_async_find_apc( &list, 0, 0 ) );
+    assert( !horizon_async_next_queued( &list, 0, 8, HORIZON_ASYNC_READ ) );
     horizon_async_remove( &list, a );
     horizon_async_free( a );
-    assert( horizon_async_next_queued( &list, 8, HORIZON_ASYNC_READ ) == b );
-    assert( horizon_async_find_id( &list, 11 ) == b && !horizon_async_find_id( &list, 0 ) );
+    assert( horizon_async_next_queued( &list, 0, 8, HORIZON_ASYNC_READ ) == b );
+    assert( horizon_async_find_id( &list, 0, 11 ) == b && !horizon_async_find_id( &list, 0, 0 ) );
     /* get_async_result names one by the client's own pointer to it. */
     b->data.user = 0x7fee1000;
-    assert( horizon_async_find_user( &list, 0x7fee1000 ) == b && !horizon_async_find_user( &list, 1 ) );
+    assert( horizon_async_find_user( &list, 0, 0x7fee1000 ) == b && !horizon_async_find_user( &list, 0, 1 ) );
 
     /* The completion rule, case by case. */
     {
@@ -124,24 +124,24 @@ int main( void )
      * client is trying or running now ends by itself. */
     b->data.iosb = 0x5000; b->owner_tid = 4;
     c->data.iosb = 0x6000;
-    assert( horizon_async_cancel( &list, 8, 0x6000, 0, 10, 0 ) == 1 );
+    assert( horizon_async_cancel( &list, 0, 8, 0x6000, 0, 10, 0 ) == 1 );
     assert( c->state == HORIZON_ASYNC_READY && c->status == HORIZON_ASYNC_STATUS_CANCELLED );
     assert( b->state == HORIZON_ASYNC_QUEUED );
     c->state = HORIZON_ASYNC_RUNNING;
-    assert( horizon_async_cancel( &list, 8, 0, 20, 10, 0 ) == 0 );   /* CancelIo from another thread */
-    assert( horizon_async_cancel( &list, 8, 0, 4, 10, 0 ) == 1 );    /* and from the one that started it */
+    assert( horizon_async_cancel( &list, 0, 8, 0, 20, 10, 0 ) == 0 );   /* CancelIo from another thread */
+    assert( horizon_async_cancel( &list, 0, 8, 0, 4, 10, 0 ) == 1 );    /* and from the one that started it */
     assert( b->status == HORIZON_ASYNC_STATUS_CANCELLED );
     /* Closed rather than cancelled, a recv ends as free_async_queue ends it. */
     b->state = HORIZON_ASYNC_QUEUED;
-    assert( horizon_async_cancel( &list, 8, 0, 0, 10, 1 ) == 1 );
+    assert( horizon_async_cancel( &list, 0, 8, 0, 0, 10, 1 ) == 1 );
     assert( b->status == HORIZON_ASYNC_STATUS_HANDLES_CLOSED );
     /* Closing the socket accepted into ends the AcceptEx waiting on another. */
     a = make( 30, HORIZON_ASYNC_READ, HORIZON_ASYNC_QUEUED );
     a->kind = HORIZON_ASYNC_ACCEPT_INTO; a->accept_into = 9;
     horizon_async_add( &list, a );
-    assert( horizon_async_cancel( &list, 9, 0, 0, 10, 1 ) == 1 && a->state == HORIZON_ASYNC_READY );
+    assert( horizon_async_cancel( &list, 0, 9, 0, 0, 10, 1 ) == 1 && a->state == HORIZON_ASYNC_READY );
     assert( a->status == HORIZON_ASYNC_STATUS_CANCELLED );
-    assert( horizon_async_cancel( &list, 7, 0, 0, 10, 1 ) == 0 );
+    assert( horizon_async_cancel( &list, 0, 7, 0, 0, 10, 1 ) == 0 );
     horizon_async_remove( &list, a );
     horizon_async_remove( &list, b );
     horizon_async_remove( &list, c );

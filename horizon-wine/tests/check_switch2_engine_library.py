@@ -14,6 +14,7 @@ fixture = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 ''' + extract('static int join(', 'static int hash_file(') + extract('static int legacy_number(', 'static int legacy_word(') + extract('unsigned steam_install_app_id(', '#ifdef __SWITCH2__') + r'''
@@ -66,7 +67,31 @@ int main(void){
     snprintf(path,sizeof(path),"%s0",base);assert(!lookup(path,&skip));
     snprintf(path,sizeof(path),"%s\\Bin\\Game.exe",base);
     assert(!strcmp(lookup(path,&skip),"Library/Game") && !strcmp(path+skip,"Bin\\Game.exe"));
-    assert(steam_engine_library_close()==2 && !lookup(base,&skip));
+    char dos[256]="C:\\Library\\Game\\Bin\\Game.exe";
+    char cmd[512]="C:\\Library\\Game\\Bin\\Game.exe  --title \"Game™\"";
+    assert(!steam_engine_library_launch("Library/Game2/Game.exe",dos,sizeof(dos),cmd,sizeof(cmd)));
+    assert(!steam_engine_library_launch("Library/Game/../Game.exe",dos,sizeof(dos),cmd,sizeof(cmd)));
+    assert(!steam_engine_library_launch(exe,dos,sizeof(dos),cmd,48));
+    assert(!strcmp(dos,"C:\\Library\\Game\\Bin\\Game.exe"));
+    assert(access("Library/Game/Bin/logs",F_OK));
+    assert(steam_engine_library_launch(exe,dos,sizeof(dos),cmd,sizeof(cmd)));
+    assert(!access("Library/Game/Bin/logs",F_OK));
+    assert(!strncmp(dos,"Z:\\",3) && !strcmp(lookup(dos+3,&skip),"Library/Game"));
+    assert(!strcmp(dos+3+skip,"Bin\\Game.exe"));
+    assert(cmd[0]=='"' && !strncmp(cmd+1,dos,strlen(dos)));
+    assert(!strcmp(cmd+1+strlen(dos),"\"  --title \"Game™\""));
+    assert(steam_engine_library_close()==3 && !lookup(base,&skip));
+    assert(access("Library/Game/Bin/logs",F_OK));
+    assert(!mkdir("Library/Game/Bin/logs",0700));
+    engine_prepare_working_logs(exe);
+    assert(!engine_created_logs[0]);
+    assert(!rmdir("Library/Game/Bin/logs"));
+    assert(steam_engine_library_open("client",exe,123)==2);
+    engine_prepare_working_logs(exe);
+    put("Library/Game/Bin/logs/service_log.txt","keep");
+    steam_engine_library_close();
+    assert(!access("Library/Game/Bin/logs/service_log.txt",F_OK));
+    assert(!steam_engine_library_launch(exe,dos,sizeof(dos),cmd,sizeof(cmd)));
     assert(access(acf,F_OK) && !access(exe,F_OK));
     assert(access(engine_mount_dir,F_OK));
     assert(!mkdir(engine_mount_dir,0700));
@@ -101,6 +126,30 @@ int main(void){
     assert(!rmdir(engine_mount_dir));
     assert(steam_engine_library_open("client",exe,123)==2);
     put(acf,"client changes");steam_engine_library_close();assert(!access(acf,F_OK));
+    assert(!unlink(acf));
+    /* Valve moves the common redistributables into SharedDepots on first run. */
+    put(ini,"autorun_steam_install=1\nappid=123\nsize=100\ndepot.228986=22\ndepot.228990=23\ndepot.77=24\n");
+    assert(steam_engine_library_open("client",exe,123)==3);
+    assert(strstr(engine_manifest,"\"SharedDepots\"") && strstr(engine_manifest,"\"228990\" \"228980\""));
+    steam_engine_library_close();
+    const char *shared =
+        "\"AppState\" {\"appid\" \"123\" \"Universe\" \"1\" \"SizeOnDisk\" \"100\" "
+        "\"installdir\" \"CorkDeck-123\" \"InstalledDepots\" {\"77\" {\"manifest\" \"24\"}} "
+        "\"SharedDepots\" {\"228990\" \"228980\" \"228986\" \"228980\"}}";
+    put(acf,shared);
+    assert(steam_engine_library_open("client",exe,123)==3);
+    steam_engine_library_close();
+    assert(!access(acf,F_OK));
+    strcpy(changed,shared); *strstr(changed,"228980")='9'; put(acf,changed);
+    assert(!steam_engine_library_open("client",exe,123));
+    strcpy(changed,shared); *strstr(changed,"228986")='9'; put(acf,changed);
+    assert(!steam_engine_library_open("client",exe,123));
+    strcpy(changed,shared); memcpy(strstr(changed,"228986"),"228990",6); put(acf,changed);
+    assert(!steam_engine_library_open("client",exe,123));
+    strcpy(changed,shared); memcpy(strstr(changed,"228986"),"333333",6); put(acf,changed);
+    put(ini,"autorun_steam_install=1\nappid=123\nsize=100\ndepot.333333=22\ndepot_source.333333=228980\ndepot.228990=23\ndepot.77=24\n");
+    assert(steam_engine_library_open("client",exe,123)==3);
+    steam_engine_library_close();
 }
 '''
 with tempfile.TemporaryDirectory() as d:

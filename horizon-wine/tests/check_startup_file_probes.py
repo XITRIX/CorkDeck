@@ -90,6 +90,17 @@ int main(void) {
     report_file_probes();
     assert(lines==32 && strstr(output[0],"mapped_after_miss=2 dropped=13"));
     assert(strstr(output[1],"status=c000003d") && strstr(output[31],"status=c000005b"));
+    probe_first=probe_count=lines=dropped_probes=mapped_probes=0;
+    nx_failed_file_probe(NAME("C:\\Private\\Common Files\\Steam\\logs\\service_log.txt"),missing,3);
+    nx_failed_file_probe(NAME("Z:/private/valve-client/logs/service_log.txt"),missing,3);
+    nx_failed_file_probe(NAME("C:\\private\\service_log.txt"),missing,3);
+    nx_failed_file_probe(NAME("Z:/private/valve-client/BIN/logs/service_log.txt"),missing,3);
+    nx_failed_file_probe(NAME("C:\\Windows\\System32\\logs\\service_log.txt"),missing,3);
+    report_file_probes();
+    assert(lines==5 && strstr(output[0],"folder=common files") && strstr(output[1],"folder=valve-client"));
+    assert(strstr(output[2],"folder=other"));
+    assert(strstr(output[3],"folder=valve-client\\bin") && strstr(output[4],"folder=windows\\system32"));
+    for (unsigned i=0;i<lines;i++) assert(!strstr(output[i],"private") && !strstr(output[i],"Private"));
     puts("Startup file probes passed");
 }
 '''

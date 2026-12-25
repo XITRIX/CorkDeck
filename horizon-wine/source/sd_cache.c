@@ -532,20 +532,18 @@ static ssize_t native_transfer(void *arg, char *dst, size_t len)
 }
 #endif
 
-/* Guest buffers can span multiple kaiHEN images. Do not hand a low
- * Windows address to service IPC, including when a cache fill is bypassed.
- * Native cache fills and the PE loader already supply native buffers. */
+/* A contiguous Windows buffer can span several kaiHEN mappings, even
+ * above 4 GiB. Never infer native IPC suitability from the address.
+ * The cache fills themselves already use native allocations. */
 static ssize_t sd_direct_read( struct sd_cache_fill_ctx *ctx, char *ptr, size_t len )
 {
 #ifdef __SWITCH2__
-    if (len && (uintptr_t)ptr <= UINT32_MAX)
-    {
-        ssize_t got = sd_native_read( ctx, native_transfer, ptr, len );
-        if (got < 0 && errno == ENOMEM) ctx->r->_errno = ENOMEM;
-        return got;
-    }
-#endif
+    ssize_t got = sd_native_read( ctx, native_transfer, ptr, len );
+    if (got < 0 && errno == ENOMEM) ctx->r->_errno = ENOMEM;
+    return got;
+#else
     return sd_cache_base_read( ctx->r, ctx->fd, ptr, len );
+#endif
 }
 
 static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t len )
@@ -575,7 +573,7 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
         {
             nx_crash_movie_read();
             __atomic_add_fetch(&wine_nx_movie_active,1,__ATOMIC_RELAXED);
-            ssize_t n = sd_native_read(&ctx,native_transfer,ptr,len);
+            ssize_t n = sd_direct_read(&ctx,ptr,len);
             __atomic_add_fetch(&wine_nx_movie_reads,1,__ATOMIC_RELAXED);
             if (n > 0) __atomic_add_fetch(&wine_nx_movie_bytes,n,__ATOMIC_RELAXED);
             if (n < 0) __atomic_add_fetch(&wine_nx_movie_errors,1,__ATOMIC_RELAXED);
@@ -604,6 +602,14 @@ static ssize_t sd_cache_read_file( struct _reent *r, void *fd, char *ptr, size_t
     }
     pthread_mutex_unlock( &sd_cache_mutex );
 
+#ifdef __SWITCH2__
+    /* On a small uncached read the native scratch space is already ours. */
+    if (got == SD_CACHE_BYPASS)
+    {
+        got = sd_cache_base_read( r, fd, copy, len );
+        fills++;
+    }
+#endif
     if (got >= 0)
     {
         memcpy( ptr, copy, (size_t)got );

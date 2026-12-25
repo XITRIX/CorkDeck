@@ -31,6 +31,9 @@ const devoptab_t *devoptab_list[1];
 static unsigned char data[15 * 1024 * 1024 + 17];
 static size_t data_size;
 static unsigned int card_reads;
+#ifdef __SWITCH2__
+static char guest[3 * SD_CACHE_DIRECT + 2];
+#endif
 static int fail_open;
 static void (*during_write)(void);
 struct test_file { off_t pos; int flags; };
@@ -70,6 +73,11 @@ static ssize_t card_read( struct _reent *r, void *fd, char *buf, size_t len )
 {
     struct test_file *file = fd;
 
+#ifdef __SWITCH2__
+    /* No portion of the simulated Windows mapping may reach FS IPC. */
+    assert( (uintptr_t)buf + len <= (uintptr_t)guest ||
+            (uintptr_t)buf >= (uintptr_t)guest + sizeof(guest) );
+#endif
     card_reads++;
     if ((file->flags & O_ACCMODE) == O_WRONLY) { r->_errno = EBADF; return -1; }
     if ((size_t)file->pos >= data_size) return 0;
@@ -272,6 +280,22 @@ static void test_tiny_reads(void)
 }
 
 #ifdef __SWITCH2__
+static void test_guest_read(void)
+{
+    const size_t size = sizeof(guest) - 2;
+    assert( !sd_cache_open( &test_reent, &reader, "sdmc:/data.bin", O_RDONLY, 0 ) );
+    memset( guest, 0x55, sizeof(guest) );
+    data_size = size - 7;
+    assert( sd_cache_read_file( &test_reent, &reader, guest + 1, size ) == (ssize_t)data_size );
+    assert( reader.pos == (off_t)data_size && card_reads == 2 );
+    assert( !memcmp( guest + 1, data, data_size ) && guest[0] == 0x55 && guest[data_size + 1] == 0x55 );
+    sd_cache_off = 1;
+    assert( sd_cache_seek( &test_reent, &reader, 29, SEEK_SET ) == 29 );
+    assert( sd_cache_read_file( &test_reent, &reader, guest + 1, 41 ) == 41 );
+    assert( !memcmp( guest + 1, data + 29, 41 ) && reader.pos == 70 );
+    assert( card_reads == 3 && !wine_nx_sd_hits );
+}
+
 static void test_partial_read(void)
 {
     char buf[16384];
@@ -294,6 +318,7 @@ int main( int argc, char **argv )
         { "diagnostic", test_diagnostic_write }, { "held-write", test_held_write }, { "shared-write", test_shared_write },
         { "append", test_append }, { "tiny-reads", test_tiny_reads },
 #ifdef __SWITCH2__
+        { "guest-read", test_guest_read },
         { "partial-read", test_partial_read },
 #endif
     };

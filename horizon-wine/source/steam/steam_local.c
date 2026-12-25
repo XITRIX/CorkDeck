@@ -467,6 +467,53 @@ const struct steam_engine_file steam_engine_files[STEAM_ENGINE_FILES]={
     {"tier0_s64.dll",888984u,"d52dab31d164fccae9f8b4e7e68cfbe1ccd3b9ec2db69b8225de412e46236c07"},
     {"vstdlib_s.dll",412312u,"e1484a48741580cfba9a66a2f7c6a2642895bd4e524141d2df3d3cc82ea1c7e3"},
     {"vstdlib_s64.dll",514200u,"d1b604121cc8aea3ad49e60a9ed861e8afdee873d4ac3ba509bbec7e5b9f18ab"}};
+#ifdef __SWITCH2__
+/* The service package is x86 even with the x64 client. Publish the executable
+ * last and leave other versions untouched. */
+const struct steam_engine_file steam_engine_service_files[STEAM_ENGINE_SERVICE_FILES] = {
+    {"bin/service_minimum_versions.vdf",727u,"a75ecb06d45017d2289ec27dac9f418c6ef82a9352e012670a0c67161c25c52c"},
+    {"bin/service_current_versions.vdf",808u,"a0fed3d7ab9458614d5b2b9f07263d2733d10d7b3d1b695605fe4d193849bb53"},
+    {"bin/SteamService.dll",3793560u,"0022b4617c14a2f48a621dde15b5eb8371edefc6b0e1421a6dbe20307e6fc268"},
+    {"bin/SteamService.exe",2966168u,"8c189276d72a1bccf299435ddb5dd7df8601552c90e247137539958586a520d1"}
+};
+int steam_engine_service_missing(const char *folder, int create_bin)
+{
+    char path[1024], hex[65];
+    struct stat s;
+    int missing = 0;
+    if (!join(path, folder, "bin") || !directories(path)) return -1;
+    if (create_bin && mkdir(path, 0777) && errno != EEXIST) return -1;
+    if (lstat(path, &s)) return errno == ENOENT && !create_bin ? (1 << STEAM_ENGINE_SERVICE_FILES) - 1 : -1;
+    if (!S_ISDIR(s.st_mode)) return -1;
+    for (unsigned i = 0; i < STEAM_ENGINE_SERVICE_FILES; ++i) {
+        const struct steam_engine_file *file = &steam_engine_service_files[i];
+        if (!join(path, folder, file->name)) return -1;
+        if (lstat(path, &s)) {
+            if (errno != ENOENT) return -1;
+            missing |= 1 << i;
+        } else if (!S_ISREG(s.st_mode) || (uint64_t)s.st_size != file->size ||
+                   !hash_file(path, hex) || strcmp(hex, file->sha256)) return -1;
+    }
+    return missing;
+}
+
+/* Optional modules from the same pinned client package. Keep this directory
+ * out of the 32-bit loader and leave the game's own DLLs untouched. */
+const struct steam_engine_file steam_engine_sdl64 = {
+    "SDL3.dll",3062424u,"f12ff7a1666b3207ef70151565a052fea736547e1b470d2fa3281ee3190e39e6"
+};
+int steam_engine_sdl64_target(const char *folder,char target[1024],int create) {
+    char bin[1024];struct stat s;
+    if(!join(bin,folder,STEAM_ENGINE_BIN64))return 0;
+    if(create&&mkdir(bin,0777)&&errno!=EEXIST)return 0;
+    return !lstat(bin,&s)&&S_ISDIR(s.st_mode)&&join(target,bin,steam_engine_sdl64.name);
+}
+int steam_engine_sdl64_ready(const char *folder) {
+    char target[1024],hex[65];struct stat s;
+    return steam_engine_sdl64_target(folder,target,0)&&!lstat(target,&s)&&S_ISREG(s.st_mode)&&
+           (uint64_t)s.st_size==steam_engine_sdl64.size&&hash_file(target,hex)&&!strcmp(hex,steam_engine_sdl64.sha256);
+}
+#endif
 /* The first-generation and current Steam wrappers keep their loader in a
  * ".bind" section: recognised from the file, never from a title. */
 int steam_engine_program(const char *executable) {

@@ -6569,6 +6569,15 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
 
     async_read = !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
 
+#ifdef __SWITCH__
+    /* A duplex pipe's newlib read waits for data. Overlapped callers need
+     * a cancellable server read instead, including RPC's zero-byte probe. */
+    if (async_read && type == FD_TYPE_CHAR && horizon_duplex_pipe_fd( unix_handle ))
+    {
+        if (needs_close) close( unix_handle );
+        return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
+    }
+#endif
     if (type == FD_TYPE_FILE)
     {
         if (async_read && (!offset || offset->QuadPart < 0))

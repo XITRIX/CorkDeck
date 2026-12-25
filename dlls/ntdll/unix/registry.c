@@ -583,6 +583,9 @@ NTSTATUS WINAPI NtQueryValueKey( HANDLE handle, const UNICODE_STRING *name,
         if (name->Length == 3 * sizeof(WCHAR) && steam_trace_name_ends_with( name, "pid" )) op = "query-pid";
         else if (steam_trace_name_ends_with( name, "steamclientdll64" )) op = "query-SteamClientDll64";
         else if (steam_trace_name_ends_with( name, "steamclientdll" )) op = "query-SteamClientDll";
+        else if (steam_trace_name_ends_with( name, "steampath" )) op = "query-SteamPath";
+        else if (steam_trace_name_ends_with( name, "installpath" )) op = "query-InstallPath";
+        else if (steam_trace_name_ends_with( name, "steamexe" )) op = "query-SteamExe";
         if (op) wine_nx_steam_start_trace( op, HandleToULong(handle), info_class, length, ret );
     }
 #endif

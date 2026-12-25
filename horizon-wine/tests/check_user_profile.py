@@ -70,7 +70,10 @@ check('"HOMEPATH=\\\\users\\\\%s\\0"' % user_name in runtime,
       'HOMEPATH does not name the profile')
 
 # Every per-user folder shell32 precreates is made, so the exists check passes.
-made = set(re.findall(r'mkdir\( WINE_USER_DIR "/([^"]*)", 0777 \)', runtime))
+prefix = (root / 'dlls/ntdll/unix/horizon_prefix.h').read_text()
+check('WINE_DRIVE_C "/%s", prefix_dirs[i]' in runtime and 'mkdir( folder, 0777 )' in runtime,
+      'the runtime no longer creates the generated profile tree')
+made = set(re.findall(r'    "users/' + re.escape(user_name) + r'/([^"]+)",', prefix))
 for folder in ('AppData/Local', 'AppData/Roaming', 'Desktop', 'Documents',
                'Downloads', 'Music', 'Pictures', 'Saved Games', 'Videos'):
     check(folder in made, f'the runtime does not create {folder} in the profile')

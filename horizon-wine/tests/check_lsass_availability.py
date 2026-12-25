@@ -20,10 +20,15 @@ typedef unsigned DWORD;
 #define __ENDTRY
 #define GetExceptionCode() RPC_S_SERVER_UNAVAILABLE
 #define TRACE(...) ((void)0)
-static int failure, starts, called, probed;
+static int failure, starts, called, probed, embedded;
 static const WCHAR *value;
 static int GetEnvironmentVariableW(const WCHAR *name, WCHAR *buf, int size) {
-    assert(!wcscmp(name, L"WINE_NX_NO_LOCAL_SCM") && size == 2);
+    assert(size == 2);
+    if (!wcscmp(name,L"WINE_NX_EMBED_SCM")) {
+        buf[0] = embedded ? '1' : '0';
+        return 1;
+    }
+    assert(!wcscmp(name, L"WINE_NX_NO_LOCAL_SCM"));
     if (!value) return 0;
     if (wcslen(value) >= 2) return wcslen(value)+1;
     wcscpy(buf, value);
@@ -47,6 +52,10 @@ int main(void) {
     load();
     assert(request() == SEC_E_INTERNAL_ERROR && !called && !probed && !starts);
     value = NULL;
+    embedded = 1;
+    load();
+    assert(request() == SEC_E_INTERNAL_ERROR && !called && !probed && !starts);
+    embedded = 0;
     load();
     assert(request() == 0 && called == 1 && probed == 1);
     value = L"10";

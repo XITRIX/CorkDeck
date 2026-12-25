@@ -188,6 +188,7 @@ fixture += function('static BOOL back_reserved_tail(')
 fixture += function('BOOL horizon_back_guarded_stack(')
 fixture += '#undef pthread_mutex_lock\n#undef pthread_mutex_unlock\n'
 fixture += function('static BOOL kaihen_heap_pressure(')
+fixture += function('static int get_effective_horizon_prot(')
 fixture += function('BOOL horizon_small_view_pressure(')
 fixture += function('static BOOL kaihen_split_data(')
 fixture += function('static BOOL chunk_anonymous_mapping(')
@@ -261,6 +262,17 @@ int main(void)
     char *small = (char *)0x50000000;
 
 #ifdef WINE_NX_KAIHEN_VM
+    /* A redundant commit inside an image must not make it impossible to
+     * remap that image as a unit later, even after many small requests. */
+    add_map( base, 0x100000, RW, NULL );
+    for (unsigned i = 0; i < 256; ++i)
+        assert( !protect_range_locked( base + i * 4096, 4096, RW ) );
+    assert( map_count == 1 && !protects );
+    assert( !protect_range_locked( base + 4096, 4096, PROT_READ ) );
+    assert( map_count == 3 && protects == 1 && prot_at(base + 4096) == PROT_READ );
+    assert( !protect_range_locked( base, 3 * 4096, RW ) );
+    assert( protects == 2 && prot_at(base + 4096) == RW );
+    map_count = protects = 0;
     /* Replay both RenderThread sizes at all page offsets. Only the exact
      * request is backed, even when physical allocations must be split. */
     for (unsigned i=0;i<32;i++)

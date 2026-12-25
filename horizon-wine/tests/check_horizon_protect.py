@@ -35,10 +35,11 @@ fixture = r'''
 #define wine_server_get_ptr(p) ((void *)(uintptr_t)(p))
 #define horizon_report_user_apc(...) ((void)0)
 ''' + r'''
-struct horizon_server_object { int type; struct { unsigned tid; } thread; };
+static int horizon_process;
+struct horizon_server_object { int type; struct { unsigned tid; } thread; int *process; };
 struct horizon_server_handle_entry { struct horizon_server_object *object; unsigned access; };
 struct horizon_server_connection { int reply_fd; struct horizon_server_object *thread; };
-static struct horizon_server_object process_obj = {1}, thread_obj = {2};
+static struct horizon_server_object process_obj = {.type=1,.process=&horizon_process}, thread_obj = {2};
 static struct horizon_server_handle_entry process_entry={&process_obj, PROCESS_QUERY_LIMITED_INFORMATION};
 static struct horizon_server_handle_entry thread_entry={&thread_obj, PROCESS_VM_OPERATION};
 static struct horizon_server_connection connection={0,&thread_obj};
@@ -146,6 +147,11 @@ int main(void)
     assert(!submit(4,&call));
     process_entry.access=PROCESS_VM_OPERATION;
     assert(submit(4,&call)==STATUS_ACCESS_DENIED);
+    int other_process;
+    process_obj.process=&other_process;
+    assert(NtProtectVirtualMemory(real,&addr,&size,PAGE_READONLY,&old)==STATUS_NOT_SUPPORTED);
+    assert(!mutations && old==77 && addr==(void *)0x10004 && size==8);
+    process_obj.process=&horizon_process;
     assert(!NtProtectVirtualMemory(real,&addr,&size,PAGE_READONLY,&old));
     assert(addr==(void *)0x10000 && size==4096 && old==PAGE_READWRITE && mutations==1);
     assert(!NtProtectVirtualMemory(NtCurrentProcess(),&addr,&size,PAGE_READWRITE,&old));

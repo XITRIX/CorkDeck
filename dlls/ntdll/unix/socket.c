@@ -91,6 +91,15 @@ extern void horizon_touch_buffer( const void *buffer, size_t size );
 
 #include "unix_private.h"
 
+/* libounce uses the RFC 3493 names. Keep Wine's normal setsockopt path,
+ * including the native error on interfaces without IPv6 multicast. */
+#if defined(__SWITCH2__) && defined(IPV6_JOIN_GROUP) && !defined(IPV6_ADD_MEMBERSHIP)
+#define IPV6_ADD_MEMBERSHIP IPV6_JOIN_GROUP
+#endif
+#if defined(__SWITCH2__) && defined(IPV6_LEAVE_GROUP) && !defined(IPV6_DROP_MEMBERSHIP)
+#define IPV6_DROP_MEMBERSHIP IPV6_LEAVE_GROUP
+#endif
+
 #if !defined(TCP_KEEPIDLE) && defined(TCP_KEEPALIVE)
 /* TCP_KEEPALIVE is the Mac OS name for TCP_KEEPIDLE */
 #define TCP_KEEPIDLE TCP_KEEPALIVE

@@ -18,11 +18,22 @@ enum { VAULT_IO = 3401, VAULT_FORMAT, VAULT_UNLOCK, VAULT_CRYPTO, VAULT_PASSPHRA
 #define CAPACITY 4300u
 static const unsigned char magic[8] = {'A','R','S','T','E','A','M',1};
 static int filename(const char *,char [768],int);
+static unsigned int load(const char *,const char *,struct steam_auth *,int,int);
+#if defined(__SWITCH2__) || defined(STEAM_DEVICE_STORAGE_TEST)
+#define DEVICE_VERSION STEAM_VAULT_CACHE
+#else
+#define DEVICE_VERSION 2
+#endif
+static int device_version(unsigned char version) {
+    return version>=2 && version<=DEVICE_VERSION;
+}
+static unsigned int vault_key(unsigned char version,const char *pass,const unsigned char salt[16],
+                              unsigned char out[32],int provision);
 int steam_session_automatic(const char *root) {
     char path[768];unsigned char header[8];FILE *f;int automatic;
     if(!filename(root,path,0)||!steam_file_recover(path)||!(f=fopen(path,"rb")))return 0;
     automatic=fread(header,1,sizeof(header),f)==sizeof(header)&&
-        !memcmp(header,magic,7)&&header[7]==2;
+        !memcmp(header,magic,7)&&device_version(header[7]);
     fclose(f);return automatic;
 }
 static int filename(const char *root,char out[768],int temporary) {
@@ -44,6 +55,18 @@ static int key(const char *pass,const unsigned char salt[16],unsigned char out[3
         ok=!mbedtls_pkcs5_pbkdf2_hmac(&ctx,(const unsigned char *)pass,strlen(pass),salt,16,600000,32,out);
     mbedtls_md_free(&ctx);return ok;
 }
+static unsigned int vault_key(unsigned char version,const char *pass,const unsigned char salt[16],
+                              unsigned char out[32],int provision) {
+#if defined(__SWITCH2__) || defined(STEAM_DEVICE_STORAGE_TEST)
+    if(version==STEAM_VAULT_DEVICE||version==STEAM_VAULT_CACHE)
+        return steam_console_key(version,salt,out,provision);
+#else
+    (void)provision;
+#endif
+    if(version==2)return steam_device_key(salt,out)?0:VAULT_CRYPTO;
+    if(version!=1||!pass)return VAULT_FORMAT;
+    return key(pass,salt,out)?0:VAULT_CRYPTO;
+}
 int steam_session_passphrase_valid(const char *pass) {
     size_t n=strlen(pass),i,count=0;
     if(n>=128)return 0;
@@ -58,7 +81,7 @@ static unsigned int save(const char *root,const char *pass,const struct steam_au
     unsigned char *record=calloc(1,CAPACITY),*plain=calloc(1,CAPACITY),derived[32]={0};
     struct steam_wire_writer w={plain,CAPACITY-HEADER-16,0,0};
     mbedtls_gcm_context ctx;char path[768],tmp[768];FILE *f=NULL;
-    unsigned int error=VAULT_CRYPTO;int fd=-1;size_t size=0;
+    unsigned int error=VAULT_CRYPTO;int fd=-1,created=0;size_t size=0;
     mbedtls_gcm_init(&ctx);
     if(!automatic&&!steam_session_passphrase_valid(pass)){error=VAULT_PASSPHRASE;goto done;}
     if(!record||!plain)goto done;
@@ -68,9 +91,11 @@ static unsigned int save(const char *root,const char *pass,const struct steam_au
     steam_wire_bytes(&w,3,a->refresh_token,strlen(a->refresh_token));
     if(w.failed){error=VAULT_FORMAT;goto done;}
     memcpy(record,magic,8);
-    if(automatic)record[7]=2;
+    if(automatic)record[7]=DEVICE_VERSION;
     if(!steam_random(record+8,28))goto done;
-    if(!(automatic?steam_device_key(record+8,derived):key(pass,record+8,derived)))goto done;
+    error=vault_key(record[7],pass,record+8,derived,1);
+    if(error)goto done;
+    error=VAULT_CRYPTO;
     record[36]=(unsigned char)w.size;record[37]=(unsigned char)(w.size>>8);
     record[38]=(unsigned char)(w.size>>16);record[39]=(unsigned char)(w.size>>24);
     if(mbedtls_gcm_setkey(&ctx,MBEDTLS_CIPHER_ID_AES,derived,256)||
@@ -83,20 +108,36 @@ static unsigned int save(const char *root,const char *pass,const struct steam_au
 #endif
     fd=open(tmp,flags,0600);}
     if(fd<0)goto done;
+    created=1;
     f=fdopen(fd,"wb");if(!f){close(fd);goto done;}
     size=HEADER+w.size+16;
     if(fwrite(record,1,size,f)!=size||fflush(f)||fsync(fileno(f)))goto done;
     if(fclose(f)){f=NULL;goto done;}f=NULL;
+#if defined(__SWITCH2__) || defined(STEAM_DEVICE_STORAGE_TEST)
+    if(automatic){
+        /* Reopen the committed console key and authenticate the staged file
+         * before replacing a working password vault. */
+        struct steam_auth *check=calloc(1,sizeof(*check));
+        if(!check){error=VAULT_CRYPTO;goto done;}
+        error=load(root,NULL,check,1,1);
+        if(!error&&(check->steam_id!=a->steam_id||strcmp(check->account_name,a->account_name)||
+                    strcmp(check->refresh_token,a->refresh_token)))error=STEAM_KEY_VERIFY;
+        steam_auth_clear(check);free(check);
+        if(error){if(error<STEAM_KEY_OPEN)error=STEAM_KEY_VERIFY;goto done;}
+        error=VAULT_IO;
+    }
+#endif
     if(!steam_file_replace(tmp,path))goto done;
     error=0;
 done:
     if(f)fclose(f);
+    if(error&&created)unlink(tmp);
     mbedtls_gcm_free(&ctx);steam_secret_clear(derived,sizeof(derived));
     if(record){steam_secret_clear(record,CAPACITY);free(record);}
     if(plain){steam_secret_clear(plain,CAPACITY);free(plain);}
     return error;
 }
-static unsigned int load(const char *root,const char *pass,struct steam_auth *a,int automatic) {
+static unsigned int load(const char *root,const char *pass,struct steam_auth *a,int automatic,int temporary) {
     unsigned char *record=calloc(1,CAPACITY),*plain=calloc(1,CAPACITY),derived[32]={0};
     mbedtls_gcm_context ctx;char path[768];FILE *f=NULL;
     struct steam_wire_reader r;struct steam_wire_field field;
@@ -105,15 +146,18 @@ static unsigned int load(const char *root,const char *pass,struct steam_auth *a,
     if(!automatic&&!steam_session_passphrase_valid(pass)){error=VAULT_PASSPHRASE;goto done;}
     if(!record||!plain){error=VAULT_CRYPTO;goto done;}
     error=VAULT_IO;
-    if(!filename(root,path,0)||!steam_file_recover(path)||!(f=fopen(path,"rb")))goto done;
+    if(!filename(root,path,temporary)||(!temporary&&!steam_file_recover(path))||!(f=fopen(path,"rb")))goto done;
     size=fread(record,1,CAPACITY,f);
     if(ferror(f))goto done;
     error=VAULT_FORMAT;
-    if(size<HEADER+16||size==CAPACITY||memcmp(record,magic,7)||record[7]!=(automatic?2:1))goto done;
+    if(size<HEADER+16||size==CAPACITY||memcmp(record,magic,7)||
+       (automatic?!device_version(record[7]):record[7]!=1)||(temporary&&record[7]!=DEVICE_VERSION))goto done;
     length=(size_t)record[36]|((size_t)record[37]<<8)|((size_t)record[38]<<16)|((size_t)record[39]<<24);
     if(length!=size-HEADER-16)goto done;
+    error=vault_key(record[7],pass,record+8,derived,0);
+    if(error)goto done;
     error=VAULT_CRYPTO;
-    if(!(automatic?steam_device_key(record+8,derived):key(pass,record+8,derived))||mbedtls_gcm_setkey(&ctx,MBEDTLS_CIPHER_ID_AES,derived,256))goto done;
+    if(mbedtls_gcm_setkey(&ctx,MBEDTLS_CIPHER_ID_AES,derived,256))goto done;
     error=VAULT_UNLOCK;
     if(mbedtls_gcm_auth_decrypt(&ctx,length,record+24,12,record,HEADER,record+HEADER+length,16,record+HEADER,plain))goto done;
     error=VAULT_FORMAT;r=(struct steam_wire_reader){plain,length,0,0};
@@ -142,11 +186,11 @@ done:
 unsigned int steam_session_save(const char *root,const char *pass,const struct steam_auth *a)
 {return save(root,pass,a,0);}
 unsigned int steam_session_load(const char *root,const char *pass,struct steam_auth *a)
-{return load(root,pass,a,0);}
+{return load(root,pass,a,0,0);}
 unsigned int steam_session_save_automatic(const char *root,const struct steam_auth *a)
 {return save(root,NULL,a,1);}
 unsigned int steam_session_load_automatic(const char *root,struct steam_auth *a)
-{return load(root,NULL,a,1);}
+{return load(root,NULL,a,1,0);}
 unsigned int steam_session_forget(const char *root) {
     char path[768];int i;
     for(i=0;i<3;++i) {

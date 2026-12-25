@@ -7,6 +7,7 @@
 #include <stddef.h>
 
 #define LAUNCHER_MAX_USB_VOLUMES 5
+struct steam_provider;
 struct wine_nx_forwarder;
 
 struct wine_nx_launcher_usb_volume
@@ -50,7 +51,7 @@ struct wine_nx_launcher_options
     int dxvk_on_add;      /* a game added to the library starts with DXVK enabled */
 #ifdef __SWITCH2__
     const char *(*retry_guest_memory)(void);
-    unsigned (*unlock_engine)(const char *exe,const char *pass);
+    unsigned (*unlock_engine)(const char *exe,const char *pass,struct steam_provider *online);
 #endif
     int swkbd_auto;       /* the on-screen keyboard opens when a text field takes focus */
 };

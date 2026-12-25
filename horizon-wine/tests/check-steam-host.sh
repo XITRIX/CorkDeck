@@ -56,6 +56,10 @@ $cc $flags -DSTEAM_DEVICE_KEY_FIXTURE "$root/tests/steam_session.c" "$root/sourc
     "$root/source/steam/steam_auth.c" "$root/source/steam/steam_cm_message.c" \
     "$root/source/steam/steam_crypto.c" "$root/source/steam/steam_wire.c" "$root/source/steam/steam_file.c" -lmbedcrypto -lm -o "$build/session"
 "$build/session"
+$cc $flags -DSTEAM_DEVICE_STORAGE_TEST "$root/tests/steam_device_storage.c" "$root/source/steam/steam_session.c" \
+    "$root/source/steam/steam_auth.c" "$root/source/steam/steam_cm_message.c" \
+    "$root/source/steam/steam_crypto.c" "$root/source/steam/steam_wire.c" "$root/source/steam/steam_file.c" -lmbedcrypto -lm -o "$build/device-session"
+"$build/device-session"
 $cc $flags "$root/tests/steam_file_host.c" -o "$build/file"
 "$build/file"
 $cc $flags "$root/tests/steam_servers_host.c" "$root/source/steam/steam_backend.c" \

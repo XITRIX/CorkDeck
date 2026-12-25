@@ -261,7 +261,7 @@ index ac39051..45631a8 100644
  
      if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 9340b62..b7ce3ea 100644
+index 9340b62..3d54145 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -1,4 +1,10 @@
@@ -460,7 +460,7 @@ index 9340b62..b7ce3ea 100644
    {
      FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
 -    Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
-+#ifdef FEX_NX_GUEST_IMAGE
++#if defined(FEX_HORIZON) || defined(FEX_NX_GUEST_IMAGE)
 +    // Disk keys cover neither the image alias nor the process-wide
 +    // return policy. Never enter cached code expecting an absent predictor.
 +    if (LookupCache::UseCallRetStack())
@@ -501,10 +501,40 @@ index 9340b62..b7ce3ea 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 1fb812a..772defd 100644
+index 1fb812a..c9c222b 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -182,18 +182,26 @@ void Dispatcher::EmitDispatcher() {
+@@ -124,16 +124,20 @@ void Dispatcher::EmitDispatcher() {
+ 
+   FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+ 
+-  // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+-  // using the call-ret stack to avoid unbalancing it.
+-  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+-  // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+-  sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  // Native calls can span invalidation on another thread. With prediction
++  // disabled, use the saved guest RIP at LoopTop even for an EC return.
++  if (LookupCache::UseCallRetStack()) {
++    // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
++    // using the call-ret stack to avoid unbalancing it.
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
++    // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
++    sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
+ 
+-  // If the entry at the TOS is for the target address, pop it and return to the JIT code
+-  add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+-  ret(TMP2);
++    // If the entry at the TOS is for the target address, pop it and return to the JIT code
++    add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++    ret(TMP2);
++  }
+ 
+   // Enter JIT
+ #endif
+@@ -182,18 +186,26 @@ void Dispatcher::EmitDispatcher() {
      // It matches what is going on it LookupCache.h::FindBlock
      ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.L2Pointer));
  
@@ -532,7 +562,7 @@ index 1fb812a..772defd 100644
  
        // Load the pointer from the offset
        ldr(TMP1, TMP1, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
-@@ -202,7 +210,7 @@ void Dispatcher::EmitDispatcher() {
+@@ -202,7 +214,7 @@ void Dispatcher::EmitDispatcher() {
        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &NoBlock);
  
        // Steal the page offset
@@ -541,7 +571,7 @@ index 1fb812a..772defd 100644
  
        // Shift the offset by the size of the block cache entry
        add(TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
-@@ -487,7 +495,9 @@ void Dispatcher::EmitDispatcher() {
+@@ -487,7 +499,9 @@ void Dispatcher::EmitDispatcher() {
  
      // load static regs
      FillStaticRegs();
@@ -552,11 +582,11 @@ index 1fb812a..772defd 100644
  
      // Now go back to the regular dispatcher loop
      (void)b(&LoopTop);
-@@ -517,6 +527,9 @@ void Dispatcher::EmitDispatcher() {
+@@ -517,6 +531,9 @@ void Dispatcher::EmitDispatcher() {
  
      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
  
-+#ifdef FEX_NX_GUEST_IMAGE
++#if defined(FEX_HORIZON) || defined(FEX_NX_GUEST_IMAGE)
 +    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &LoopTop);
 +#endif
      sub(TMP1, TMP1, TMP3);
@@ -766,7 +796,7 @@ index 7d553cd..2d2c5ff 100644
  
  DEF_OP(AddShift) {
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index ae3ed51..32fe0b3 100644
+index ae3ed51..25e9ef5 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -78,7 +78,20 @@ DEF_OP(ExitFunction) {
@@ -870,7 +900,7 @@ index ae3ed51..32fe0b3 100644
      ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
  
      // Note: sub+cbnz used over cmp+br to preserve flags.
-+#ifdef FEX_NX_GUEST_IMAGE
++#if defined(FEX_HORIZON) || defined(FEX_NX_GUEST_IMAGE)
 +    // Zero is the empty L1 tag. Let the decoder handle an unmapped guest PC.
 +    cbz_OrRestart(ARMEmitter::Size::i64Bit, RipReg, &MissL1);
 +#endif
@@ -1252,7 +1282,7 @@ index 0b23030..86ac51c 100644
    // TODO: Rename this member to avoid confusion with code caching
    CachedCodePages.clear();
 diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
-index 391d485..5e91853 100644
+index 391d485..37cb4ff 100644
 --- a/FEXCore/Source/Interface/Core/LookupCache.h
 +++ b/FEXCore/Source/Interface/Core/LookupCache.h
 @@ -1,5 +1,11 @@
@@ -1284,17 +1314,19 @@ index 391d485..5e91853 100644
      auto HostCode = BlockList.find(Address);
      if (HostCode == BlockList.end()) {
        return nullptr;
-@@ -161,6 +168,18 @@ struct GuestToHostMap {
+@@ -161,6 +168,20 @@ struct GuestToHostMap {
  
  class LookupCache {
  public:
 +  // A direct link can enter a shared block without filling the running
 +  // thread's local cache. Invalidation of that block can then miss a saved
-+  // host return PC. Horizon WoW64 processes use ordinary guest RIP lookups
++  // host return PC. Both Horizon CPU modules use ordinary guest RIP lookups
 +  // for returns, including returns originating in DLLs.
 +  static bool UseCallRetStack() {
 +#ifdef FEX_NX_GUEST_IMAGE
 +    return nx_image_use_callret_stack(__wine_nx_guest_image_v1);
++#elif defined(FEX_HORIZON) && defined(ARCHITECTURE_arm64ec)
++    return false;
 +#else
 +    return true;
 +#endif
@@ -1303,7 +1335,7 @@ index 391d485..5e91853 100644
    struct LookupCacheEntry {
      uintptr_t HostCode;
      uintptr_t GuestCode;
-@@ -179,7 +198,8 @@ public:
+@@ -179,7 +200,8 @@ public:
    uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
      // Try L1, no lock needed
      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Address & L1PointerMask];
@@ -1313,7 +1345,7 @@ index 391d485..5e91853 100644
        return L1Entry.HostCode;
      }
  
-@@ -193,7 +213,7 @@ public:
+@@ -193,7 +215,7 @@ public:
  
        if (!DisableL2Cache()) {
          // Try L2
@@ -1322,11 +1354,11 @@ index 391d485..5e91853 100644
          const auto PageOffset = Address & (0x0FFF);
  
          const auto Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
-@@ -216,6 +236,13 @@ public:
+@@ -216,6 +238,13 @@ public:
          // Try L3
          auto Entry = Shared->FindBlock(Address, lk);
          if (Entry) {
-+#if defined(FEX_NX_GUEST_IMAGE) && defined(__aarch64__)
++#if (defined(FEX_NX_GUEST_IMAGE) && defined(__aarch64__)) || (defined(FEX_HORIZON) && defined(__arm64ec__))
 +          // The publishing core flushed its RX alias before releasing the
 +          // shared map lock. Synchronize instruction fetch on this core too,
 +          // before the thread can dispatch through either local cache.
@@ -1336,7 +1368,7 @@ index 391d485..5e91853 100644
            CacheBlockMapping(Address, *Entry, false, lk);
            HostPtr = Entry->HostCode;
          }
-@@ -246,7 +273,14 @@ public:
+@@ -246,7 +275,14 @@ public:
        if (AveragePerSecond >= DynamicL1CacheIncreaseCountHeuristic()) {
          if (CurrentL1Entries < MAX_L1_ENTRIES) {
            // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
@@ -1352,7 +1384,7 @@ index 391d485..5e91853 100644
  
            CurrentL1Entries <<= 1;
            L1PointerMask = CurrentL1Entries - 1;
-@@ -266,7 +300,14 @@ public:
+@@ -266,7 +302,14 @@ public:
            // Madvise the entries that we are dropping. Gives the memory back to the OS.
            LookupCacheEntry* FirstZeroL1Entry = &reinterpret_cast<LookupCacheEntry*>(L1Pointer)[CurrentL1Entries];
            size_t ZeroMemorySize = (MAX_L1_ENTRIES - CurrentL1Entries) * sizeof(LookupCacheEntry);
@@ -1368,7 +1400,7 @@ index 391d485..5e91853 100644
  
            // Update the thread's L1 pointer mask to increase how much cache it uses.
            // Since we're in C-code, this is safe to update here.
-@@ -320,12 +361,11 @@ public:
+@@ -320,12 +363,11 @@ public:
  
      if (!DisableL2Cache()) {
        // Do full map
@@ -1383,7 +1415,7 @@ index 391d485..5e91853 100644
        if (!LocalPagePointer) {
          // Page for this code didn't even exist, nothing to do
          return;
-@@ -389,6 +429,16 @@ public:
+@@ -389,6 +431,16 @@ public:
    }
  
  private:
@@ -1400,7 +1432,7 @@ index 391d485..5e91853 100644
    void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[GuestAddress & L1PointerMask];
      L1Entry.GuestCode = GuestAddress;
-@@ -406,13 +456,11 @@ private:
+@@ -406,13 +458,11 @@ private:
      if (!DisableL2Cache() && !L1Only) {
        // Do ful map
        auto FullAddress = Address;
@@ -1416,7 +1448,7 @@ index 391d485..5e91853 100644
        if (!LocalPagePointer) {
          // We don't have a page pointer for this address
          // Allocate one now if we can
-@@ -423,7 +471,7 @@ private:
+@@ -423,7 +473,7 @@ private:
            CacheBlockMapping(FullAddress, Entry, false, lk);
            return;
          }
@@ -1425,7 +1457,7 @@ index 391d485..5e91853 100644
          LocalPagePointer = NewPageBacking;
        }
  
-@@ -460,14 +508,20 @@ private:
+@@ -460,14 +510,20 @@ private:
  
    size_t TotalCacheSize;
  
@@ -2304,7 +2336,7 @@ index ce36c1d..9233ee7 100644
  
    // This table will contain all of the possible SVC #x instructions that we might need.
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
-index 476f972..2ac2127 100644
+index 476f972..80c2e29 100644
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
 @@ -44,6 +44,12 @@ $end_info$
@@ -2505,6 +2537,15 @@ index 476f972..2ac2127 100644
      NativeContext->Pc = reinterpret_cast<uintptr_t>(&ExitFunctionSuspendResumePoint); // Jump to the suspend resume point.
      *CPUArea.Area->SuspendDoorbell = 0;
      return true;
+@@ -903,7 +951,7 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+-    if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, NativeContext->X17)) {
++    if (Thread && Thread->CallRetStackBase && FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, NativeContext->X17)) {
+       return true;
+     }
+ 
 @@ -913,7 +961,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
      }
  
@@ -2619,15 +2660,21 @@ index 476f972..2ac2127 100644
  
    // Default segment setup.
    auto Frame = Thread->CurrentFrame;
-@@ -1264,6 +1378,7 @@ NTSTATUS ThreadInit() {
+@@ -1263,7 +1377,13 @@ NTSTATUS ThreadInit() {
+   Frame->State.cs_idx = FEXCore::Core::CPUState::DEFAULT_USER_CS << 3;
    Frame->State.cs_cached = FEXCore::Core::CPUState::CalculateGDTBase(GDT);
  
++#ifdef FEX_HORIZON
++  // This dispatcher resolves x64 returns through the guest code map.
++  Frame->State.callret_sp = 0;
++#else
    FEX::Windows::CallRetStack::InitializeThread(Thread);
++#endif
 +  BootStep(15);
    Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
    CPUArea.StateFrame() = Thread->CurrentFrame;
-@@ -1300,10 +1415,24 @@ NTSTATUS ThreadInit() {
+@@ -1300,10 +1420,24 @@ NTSTATUS ThreadInit() {
  
    CPUArea.ThreadState() = Thread;
    CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
@@ -2652,7 +2699,7 @@ index 476f972..2ac2127 100644
    if (!FEX::Windows::ValidateHandleAccess(Thread, THREAD_TERMINATE)) {
      return STATUS_ACCESS_DENIED;
    }
-@@ -1320,21 +1449,26 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1320,21 +1454,26 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
    if (!Self) {
      CONTEXT TmpContext;
      // If we are suspending a thread that isn't ourselves, try to suspend it first so we know internal JIT locks aren't being held.
@@ -2683,7 +2730,7 @@ index 476f972..2ac2127 100644
        // Thread already terminated
        return STATUS_SUCCESS;
      }
-@@ -1345,7 +1479,11 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+@@ -1345,15 +1484,21 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
      }
    }
    auto ThreadState = CPUArea.ThreadState();
@@ -2696,9 +2743,10 @@ index 476f972..2ac2127 100644
    delete GetFrontendThreadData(ThreadState);
  
    // GDT and LDT are mirrored, only free one.
-@@ -1353,7 +1491,9 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+   delete[] ThreadState->CurrentFrame->State.segment_arrays[FEXCore::Core::CPUState::SEGMENT_ARRAY_INDEX_GDT];
  
-   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
+-  FEX::Windows::CallRetStack::DestroyThread(ThreadState);
++  if (ThreadState->CallRetStackBase) FEX::Windows::CallRetStack::DestroyThread(ThreadState);
    CTX->DestroyThread(ThreadState);
 +#ifndef FEX_HORIZON
    ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
@@ -3320,7 +3368,7 @@ index 0ffc930..e4cc1a5 100644
      uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
      fextl::set<uint64_t> VolatileInstructions {};
 diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
-index 155403d..7be4adc 100644
+index 155403d..07b3a05 100644
 --- a/Source/Windows/Common/InvalidationTracker.cpp
 +++ b/Source/Windows/Common/InvalidationTracker.cpp
 @@ -1,4 +1,8 @@
@@ -3368,7 +3416,7 @@ index 155403d..7be4adc 100644
          LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
          RWXIntervals.Insert(ProtInterval);
        }
-+#ifdef FEX_NX_GUEST_IMAGE
++#if defined(FEX_HORIZON) || defined(FEX_NX_GUEST_IMAGE)
 +      else {
 +        // A temporary writable import table may now be read-only or RX.
 +        RWXIntervals.Remove(ProtInterval);
@@ -3487,12 +3535,12 @@ index 155403d..7be4adc 100644
      return {};
    }
    const auto RWXResult = RWXIntervals.Query(Address);
-+#ifdef FEX_NX_GUEST_IMAGE
++#if defined(FEX_HORIZON) || defined(FEX_NX_GUEST_IMAGE)
 +  // The decoder caches a range in both directions. Starting after a writable
 +  // page must not label previous writable pages immutable on a backward branch.
 +  if (!RWXResult.Enclosed) {
-+    const auto End = Address + (RWXResult.Size ? std::min(XResult.Size, RWXResult.Size) : XResult.Size);
-+    return {Address, End - Address, false};
++    // Both sizes are distances from Address. Zero on a miss means no next RWX interval.
++    return {Address, RWXResult.Size ? std::min(XResult.Size, RWXResult.Size) : XResult.Size, false};
 +  }
 +#endif
    if (RWXResult.Enclosed) {

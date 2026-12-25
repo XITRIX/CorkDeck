@@ -7,8 +7,20 @@ fixture=r'''
 #include <assert.h>
 #include <string.h>
 #include <pthread.h>
-static int seen, errors, successes, protect_reports, opens, tokens;
+static int seen, errors, successes, protect_reports, opens, tokens, ioctls, first;
 static void wine_nx_runtime_trace(const char *line) {
+    if (strstr(line,"[NT-IOCTL-FIRST]")) {
+        if (!first) assert(strstr(line,"code=80001234 status=c0000002"));
+        ++first;
+        return;
+    }
+    if (strstr(line,"[NT-IOCTL]")) {
+        if (!ioctls) assert(strstr(line,"code=80001234 status=c0000002 count=4000"));
+        if (ioctls==1) assert(strstr(line,"code=00001234 status=c0000002 count=1"));
+        if (ioctls==2) assert(strstr(line,"code=80001234 status=c0000043 count=1"));
+        ++ioctls;
+        return;
+    }
     if (strstr(line,"[NT-OPEN]")) {
         assert(strstr(line,"event_ok=1 mutex_ok=2 denied_token_access_union=00020028"));
         ++opens;
@@ -25,7 +37,7 @@ static void wine_nx_runtime_trace(const char *line) {
         return;
     }
     if (strstr(line,"[NT-QUERY]")) {
-        assert(strstr(line,"syscall=21 class=3 succeeded=2"));
+        assert(strstr(line,successes ? "syscall=21 class=3 succeeded=2" : "syscall=21 class=2 succeeded=1"));
         ++successes;
         return;
     }
@@ -37,6 +49,7 @@ static void wine_nx_runtime_trace(const char *line) {
         if (errors==3) assert(strstr(line,"syscall=23 status=c0000002 count=1 class=2"));
         if (errors==4) assert(strstr(line,"syscall=19 status=c0000002 count=1 class=7"));
         if (errors==5) assert(strstr(line,"syscall=36 status=c0000002 count=1 class=9"));
+        if (errors==6) assert(strstr(line,"syscall=5b status=c00000ef count=1 handles=0"));
         if (errors==48) assert(strstr(line,"untracked errors=8"));
         ++errors;
         return;
@@ -48,7 +61,10 @@ static void wine_nx_runtime_trace(const char *line) {
 ''' + source[source.index('struct nx_sys_result'):source.index('extern int nx_crash_sys_enter')] + r'''
 static void *worker(void *unused) {
     (void)unused;
-    for (unsigned i=0;i<1000;i++) nx_note_result(0x23,0xc0000002,0,0,0);
+    for (unsigned i=0;i<1000;i++) {
+        nx_note_result(0x23,0xc0000002,0,0,0);
+        nx_note_ioctl_error(0xc0000002,0x80001234);
+    }
     return NULL;
 }
 int main(void) {
@@ -72,7 +88,11 @@ int main(void) {
     nx_note_result(0x36,0xc0000002,9,0xabc,0xdef);
     assert(nx_query_class(0x10,1,2,3)==3 && nx_query_class(0x21,1,2,3)==3);
     assert(!nx_query_class(0x10,1,0xffff,3) && !nx_query_class(0x50,1,2,3));
-    for (unsigned i=0;i<NX_STARTUP_ERRORS;i++) nx_note_result(0x100+i,0xc0000022,0,0,0);
+    nx_note_result(0x5b,0xc00000ef,0,0,0);
+    nx_note_ioctl_error(0xc0000002,0x1234);
+    nx_note_ioctl_error(0xc0000043,0x80001234);
+    for (unsigned i=0;i<24;i++) nx_note_ioctl_error(0xc00000a3,i);
+    for (unsigned i=1;i<NX_STARTUP_ERRORS;i++) nx_note_result(0x100+i,0xc0000022,0,0,0);
     assert(!errors);
     nx_note_result(0x40,0,0,0,0);
     nx_note_result(0xba,0,0,0,0);
@@ -91,12 +111,15 @@ int main(void) {
     nx_note_protect(0xc0000005,1,1,0);
     nx_note_protect(0xc0000005,1,1,0);
     nx_note_protect(0xc0000022,1,1,1);
+    nx_note_result(0x21,0,12,2,7);
     nx_note_result(0x21,0,12,3,7);
     nx_note_result(0x21,0,22,3,11);
     nx_note_result(0x21,0,22,1,11);
+    assert(first==16 && !ioctls);
     wine_nx_report_startup_errors();
-    assert(successes==1 && protect_reports==1 && opens==1 && tokens==1);
+    assert(successes==2 && protect_reports==1 && opens==1 && tokens==1);
     assert(errors==NX_STARTUP_ERRORS+1);
+    assert(ioctls==16);
 }
 '''
 with tempfile.TemporaryDirectory() as d:

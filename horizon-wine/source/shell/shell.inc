@@ -2260,19 +2260,62 @@ static int sh_steam_engine( struct launcher *l, struct program *p )
     if (p->machine != 0x014c && !sixty_four) return 0;
     choice = launcher_steam_engine_choice( root, p->path );
     if (!choice || (choice < 0 && !steam_engine_program( p->path ))) return 0;
-    if (steam_engine_ready_for( root, sixty_four )) return 0;
+    int ready = steam_engine_ready_for( root, sixty_four );
+#ifdef __SWITCH2__
+    if (ready && (!sixty_four || (steam_engine_folder( root, folder ) && steam_engine_sdl64_ready( folder )))) return 0;
+#else
+    if (ready) return 0;
+#endif
     launcher_log( "[SHELL] \"%s\" needs Valve's %s Steam client engine; fetching it",
                   p->title, sixty_four ? "x64" : "x86" );
     error = steam_prerequisites_fetch_ui( ui, root, STEAM_PREREQ_STEAM_ENGINE );
     if (error == STEAM_PREREQ_CANCELLED) return -1;
     if (!error && !steam_engine_folder( root, folder )) error = STEAM_PREREQ_PATH;
-    for (i = 0; !error && i < STEAM_ENGINE_FILES; i++)
+    for (i = 0; !ready && !error && i < STEAM_ENGINE_FILES; i++)
     {
         snprintf( target, sizeof(target), "%s/%s", folder, steam_engine_files[i].name );
         error = steam_prereq_extract( root, STEAM_PREREQ_STEAM_ENGINE, steam_engine_files[i].name, target,
                                       steam_engine_files[i].size, steam_engine_files[i].sha256 );
     }
-    /* Sixty-five megabytes for fifty: the package is not kept. */
+#ifdef __SWITCH2__
+    /* Extract service components only from an already downloaded package.
+     * Keep an existing offline client usable even if these files are absent. */
+    if (!error)
+    {
+        int missing = steam_engine_service_missing( folder, 1 );
+        if (missing < 0) launcher_log( "[SHELL] Steam service package conflict or path error" );
+        for (i = 0; missing > 0 && i < STEAM_ENGINE_SERVICE_FILES; ++i)
+        {
+            const struct steam_engine_file *file = &steam_engine_service_files[i];
+            unsigned int result;
+            if (!(missing & (1 << i))) continue;
+            snprintf( target, sizeof(target), "%s/%s", folder, file->name );
+            result = steam_prereq_extract( root, STEAM_PREREQ_STEAM_ENGINE, file->name, target,
+                                           file->size, file->sha256 );
+            if (result)
+            {
+                launcher_log( "[SHELL] Optional Steam service file %s unavailable, error %u", file->name, result );
+                break;
+            }
+        }
+    }
+    /* A missing optional module must not disable an otherwise usable client
+     * offline. On an upgrade, only extract the new file. */
+    if (sixty_four && (!error || ready))
+    {
+        unsigned int sdl_error = error;
+        if (!sdl_error && !steam_engine_sdl64_target( folder, target, 1 )) sdl_error = STEAM_PREREQ_PATH;
+        if (!sdl_error) sdl_error = steam_prereq_extract( root, STEAM_PREREQ_STEAM_ENGINE, steam_engine_sdl64.name,
+                                                          target, steam_engine_sdl64.size, steam_engine_sdl64.sha256 );
+        if (sdl_error) launcher_log( "[SHELL] Optional 64-bit Steam SDL3 unavailable, error %u", sdl_error );
+        if (ready)
+        {
+            if (!error) steam_prereq_discard( root, STEAM_PREREQ_STEAM_ENGINE );
+            return 0;
+        }
+    }
+#endif
+    /* The package is not kept. */
     if (!error) steam_prereq_discard( root, STEAM_PREREQ_STEAM_ENGINE );
     if (!error && !steam_engine_ready_for( root, sixty_four )) error = STEAM_PREREQ_PROBE_MISSING;
     launcher_log( "[SHELL] Valve's Steam client engine for \"%s\": error %u", p->title, error );

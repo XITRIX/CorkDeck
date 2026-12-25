@@ -5,7 +5,8 @@ import tempfile
 
 horizon_wine = Path(__file__).resolve().parents[1]
 source = (horizon_wine / 'source/fex_exceptions.c').read_text().replace(
-    '__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();')
+    '__asm__( "mrs %0, tpidrro_el0" : "=r"(tls) );', 'tls = (uintptr_t)pthread_self();').replace(
+    'pthread_join( pending[i], NULL )', 'mock_join( pending[i], NULL )')
 tests = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -21,7 +22,7 @@ Result __real_threadCreate(Thread *t, ThreadFunc entry, void *arg, void *stack, 
 {
     (void)stack; (void)size; (void)priority; (void)core;
     if (fail_create) return 1;
-    *t = (Thread){.entry = entry, .arg = arg};
+    *t = (Thread){.entry = entry, .arg = arg, .stack_mem=t, .stack_sz=size, .handle=7};
     return 0;
 }
 Result __real_threadClose(Thread *t)
@@ -60,6 +61,40 @@ static void empty(void)
     for (i = 0; i < FEX_EXCEPTION_SLOTS; i++)
         assert(!wine_nx_fex_exception_slots[i].tls && !wine_nx_fex_exception_slots[i].dump);
 }
+#ifdef __SWITCH2__
+static int signaled, finished;
+Result svcWaitSynchronization(int *idx, const unsigned *handle, int count, uint64_t timeout)
+{
+    assert(count==1 && *handle==7 && timeout==0);
+    *idx=0;
+    return !signaled;
+}
+static void *library_worker(void *arg) { return arg; }
+static void trampoline(void *arg)
+{
+    assert(library_worker(arg)==arg);
+    __atomic_add_fetch(&finished,1,__ATOMIC_RELEASE);
+}
+int __real_pthread_create(pthread_t *tid, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
+{
+    Thread *t=arg;
+    assert(!attr && fn==library_worker);
+    if (__wrap_threadCreate(t, trampoline, arg, NULL, 131072, 0, 0)) return 1;
+    t->started=1;
+    assert(!pthread_create(&t->native, NULL, run, t));
+    *tid=t->native;
+    return 0;
+}
+int mock_join(pthread_t tid, void **result)
+{
+    assert(!result && !pthread_mutex_trylock(&slots_lock));
+    pthread_mutex_unlock(&slots_lock);
+    for (struct exception_thread *p=exception_threads;p;p=p->next)
+        if (p->started && pthread_equal(p->tid,tid))
+            return __wrap_threadClose(p->thread);
+    abort();
+}
+#endif
 int main(void)
 {
     Thread threads[FEX_EXCEPTION_SLOTS + 1];
@@ -82,12 +117,44 @@ int main(void)
     publish_slot(b, 1234);
     pthread_mutex_unlock(&slots_lock);
     assert(a->tls == UINTPTR_MAX && a->dump && b->tls == 1234);
+#ifdef __SWITCH2__
+    unsigned handle;
+    uintptr_t fn;
+    size_t size;
+    assert(wine_nx_borrowed_stack((uintptr_t)threads,1,&handle,&fn,&size));
+    assert(handle==7 && fn==(uintptr_t)entry && size==16384);
+    assert(!wine_nx_borrowed_stack((uintptr_t)threads-1,1,&handle,&fn,&size));
+    pthread_mutex_lock(&slots_lock);
+    assert(!wine_nx_borrowed_stack((uintptr_t)threads,1,&handle,&fn,&size));
+    pthread_mutex_unlock(&slots_lock);
+#endif
     fail_close = 1;
     assert(__wrap_threadClose(&threads[0]) && a->dump && b->dump);
     fail_close = 0;
     assert(!__wrap_threadClose(&threads[0]) && b->tls == 1234 && b->dump);
+#ifdef __SWITCH2__
+    assert(!wine_nx_borrowed_stack((uintptr_t)threads,1,&handle,&fn,&size));
+#endif
     assert(!__wrap_threadClose(&threads[1]));
     empty();
+#ifdef __SWITCH2__
+    pthread_t tid;
+    fail_create=1;
+    assert(__wrap_pthread_create(&tid,NULL,library_worker,threads) && !creating_pthread);
+    fail_create=0;
+    for (i=0;i<4;i++) assert(!__wrap_pthread_create(&tid,NULL,library_worker,&threads[i]));
+    while (__atomic_load_n(&finished,__ATOMIC_ACQUIRE)!=4) sched_yield();
+    assert(!mock_join(tid,NULL)); /* an ordinary library join */
+    assert(!__wrap_threadCreate(&threads[4],entry,NULL,NULL,16384,0,0));
+    assert(wine_nx_borrowed_stack((uintptr_t)threads,1,&handle,&fn,&size));
+    assert(fn==(uintptr_t)library_worker);
+    assert(wine_nx_join_finished_pthreads()==-1);
+    signaled=1;
+    assert(wine_nx_join_finished_pthreads()==3);
+    assert(wine_nx_join_finished_pthreads()==0);
+    assert(!__wrap_threadClose(&threads[4]));
+    empty();
+#endif
     for (n = 0; n < 128; n++)
     {
         for (i = 0; i < 4; i++)

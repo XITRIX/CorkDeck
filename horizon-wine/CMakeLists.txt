@@ -34,10 +34,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Compile Wine's own object lifetime and wait algorithms into both hosts.
 set(WINE_SERVER_CORE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_core.inc")
 set(WINE_SERVER_TABLE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_table.inc")
-add_custom_command(OUTPUT "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}"
-    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_core.py" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}"
+set(WINE_SERVER_PIPE "${CMAKE_CURRENT_BINARY_DIR}/wine_server_pipe.inc")
+add_custom_command(OUTPUT "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}" "${WINE_SERVER_PIPE}"
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_core.py" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}" "${WINE_SERVER_PIPE}"
     DEPENDS tools/wine_server_core.py ../server/object.h ../server/object.c
-            ../server/handle.c ../server/thread.c ../server/event.c ../server/semaphore.c ../server/mutex.c VERBATIM)
+            ../server/named_pipe.c ../server/handle.c ../server/process.c ../server/thread.c ../server/event.c ../server/semaphore.c ../server/mutex.c VERBATIM)
 set(WINE_SERVER_CONTEXT "${CMAKE_CURRENT_BINARY_DIR}/wine_server_context.inc")
 add_custom_command(OUTPUT "${WINE_SERVER_CONTEXT}"
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_context.py" "${WINE_SERVER_CONTEXT}"
@@ -54,7 +55,7 @@ set(WINE_SERVER_HOOK "${CMAKE_CURRENT_BINARY_DIR}/wine_server_hook.inc")
 add_custom_command(OUTPUT "${WINE_SERVER_HOOK}"
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/wine_server_hook.py" "${WINE_SERVER_HOOK}"
     DEPENDS tools/wine_server_hook.py ../server/hook.c VERBATIM)
-add_custom_target(wine-server-core DEPENDS "${WINE_SERVER_HOOK}" "${WINE_SERVER_CONTEXT}" "${WINE_SERVER_ATOM}" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}" "${WINE_SERVER_IMAGE}")
+add_custom_target(wine-server-core DEPENDS "${WINE_SERVER_HOOK}" "${WINE_SERVER_CONTEXT}" "${WINE_SERVER_ATOM}" "${WINE_SERVER_CORE}" "${WINE_SERVER_TABLE}" "${WINE_SERVER_PIPE}" "${WINE_SERVER_IMAGE}")
 
 add_library(wine-horizon OBJECT
     ../dlls/ntdll/unix/horizon.c
@@ -980,7 +981,8 @@ if(WINE_NX_FEX)
     target_compile_definitions(wine-nx-runtime PRIVATE WINE_NX_FEX)
     target_link_options(wine-nx-runtime PRIVATE "-Wl,--wrap=__libnx_exception_entry")
     if(NINTENDO_SWITCH2)
-        target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=threadCreate -Wl,--wrap=threadClose)
+        target_link_options(wine-nx-runtime PRIVATE -Wl,--wrap=threadCreate -Wl,--wrap=threadClose
+                                                    -Wl,--wrap=pthread_create)
     endif()
 endif()
 

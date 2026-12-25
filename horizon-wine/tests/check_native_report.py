@@ -168,7 +168,7 @@ int main(void)
     delay_start=0;
     assert(nx_native_report_stop() && !handles);
     assert(strstr(logdata,"tid=100 value=765 step=leaving") && !strstr(logdata,"over limit"));
-    assert(strstr(logdata,"tid=255 value=0 step=retired") && strstr(logdata,"lr=bbb"));
+    assert(strstr(logdata,"tid=511 value=0 step=retired") && strstr(logdata,"lr=bbb"));
     puts("Native report: isolated writes, early and coalesced wakes, shutdown and seven startup failures passed");
 }
 '''

@@ -48,6 +48,9 @@ int main(void)
     draws = 1; assert(!request(chain_target, cmd)); draws = 0;
     chain_depth = 1; assert(!request(chain_target, cmd)); chain_depth = 0;
     assert(request("other.exe", "other.exe --start"));
+    assert(request("switch/wine/steamworks-local/valve-client/bin/STEAMSERVICE.EXE","SteamService.exe")==-1);
+    assert(request("steamworks-local/valve-client/bin/SteamService.exe","")==-1);
+    assert(!strcmp(chain_child,"other.exe"));
     assert(!request(chain_target, "game.exe") && !strcmp(chain_child,"other.exe"));
     assert(request(chain_target, cmd));
     assert(!strcmp(chain_child_args, "/mode \"test case\""));

@@ -68,12 +68,57 @@ static void test_reply(void)
         free( data );
     }}
 }}
+static void test_private_image( const char *path, const char *invalid )
+{{
+    struct horizon_x86_space a = {{0}}, b = {{0}};
+    struct pe_image_info info = {{0}};
+    int fd = open( path, O_RDONLY );
+    assert( fd != -1 && lseek( fd, 7, SEEK_SET ) == 7 );
+    horizon_process_machine = IMAGE_FILE_MACHINE_AMD64;
+    unsigned int status = horizon_x86_stage_image( fd, 76, 80, &a, &info );
+    if (status) fprintf(stderr, "stage failed %08x\\n",status);
+    assert(!status);
+    assert(!horizon_x86_stage_image( fd, 84, 88, &b, &info ));
+    assert(lseek(fd,0,SEEK_CUR)==7);
+    close(fd);
+    assert(horizon_process_machine==IMAGE_FILE_MACHINE_AMD64 && info.machine==IMAGE_FILE_MACHINE_I386);
+    assert(a.image.base==b.image.base && a.image.data!=b.image.data && !memcmp(a.image.data,"MZ",2));
+    assert(!memcmp(a.image.data,b.image.data,a.image.size));
+    assert(horizon_x86_translate(&a,a.entry,1,HX_EXEC));
+    assert(!horizon_x86_translate(&a,a.image.base,1,HX_WRITE));
+    assert(!horizon_x86_translate(&a,0x100000000ull+a.entry,1,HX_READ));
+    assert(!horizon_x86_translate(&a,a.entry,(size_t)-1,HX_READ));
+    assert(!horizon_x86_translate(&a,a.stack_top-1,2,HX_WRITE));
+    assert(!horizon_x86_translate(&a,a.stack.base-1,1,HX_WRITE));
+    TEB32 *ta=horizon_x86_translate(&a,a.teb,sizeof(TEB32),HX_WRITE);
+    TEB32 *tb=horizon_x86_translate(&b,b.teb,sizeof(TEB32),HX_WRITE);
+    assert(ta && tb && ta!=tb && ta->Peb==tb->Peb && ta->Tib.Self==a.teb);
+    assert(ta->ClientId.UniqueProcess==76 && tb->ClientId.UniqueProcess==84);
+    PEB32 *peb=horizon_x86_translate(&a,ta->Peb,sizeof(PEB32),HX_READ);
+    assert(peb && peb->ImageBaseAddress==info.base);
+    ta->LastErrorValue=1234;
+    assert(!tb->LastErrorValue);
+    unsigned *sa=horizon_x86_translate(&a,a.stack_top-4,4,HX_WRITE);
+    unsigned *sb=horizon_x86_translate(&b,b.stack_top-4,4,HX_READ);
+    assert(sa && sb && sa!=sb && !*sb);
+    *sa=0x5a5a;
+    assert(!*sb);
+    fd=open(invalid,O_RDONLY);
+    assert(fd!=-1 && horizon_x86_stage_image(fd,76,80,&a,&info));
+    close(fd);
+    assert(*sa==0x5a5a && ta->LastErrorValue==1234);
+    horizon_x86_release(&a);
+    assert(!horizon_x86_translate(&a,0x400000,1,HX_READ));
+    assert(horizon_x86_translate(&b,b.entry,1,HX_EXEC));
+    horizon_x86_release(&b);
+}}
 int main( int argc, char **argv )
 {{
     int i;
 
     test_reply();
     if (argc < 2) return 2;
+    if (argc==4 && !strcmp(argv[1],"private")) {{ test_private_image(argv[2],argv[3]); return 0; }}
     horizon_process_machine = strtoul( argv[1], NULL, 16 );
     for (i = 2; i < argc; i++)
     {{
@@ -171,6 +216,14 @@ with tempfile.TemporaryDirectory(prefix='wine-nx-image-info-') as tmp:
     pe64(tmp / 'amd64.dll', 0x8664, builtin=True)
     pe64(tmp / 'arm64x.dll', 0xaa64, hybrid=True, builtin=True)
     pe64(tmp / 'truncated-cfg.dll', 0xaa64, hybrid=True, truncate_cfg=True)
+
+    damaged = (tmp / 'aligned.exe').read_bytes()[:-512]
+    (tmp / 'short.exe').write_bytes(damaged)
+    for invalid in ('short.exe', 'amd64.dll', 'wraps.exe', 'flat.exe'):
+        subprocess.run([tmp / 'test', 'private', tmp / 'aligned.exe', tmp / invalid],check=True)
+    if real := os.environ.get('WINE_NX_PE32_HELPER'):
+        subprocess.run([tmp / 'test', 'private', real, tmp / 'short.exe'],check=True)
+        print("Private x86 helper image and independent process environments passed")
 
     def run(machine, labels, paths):
         out = subprocess.run([str(tmp / 'test'), f'{machine:x}'] + [str(p) for p in paths], check=True,

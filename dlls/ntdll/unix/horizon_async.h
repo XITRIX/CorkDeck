@@ -41,6 +41,8 @@
 #define HORIZON_ASYNC_ACCEPT      1  /* accept(): the server makes a new socket */
 #define HORIZON_ASYNC_ACCEPT_INTO 2  /* AcceptEx: the server accepts into the socket given */
 #define HORIZON_ASYNC_CONNECT     3  /* ConnectEx: the server waits for the connection to be made */
+#define HORIZON_ASYNC_PIPE_LISTEN 4
+#define HORIZON_ASYNC_PIPE_READ   5
 
 #define HORIZON_ASYNC_STATUS_ALERTED   0x00000101u  /* the operation is to be done now */
 #define HORIZON_ASYNC_STATUS_CANCELLED 0xc0000120u
@@ -56,6 +58,8 @@ struct horizon_async
     struct horizon_async *next;
     unsigned int id;           /* the wait handle the client knows it by */
     unsigned int apc_id;       /* the system APC running it, while it runs */
+    unsigned int owner_pid;    /* handles and client pointers are process-relative */
+    struct horizon_server_object *listener; /* borrowed only while queued, cancelled on close */
     unsigned int owner_tid;    /* the thread that started it, which runs its callback */
     unsigned int sock;         /* the socket it waits on */
     int direction;
@@ -126,33 +130,33 @@ static inline void horizon_async_free( struct horizon_async *async )
     free( async );
 }
 
-static inline struct horizon_async *horizon_async_find_id( const struct horizon_async_list *list, unsigned int id )
+static inline struct horizon_async *horizon_async_find_id( const struct horizon_async_list *list, unsigned int pid, unsigned int id )
 {
     struct horizon_async *async;
 
     if (!id) return NULL;
-    for (async = list->head; async; async = async->next) if (async->id == id) return async;
+    for (async = list->head; async; async = async->next) if (async->owner_pid == pid && async->id == id) return async;
     return NULL;
 }
 
-static inline struct horizon_async *horizon_async_find_apc( const struct horizon_async_list *list,
+static inline struct horizon_async *horizon_async_find_apc( const struct horizon_async_list *list, unsigned int pid,
                                                             unsigned int apc_id )
 {
     struct horizon_async *async;
 
     if (!apc_id) return NULL;
     for (async = list->head; async; async = async->next)
-        if (async->state == HORIZON_ASYNC_RUNNING && async->apc_id == apc_id) return async;
+        if (async->owner_pid == pid && async->state == HORIZON_ASYNC_RUNNING && async->apc_id == apc_id) return async;
     return NULL;
 }
 
 /* get_async_result names an async by the client's own pointer to it. */
-static inline struct horizon_async *horizon_async_find_user( const struct horizon_async_list *list,
+static inline struct horizon_async *horizon_async_find_user( const struct horizon_async_list *list, unsigned int pid,
                                                              unsigned long long user )
 {
     struct horizon_async *async;
 
-    for (async = list->head; async; async = async->next) if (async->data.user == user) return async;
+    for (async = list->head; async; async = async->next) if (async->owner_pid == pid && async->data.user == user) return async;
     return NULL;
 }
 
@@ -177,19 +181,19 @@ static inline void horizon_async_run( struct horizon_async_list *list, struct ho
 /* The one to run next on this thread: one the thread started, or one that has
  * waited stale ticks for a thread that has not waited since. Windows does the
  * I/O in no thread of the program's; Wine interrupts the thread that started
- * it with a signal, which Horizon has no way to do, and any thread can run the
+ * it with a signal, which Horizon has no way to do, and another thread in the same process can run the
  * client's side of it -- it reads into the program's buffers and writes the
  * status block, which is the same from every thread. */
-static inline struct horizon_async *horizon_async_ready_for( const struct horizon_async_list *list,
+static inline struct horizon_async *horizon_async_ready_for( const struct horizon_async_list *list, unsigned int pid,
                                                              unsigned int tid, unsigned long long now,
                                                              unsigned long long stale )
 {
     struct horizon_async *async;
 
     for (async = list->head; async; async = async->next)
-        if (async->state == HORIZON_ASYNC_READY && async->owner_tid == tid) return async;
+        if (async->owner_pid == pid && async->state == HORIZON_ASYNC_READY && async->owner_tid == tid) return async;
     for (async = list->head; async; async = async->next)
-        if (async->state == HORIZON_ASYNC_READY && now - async->ready_at >= stale) return async;
+        if (async->owner_pid == pid && async->state == HORIZON_ASYNC_READY && now - async->ready_at >= stale) return async;
     return NULL;
 }
 
@@ -212,30 +216,31 @@ static inline int horizon_async_any_queued( const struct horizon_async_list *lis
     struct horizon_async *async;
 
     for (async = list->head; async; async = async->next)
-        if (async->state == HORIZON_ASYNC_QUEUED || async->state == HORIZON_ASYNC_READY) return 1;
+        if (async->state == HORIZON_ASYNC_READY ||
+            (async->state == HORIZON_ASYNC_QUEUED && async->kind != HORIZON_ASYNC_PIPE_LISTEN)) return 1;
     return 0;
 }
 
 /* The oldest one waiting on this socket in this direction, and only if none
  * before it is still being run: the next recv must not overtake the one whose
  * callback is still reading. */
-static inline struct horizon_async *horizon_async_next_queued( const struct horizon_async_list *list,
+static inline struct horizon_async *horizon_async_next_queued( const struct horizon_async_list *list, unsigned int pid,
                                                                unsigned int sock, int direction )
 {
     struct horizon_async *async;
 
     for (async = list->head; async; async = async->next)
     {
-        if (async->sock != sock || async->direction != direction) continue;
-        if (async->state == HORIZON_ASYNC_QUEUED) return async;
-        if (async->state == HORIZON_ASYNC_READY || async->state == HORIZON_ASYNC_RUNNING) return NULL;
+        if (async->owner_pid != pid || async->sock != sock || async->direction != direction) continue;
+        /* DIRECT is also in flight until ntdll reports its result. */
+        return async->state == HORIZON_ASYNC_QUEUED ? async : NULL;
     }
     return NULL;
 }
 
 /* Whether anything on this socket is waiting for it to be ready, in either
  * direction; the poller only watches sockets something is waiting on. */
-static inline int horizon_async_waiting_on( const struct horizon_async_list *list, unsigned int sock,
+static inline int horizon_async_waiting_on( const struct horizon_async_list *list, unsigned int pid, unsigned int sock,
                                             int *read, int *write )
 {
     struct horizon_async *async;
@@ -243,7 +248,7 @@ static inline int horizon_async_waiting_on( const struct horizon_async_list *lis
     *read = *write = 0;
     for (async = list->head; async; async = async->next)
     {
-        if (async->sock != sock || async->state != HORIZON_ASYNC_QUEUED) continue;
+        if (async->owner_pid != pid || async->sock != sock || async->state != HORIZON_ASYNC_QUEUED) continue;
         if (async->direction == HORIZON_ASYNC_READ) *read = 1;
         else *write = 1;
     }
@@ -277,7 +282,7 @@ static inline unsigned int horizon_async_completion( const struct horizon_async 
  * Cancelled, they end STATUS_CANCELLED. When the socket is closed, a recv or
  * send ends as server/async.c's free_async_queue ends it, STATUS_HANDLES_CLOSED,
  * and an accept as server/sock.c's sock_close_handle ends it, cancelled. */
-static inline unsigned int horizon_async_cancel( struct horizon_async_list *list, unsigned int sock,
+static inline unsigned int horizon_async_cancel( struct horizon_async_list *list, unsigned int pid, unsigned int sock,
                                                  unsigned long long iosb, unsigned int tid,
                                                  unsigned long long now, int closing )
 {
@@ -286,6 +291,7 @@ static inline unsigned int horizon_async_cancel( struct horizon_async_list *list
 
     for (async = list->head; async; async = async->next)
     {
+        if (async->owner_pid != pid) continue;
         if (async->sock != sock && !(async->kind == HORIZON_ASYNC_ACCEPT_INTO && async->accept_into == sock))
             continue;
         if (iosb && async->data.iosb != iosb) continue;

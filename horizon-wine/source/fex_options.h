@@ -56,7 +56,7 @@ static const struct nx_fex_option nx_fex_options[NX_FEX_OPTION_COUNT] =
       { "250", "500", "1000", "2500", "5000", "10000", "20000" } },
     { NX_FEX_SMC, "FEX_SMCCHECKS",
 #ifdef __SWITCH2__
-      "Automatic checks writable code for managed x86 and fixed-address x86 programs that need address translation. Full checks every instruction.",
+      "Automatic checks writable code for x64, managed x86 and fixed-address x86 programs that need address translation. Full checks every instruction.",
       0, 3, 4, { "none", "mtrack", "full", "auto" }, { "None", "MTrack", "Full", "Automatic" } },
 #else
       "Checks translated code for self-modification. MTrack is the normal page-tracking mode; Full validates every execution and is slow.",
@@ -147,8 +147,8 @@ static inline const char *nx_fex_runtime_value( const struct nx_fex_option *opti
     return option->values[choice];
 }
 
-static inline const char *nx_fex_program_value( const struct nx_fex_option *option,
-                                               const char *configured, int aliased, int managed_x86 )
+static inline const char *nx_fex_program_value( const struct nx_fex_option *option, const char *configured,
+                                               int amd64, int aliased, int managed_x86 )
 {
 #ifdef __SWITCH2__
     /* DroidDeck 31e606c5, droiddeck-game-env DOTNET_FEX. Use the CLR
@@ -167,7 +167,9 @@ static inline const char *nx_fex_program_value( const struct nx_fex_option *opti
         }
     }
 #endif
-    return nx_fex_runtime_value( option, configured, aliased || managed_x86 );
+    /* ARM64EC runs x64 code without a PE32 alias. Keep FEX's MTrack
+     * default there even when the image has no CLR header. */
+    return nx_fex_runtime_value( option, configured, amd64 || aliased || managed_x86 );
 }
 
 #endif

@@ -391,6 +391,10 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
     if (class < ARRAY_SIZE(info_len)) len = info_len[class];
     if (retlen) *retlen = len;
     if (length < len) return STATUS_BUFFER_TOO_SMALL;
+#ifdef __SWITCH2__
+    if (!info && length && (class == TokenUser || class == TokenOwner || class == TokenPrimaryGroup))
+        return STATUS_ACCESS_VIOLATION;
+#endif
 
     switch (class)
     {
@@ -398,7 +402,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_START_REQ( get_token_sid )
         {
             TOKEN_USER *tuser = info;
-            PSID sid = tuser + 1;
+            PSID sid = tuser ? tuser + 1 : NULL;
             DWORD sid_len = length < sizeof(TOKEN_USER) ? 0 : length - sizeof(TOKEN_USER);
 
             req->handle = wine_server_obj_handle( token );
@@ -423,6 +427,9 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         TOKEN_GROUPS *groups = info;
         ULONG i, count, needed_size;
 
+#ifdef __SWITCH2__
+        if (length && !buffer) return STATUS_NO_MEMORY;
+#endif
         SERVER_START_REQ( get_token_groups )
         {
             req->handle = wine_server_obj_handle( token );
@@ -433,6 +440,9 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
             count = reply->attr_len / sizeof(unsigned int);
             needed_size = offsetof( TOKEN_GROUPS, Groups[count] ) + reply->sid_len;
             if (status == STATUS_SUCCESS && needed_size > length) status = STATUS_BUFFER_TOO_SMALL;
+#ifdef __SWITCH2__
+            if (status == STATUS_SUCCESS && !groups) status = STATUS_ACCESS_VIOLATION;
+#endif
 
             if (status == STATUS_SUCCESS)
             {
@@ -460,7 +470,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_START_REQ( get_token_sid )
         {
             TOKEN_PRIMARY_GROUP *tgroup = info;
-            PSID sid = tgroup + 1;
+            PSID sid = tgroup ? tgroup + 1 : NULL;
             DWORD sid_len = length < sizeof(TOKEN_PRIMARY_GROUP) ? 0 : length - sizeof(TOKEN_PRIMARY_GROUP);
 
             req->handle = wine_server_obj_handle( token );
@@ -494,7 +504,7 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
         SERVER_START_REQ( get_token_sid )
         {
             TOKEN_OWNER *towner = info;
-            PSID sid = towner + 1;
+            PSID sid = towner ? towner + 1 : NULL;
             DWORD sid_len = length < sizeof(TOKEN_OWNER) ? 0 : length - sizeof(TOKEN_OWNER);
 
             req->handle = wine_server_obj_handle( token );

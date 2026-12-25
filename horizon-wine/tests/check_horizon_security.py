@@ -79,6 +79,7 @@ static struct horizon_server_handle_entry *horizon_server_create_handle_locked(i
  object->type=type;live_objects++;
  return horizon_server_create_handle_for_object_locked(object);
 }
+#define horizon_open_current_process_locked() horizon_server_create_handle_locked(HORIZON_SERVER_OBJECT_PROCESS)
 static void close_handle(unsigned handle) {
  struct horizon_server_handle_entry *entry=horizon_server_find_handle_locked(handle);assert(entry);
  struct horizon_server_object *object=entry->object;entries[handle-1]=NULL;free(entry);
@@ -125,6 +126,12 @@ int main(void) {
  assert(!status()&&payload_size==28&&payload[0]==1&&payload[1]==5);
  unsigned expected[5]={21,0,0,0,1000};assert(!memcmp(payload+8,expected,sizeof(expected)));
  query.which_sid=4;horizon_server_handle_registry_user(&connection,(void *)&query);
+ assert(!status()&&payload_size==28&&!memcmp(payload+8,expected,sizeof(expected)));
+ query.which_sid=5;horizon_server_handle_registry_user(&connection,(void *)&query);
+ expected[4]=513;
+ assert(!status()&&payload_size==28&&!memcmp(payload+8,expected,sizeof(expected)));
+ expected[4]=1000;
+ query.which_sid=99;horizon_server_handle_registry_user(&connection,(void *)&query);
  assert(status()==HORIZON_STATUS_NOT_IMPLEMENTED&&!payload_size);query.which_sid=1;
  request.access=0;request.attributes=0;
  horizon_server_handle_open_token(&connection,(void *)&request);unsigned no_query=opened();assert(!status());

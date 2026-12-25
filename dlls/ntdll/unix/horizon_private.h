@@ -24,6 +24,8 @@ extern ULONG_PTR horizon_get_system_affinity_mask(void);
 extern void horizon_continue_native_context( const CONTEXT *context ) __attribute__((noreturn));
 extern __thread unsigned int horizon_name_resume_pending;
 extern unsigned int horizon_query_process_debug( unsigned int handle, PROCESSINFOCLASS cls, void *out );
+#define HORIZON_PROCESS_IMAGE_CHARS 640
+extern void horizon_record_process_image( const UNICODE_STRING *name );
 extern unsigned int horizon_process_snapshot( unsigned int pid, const WCHAR *name, unsigned int chars,
                                               BOOL extended, void *info, ULONG size, ULONG *length );
 #endif
@@ -70,6 +72,7 @@ extern void *horizon_anon_mmap_fixed( void *start, size_t size, int prot, int fl
 extern void *horizon_alloc_aligned_data( size_t size, uintptr_t limit );
 extern void *horizon_anon_mmap_alloc( size_t size, int prot );
 extern int horizon_pipe( int fd[2] );
+extern int horizon_duplex_pipe_fd( int fd );
 extern void horizon_server_queue_fd( int fd, unsigned int handle );
 extern int horizon_server_take_client_fd( unsigned int *handle );
 extern unsigned int horizon_server_protocol_version(void);

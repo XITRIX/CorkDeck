@@ -31,7 +31,9 @@ static size_t offset;
 
 /* Single-use slots keep thread startup and teardown independent of SD
  * latency. A stalled producer must never block the fault/terminal slots. */
-enum { WORKER_LIMIT = 256 };
+/* Allow a full EC launch sample after client initialization and teardown
+ * records. Exception and terminal records always have separate slots. */
+enum { WORKER_LIMIT = 512 };
 static struct worker_event {
     atomic_bool ready;
     unsigned int tid;

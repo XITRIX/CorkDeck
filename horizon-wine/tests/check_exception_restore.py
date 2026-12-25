@@ -36,12 +36,14 @@ def restore_asm(name):
     return ''.join(line.replace('%0', 'x0') + '\\n' for line in lines)
 
 
-capture = ['stp x0, x1, [sp, #-16]!', 'adrp x0, _captured@PAGE', 'add x0, x0, _captured@PAGEOFF',
-           'ldr x1, [sp]', 'str x1, [x0]', 'ldr x1, [sp, #8]', 'str x1, [x0, #8]']
+# Leave the 16 bytes below the resumed SP untouched until we have sampled them.
+capture = ['stp x0, x1, [sp, #-32]!', 'adrp x0, _captured@PAGE', 'add x0, x0, _captured@PAGEOFF',
+           'ldr x1, [sp]', 'str x1, [x0]', 'ldr x1, [sp, #8]', 'str x1, [x0, #8]',
+           'ldr x1, [sp, #16]', 'str x1, [x0, #264]', 'ldr x1, [sp, #24]', 'str x1, [x0, #784]']
 capture += [f'stp x{r}, x{r + 1}, [x0, #{8 * r}]' for r in range(2, 30, 2)]
-capture += ['str x30, [x0, #240]', 'add x1, sp, #16', 'str x1, [x0, #248]', 'mrs x1, nzcv', 'str x1, [x0, #256]']
+capture += ['str x30, [x0, #240]', 'add x1, sp, #32', 'str x1, [x0, #248]', 'mrs x1, nzcv', 'str x1, [x0, #256]']
 capture += [f'stp q{q}, q{q + 1}, [x0, #{272 + 16 * q}]' for q in range(0, 32, 2)]
-capture += ['add sp, sp, #16', 'adrp x0, _back@PAGE', 'add x0, x0, _back@PAGEOFF', 'mov w1, #1', 'b _longjmp']
+capture += ['add sp, sp, #32', 'adrp x0, _back@PAGE', 'add x0, x0, _back@PAGEOFF', 'mov w1, #1', 'b _longjmp']
 
 program = r'''
 #include <setjmp.h>
@@ -90,12 +92,18 @@ static void run( const char *name, void (*restore)( ThreadExceptionDump * ), uns
     dump.fp = 0x2900000000000029ull;
     dump.lr = 0x3000000000000030ull;
     dump.sp = ((uintptr_t)stack + sizeof(stack)) & ~(uintptr_t)15;
+    memset( (void *)(dump.sp - 16), 0x5a, 16 );
     dump.pc = (uintptr_t)capture;
     dump.pstate = 0x60000000;  /* Z and C */
     for (i = 0; i < 32; i++) dump.fpu_gprs[i] = (unsigned __int128)(0x5100u + i) << 64 | (0x7700u + i);
 
     if (!setjmp( back )) restore( &dump );
 
+    if (captured[33] != 0x5a5a5a5a5a5a5a5aULL || captured[98] != 0x5a5a5a5a5a5a5a5aULL)
+    {
+        printf( "%s: modified the stack below the resumed SP\n", name );
+        failures++;
+    }
     for (i = 0; i < 29; i++)
     {
         uint64_t want = i == given_up ? dump.pc : dump.cpu_gprs[i];

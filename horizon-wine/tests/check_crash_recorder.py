@@ -31,7 +31,8 @@ typedef int AppletHookType, AppletHookCookie;
 #define armTicksToNs(t) (t)
 static uint64_t now = 1, stack[4] __attribute__((aligned(16)));
 static uint64_t armGetSystemTick(void) { return now; }
-static unsigned threadGetCurHandle(void) { return 12; }
+static unsigned handle_now=12;
+static unsigned threadGetCurHandle(void) { return handle_now; }
 static void svcSleepThread(int delay) { now += delay; }
 static int svcQueryMemory(MemoryInfo *m,u32 *page,uint64_t addr) {
     (void)page;
@@ -62,6 +63,145 @@ static void *worker_invalidation(void *unused) {
 }
 int main(int argc, char **argv) {
     nx_crash_start();
+    if (argc > 1 && !strcmp(argv[1],"ec-wait")) {
+        nx_crash_fex_start();
+        handle_now=13;
+        nx_crash_image("Example.exe",0x140000000,0x20000);
+        assert(nx_crash_ec_worker_start(148,0x140012340));
+        nx_crash_ec_wait(148,"early",42);
+        assert(!atomic_load(&ec_first_wait));
+        nx_crash_fex_compile(0x140012340,0x9876,0);
+        nx_crash_ec_wait(7,"wrong",42);
+        assert(!atomic_load(&ec_first_wait));
+        uint64_t first=now;
+        for (int i=0;i<10;i++,now++) nx_crash_ec_wait(148,"queued",42);
+        assert(ec_queued==4 && atomic_load(&ec_first_wait)==first);
+        assert(!ec_launch_interval(now));
+        handle_now=12;
+        ec_entry=ec_tid=ec_calls=ec_blocks=0;
+        assert(ec_launch_interval(now));
+        for (int i=0;i<EC_LAUNCH_CALLS;i++) {
+            assert(nx_crash_sys_enter(0x18,0x444));
+            nx_crash_ec_file(0x06,1,4096);
+            nx_crash_managed_read(0x112,0x100000001,4096,1024,0);
+            nx_crash_sys_leave(0x18,0x444,0);
+            now+=600000;
+            nx_crash_fex_compile(0x140000000+i,0x8000,0);
+        }
+        assert(launch_calls==64 && launch_blocks==48);
+        nx_crash_sys_leave(0x20,0x444,0); // Unpaired sample after the last result.
+        assert(launch_files==12 && launch_reads==8 && launch_results==64);
+        atomic_store(&display_count,1);
+        assert(!ec_launch_interval(now));
+        atomic_store(&display_count,0);
+        assert(!ec_launch_interval(first+500000000));
+        nx_crash_stop();
+        nx_crash_drain(NULL);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1],"ec-continue")) {
+        nx_crash_fex_start();
+        for (int i=0;i<32;i++) nx_crash_wine_continue(0x700000,0x200000,0x400007,0);
+        nx_crash_drain(NULL);
+        handle_now=13;
+        nx_crash_image("Example.exe",0x140000000,0x20000);
+        assert(nx_crash_ec_worker_start(148,0x140012340));
+        nx_crash_fex_compile(0x140012340,0x9876,0);
+        ec_calls=0;
+        nx_crash_wine_continue(0x140012600,0x100000,0x400007,2);
+        assert(ec_calls==8 && ec_continues==1);
+        assert(nx_crash_sys_enter(4,0x444));
+        nx_crash_sys_leave(4,0x444,0x102);
+        assert(ec_waits==3);
+        nx_crash_wine_continue(0x140012610,0x100000,0x400007,1);
+        nx_crash_wine_continue(0x140012620,0x100000,0x400007,0);
+        assert(!ec_continues);
+        nx_crash_drain(emit);
+        handle_now=12;
+        ec_calls=ec_tid=0;
+        if (nx_crash_sys_enter(0x31,0x555)) nx_crash_sys_leave(0x31,0x555,0);
+        for (int i=0;i<16;i++) {
+            assert(nx_crash_sys_enter(0x55,0x666));
+            nx_crash_sys_leave(0x55,0x666,0xc0000034);
+        }
+        assert(!nx_crash_sys_enter(0x55,0x666));
+        nx_crash_drain(emit);
+        nx_crash_stop();
+        nx_crash_drain(NULL);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1],"early-alloc")) {
+        nx_crash_fex_start();
+        nx_crash_managed_alloc(0,0x1b440000,0x10000,0x3000,4,0);
+        nx_crash_managed_alloc(0,0x20000,0x2000,0x3000,4,0);
+        now+=25000000ULL;
+        nx_crash_managed_alloc(UINTPTR_MAX,0,1,0x2000,1,0xc000000du);
+        handle_now=13;
+        nx_crash_image("Example.exe",0x140000000,0x20000);
+        assert(nx_crash_ec_worker_start(144,0x140012340));
+        nx_crash_fex_compile(0x140012340,0x9876,0);
+        for (int i=0;i<9;i++) nx_crash_managed_alloc(0,0x20000,0x2000,0x3000,4,0);
+        assert(!ec_allocs);
+        atomic_store(&display_count,1);
+        handle_now=12;
+        now+=25000000ULL;
+        nx_crash_managed_alloc(0,0x20000,0x2000,0x3000,4,0);
+        nx_crash_drain(emit);
+        nx_crash_stop();
+        nx_crash_drain(NULL);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1],"ec-worker")) {
+        nx_crash_fex_start();
+        now+=13000000000ULL;
+        assert(!nx_crash_sys_enter(0x18,0x444) && !nx_fex_sampling);
+        nx_crash_image("Example.exe",0x140000000,0x20000);
+        assert(nx_crash_ec_worker_start(148,0x140012340) && nx_fex_sampling);
+        assert(ec_tid==148 && ec_calls==4 && !ec_translated);
+        /* Loader calls seen before an ARM64EC executable worker's entry. */
+        const unsigned before_entry[] = {0x6b,0x18,0x18,0x3c,0x18};
+        for (int i=0;i<5;i++)
+            if (nx_crash_sys_enter(before_entry[i],0x444))
+                nx_crash_sys_leave(before_entry[i],0x444,0);
+        assert(!ec_calls && !ec_translated);
+        now+=13000000000ULL;
+        assert(!nx_crash_sys_enter(0x18,0x444) && !nx_fex_sampling);
+        nx_crash_fex_compile(0x140012340,0x9876,0);
+        assert(ec_translated && nx_fex_sampling && ec_calls==8 && ec_blocks==12);
+        for (unsigned i=0;i<12;i++)
+            nx_crash_fex_compile(0x140012340+i,0x9876,0);
+        assert(!ec_blocks && ec_calls==8);
+        for (unsigned i=0;i<8;i++) {
+            assert(nx_crash_sys_enter(0x18,0x444));
+            nx_crash_sys_leave(0x18,0x444,0);
+        }
+        assert(!ec_calls);
+        nx_crash_fex_compile(0x140012340,0x9876,0);
+        assert(!ec_calls && !ec_blocks);
+        assert(nx_crash_sys_enter(0x8b,0x444));
+        nx_crash_sys_leave(0x8b,0x444,0);
+        nx_crash_managed_alloc(0x8f2c8000,0,0x3000,0x3000,4,0xc0000018u);
+        now+=10000;
+        nx_crash_managed_alloc(0,0x90000000,0x3000,0x3000,4,0);
+        nx_crash_managed_alloc(0x81000000,0,0x3000,0x3000,4,0xc0000018u);
+        now+=101000000ULL;
+        nx_crash_managed_alloc(0,0x91000000,0x3000,0x3000,4,0);
+        nx_crash_drain(emit);
+        now+=13000000000ULL;
+        assert(!nx_crash_sys_enter(0x18,0x444) && !nx_fex_sampling);
+        assert(nx_crash_ec_worker_start(152,0x150000000) && !nx_fex_sampling);
+        assert(!ec_calls && ec_tid==152);
+        atomic_store(&display_count,1);
+        assert(!nx_crash_ec_worker_start(148,0x140012340));
+        nx_crash_managed_alloc(0x81000000,0,0x3000,0x3000,4,0xc0000018u);
+        assert(!pending_conflict);
+        atomic_store(&display_count,0);
+        now+=60000000000ULL;
+        assert(!nx_crash_ec_worker_start(148,0x140012340));
+        nx_crash_stop();
+        nx_crash_drain(NULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1],"late-vm")) {
         now += 4740000000000ULL;
         atomic_store(&recent_lines,RECENT_LINES);
@@ -525,6 +665,25 @@ with tempfile.TemporaryDirectory() as tmp:
     log.parent.mkdir(parents=True)
     subprocess.run(['cc','-std=gnu11','-pthread','-I',str(src),'-fsanitize=address,undefined',
                     '-x','c','-','-o',str(path/'test')],input=fixture,text=True,check=True)
+    subprocess.run([str(path/'test'),'ec-wait'],cwd=path,check=True)
+    resume = subprocess.check_output([str(path/'test'),'ec-continue'],cwd=path).splitlines()
+    worker = [row for row in resume if b'event=wine_continue ' in row and b'tid=148 ' in row]
+    assert len(worker)==2 and all(receiver['STACK'].fullmatch(row) for row in worker),worker
+    assert any(b'pc=140012600 ' in row and b'far=2 ' in row for row in worker)
+    assert sum(b'event=sys_leave ' in row and b'code=55 ' in row and b'far=c0000034 ' in row for row in resume)==16
+    startup = [row for row in subprocess.check_output([str(path/'test'),'early-alloc'],cwd=path).splitlines()
+               if b'event=startup_alloc ' in row]
+    assert len(startup)==10 and all(receiver['STACK'].fullmatch(row) for row in startup),startup
+    assert sum(b'handle=d tid=144 ' in row for row in startup)==8
+    assert any(b'mapped=1b440000 ' in row and b'firstperm=3 lastperm=1 ' in row for row in startup)
+    assert any(b'code=c000000d ' in row and b'firstperm=ffffffff lastperm=ffffffff ' in row for row in startup)
+    ec = subprocess.check_output([str(path/'test'),'ec-worker'],cwd=path).splitlines()
+    assert sum(b'event=fex_compile ' in row and b'tid=148 ' in row for row in ec)==12
+    assert sum(b'event=sys_leave ' in row and b'tid=148 ' in row and b'rip=14001234b ' in row for row in ec)==8
+    probes = [r for r in ec if b'event=vm_' in r]
+    assert len(probes)==3 and all(receiver['STACK'].fullmatch(row) for row in probes)
+    assert sum(b'event=vm_conflict ' in r for r in probes)==2
+    assert any(b'event=vm_following ' in r and b'mapped=90000000 ' in r for r in probes)
     timeline = subprocess.check_output([str(path/'test'),'gpu-timeline'],cwd=path).splitlines()
     timeline = [row for row in timeline if row.startswith(b'[GPU]')]
     assert all(receiver['GPU'].fullmatch(row) for row in timeline)

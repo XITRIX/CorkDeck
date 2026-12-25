@@ -11,6 +11,7 @@ python3 "$here/extract_startup.py" \
     "$root/dlls/ntdll/unix/signal_arm64.c" \
     "$root/horizon-wine/source/runtime.c" \
     "$build/extracted_startup.inc"
-"$cc" -std=gnu11 -O2 -g -Wall -Wextra -Werror -I"$build" \
+"$cc" -std=gnu11 -O2 -g -Wall -Wextra -Werror -I"$build" -D__WINESRC__ -D_WIN64 -fms-extensions \
+    -I"$root/include" -I"$root/dlls/ntdll/unix" \
     "$here/startup_test.c" -o "$build/arm64ec-startup"
 exec "$build/arm64ec-startup"

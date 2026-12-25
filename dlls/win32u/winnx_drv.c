@@ -510,7 +510,8 @@ static BOOL wine_nx_surface_flush( struct window_surface *surface, const RECT *r
 #ifdef __SWITCH2__
         extern void wine_nx_failed_dialog_frame( HWND ) __attribute__((weak));
         extern int wine_nx_present_popup( HWND ) __attribute__((weak));
-        if (wine_nx_failed_dialog_frame) wine_nx_failed_dialog_frame( surface->hwnd );
+        /* EGL can still present a popup when the CPU framebuffer cannot
+         * reacquire the screen. Reporting failure first disables that path. */
         if (wine_nx_present_popup && wine_nx_present_popup( surface->hwnd ) &&
             (nx_surface->layer = wine_nx_layer_create( sw, sh )))
         {
@@ -519,6 +520,7 @@ static BOOL wine_nx_surface_flush( struct window_surface *surface, const RECT *r
             wine_nx_restack_layers();
             wine_nx_layer_update( nx_surface->layer, color_bits, sw, 0, 0, sw, sh );
         }
+        else if (wine_nx_failed_dialog_frame) wine_nx_failed_dialog_frame( surface->hwnd );
 #endif
         return TRUE;
     }

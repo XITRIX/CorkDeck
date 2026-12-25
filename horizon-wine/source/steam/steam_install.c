@@ -2084,10 +2084,15 @@ static int install_files(struct steam_backend *backend, const char *root,
       fprintf(file, "executable=%s\n",
               launch_exe_found ? app.executable : one_exe) < 0)
     goto io_error;
-  for (i = 0; i < app.count; ++i)
+  for (i = 0; i < app.count; ++i) {
     if (fprintf(file, "depot.%u=%llu\n", app.depots[i].id,
                 (unsigned long long)app.depots[i].manifest) < 0)
       goto io_error;
+    /* A client-rewritten SharedDepots entry records the source, not the manifest. */
+    if (app.depots[i].source_app && app.depots[i].source_app != appid &&
+        fprintf(file, "depot_source.%u=%u\n", app.depots[i].id, app.depots[i].source_app) < 0)
+      goto io_error;
+  }
   if (fflush(file) || fsync(fileno(file)))
     goto io_error;
   if (fclose(file)) {

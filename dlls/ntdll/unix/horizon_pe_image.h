@@ -6,6 +6,7 @@
 struct mapping
 {
     struct pe_image_info image;
+    struct horizon_x86_space *private_x86;
     mem_size_t size;
     void *ver_res;
     char *exp_name;
@@ -44,10 +45,22 @@ static ssize_t horizon_image_pread( int fd, void *data, size_t size, off_t pos )
 
 static int build_shared_mapping( struct mapping *, size_t, int, IMAGE_SECTION_HEADER *, unsigned int );
 
+#include "horizon_x86_space.h"
+
+static int horizon_image_sections( struct mapping *mapping, size_t mask, int fd,
+                                   IMAGE_SECTION_HEADER *sec, unsigned int count )
+{
+    if (!mapping->private_x86) return build_shared_mapping( mapping, mask, fd, sec, count );
+    mapping->shared_status = horizon_x86_map_sections( mapping->private_x86, &mapping->image, fd, sec, count );
+    return !mapping->shared_status;
+}
+
+#define build_shared_mapping horizon_image_sections
 /* Horizon loads only its native machine and the selected guest. Its image
  * addresses belong to the client VM, without wineserver's Unix fd cache. */
 #define get_fd_map_address(fd) 0
-#define is_machine_supported(m) ((m) == IMAGE_FILE_MACHINE_ARM64 || (m) == horizon_process_machine)
+#define is_machine_supported(m) (mapping->private_x86 ? (m) == IMAGE_FILE_MACHINE_I386 : \
+                                 (m) == IMAGE_FILE_MACHINE_ARM64 || (m) == horizon_process_machine)
 #define is_machine_32bit(m) ((m) == IMAGE_FILE_MACHINE_I386)
 #define native_machine IMAGE_FILE_MACHINE_ARM64
 #define page_mask ((size_t)0xfff)
@@ -65,6 +78,7 @@ static int build_shared_mapping( struct mapping *, size_t, int, IMAGE_SECTION_HE
 #undef is_machine_32bit
 #undef is_machine_supported
 #undef get_fd_map_address
+#undef build_shared_mapping
 
 static unsigned int horizon_server_read_pe_image_info( int fd, struct mapping *mapping )
 {
@@ -77,6 +91,26 @@ static unsigned int horizon_server_read_pe_image_info( int fd, struct mapping *m
     if (status == STATUS_INVALID_FILE_FOR_SECTION && !mapping->image.map_size && st.st_size)
         return STATUS_INVALID_IMAGE_FORMAT; /* rounded SizeOfImage overflow */
     if (!status && st.st_size > 0xffffffffu) mapping->image.file_size = 0xffffffffu;
+    return status;
+}
+
+/* Stage at the guest's preferred addresses without changing the foreground
+ * machine, its loader globals, or any of its native mappings. */
+static unsigned int horizon_x86_stage_image( int fd, unsigned int pid, unsigned int tid,
+                                             struct horizon_x86_space *space, struct pe_image_info *info )
+{
+    struct horizon_x86_space next = {0};
+    struct mapping pe = { .private_x86 = &next };
+    unsigned int status = horizon_server_read_pe_image_info( fd, &pe );
+    if (!status) status = horizon_x86_init_thread( &next, &pe.image, pid, tid );
+    if (!status)
+    {
+        horizon_x86_release( space );
+        *space = next;
+        *info = pe.image;
+    }
+    else horizon_x86_release( &next );
+    horizon_image_cleanup( &pe );
     return status;
 }
 #endif

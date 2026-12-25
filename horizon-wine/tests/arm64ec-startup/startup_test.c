@@ -5,48 +5,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int BOOL;
-typedef uint32_t ULONG;
-typedef uint64_t ULONG_PTR;
-typedef void (*PRTL_THREAD_START_ROUTINE)(void *, void *);
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
+#include "windef.h"
+#include "winternl.h"
+#define CONTEXT ARM64_NT_CONTEXT
 
-#define FALSE 0
-#define TRUE 1
-#define CONTEXT_ARM64_FULL 0x00400007
-#define CONTEXT_EXCEPTION_ACTIVE 0x08000000
-#define CONTEXT_EXCEPTION_REPORTING 0x80000000
-#define DECLSPEC_NORETURN __attribute__((noreturn))
-#define X0 X[0]
-#define X1 X[1]
-#define X18 X[18]
-
-typedef struct __attribute__((aligned(16)))
+static struct thread_data { int unused; } data;
+static struct thread_data *get_thread_data(void) { return &data; }
+static void *get_cpu_area(struct thread_data *d, unsigned machine)
 {
-    ULONG ContextFlags;
-    ULONG Cpsr;
-    uint64_t X[31];
-    uint64_t Sp;
-    uint64_t Pc;
-    unsigned char tail[0x280];
-} CONTEXT;
-
-typedef struct _NT_TIB
-{
-    void *ExceptionList;
-    void *StackBase;
-    void *StackLimit;
-    void *SubSystemTib;
-    void *FiberData;
-    void *ArbitraryUserPointer;
-    struct _NT_TIB *Self;
-} NT_TIB;
-
-typedef struct
-{
-    NT_TIB Tib;
-    unsigned char reserved[0x1788 - sizeof(NT_TIB)];
-    void *ChpeV2CpuAreaInfo;
-} TEB;
+    if (d != &data || (machine != IMAGE_FILE_MACHINE_I386 && machine != IMAGE_FILE_MACHINE_ARMNT)) abort();
+    return NULL;
+}
+static TEB32 *get_wow_teb(TEB *teb) { (void)teb; abort(); }
+static void fpux_to_fpu(I386_FLOATING_SAVE_AREA *dst, const XSAVE_FORMAT *src)
+{ (void)dst; (void)src; abort(); }
+static struct { unsigned pRtlUserThreadStart; } block;
+#define pLdrSystemDllInitBlock (&block)
+static void *peb, *wow_peb;
 
 _Static_assert( sizeof(CONTEXT) == 0x390, "ARM64 CONTEXT size" );
 _Static_assert( offsetof(CONTEXT, Sp) == 0x100, "ARM64 CONTEXT Sp" );
@@ -110,6 +87,7 @@ unsigned int sleep( unsigned int seconds )
     abort();
 }
 
+#include "signal_arm64_start.h"
 #include "extracted_startup.inc"
 
 static void report( const char *name, int passed )
@@ -172,10 +150,10 @@ static void test_direct_start(void)
     report( "direct-no-fallthrough", !sleep_count );
     report( "direct-saved-placement", saved_address % 16 == 0 &&
             saved->Sp == initial_sp && saved->Pc == (uintptr_t)pRtlUserThreadStart );
-    report( "direct-saved-arguments", saved->ContextFlags == CONTEXT_ARM64_FULL &&
+    report( "direct-saved-arguments", saved->ContextFlags == (CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18) &&
             saved->X0 == (uintptr_t)entry && saved->X1 == (uintptr_t)arg &&
             saved->X18 == (uintptr_t)&teb );
-    report( "direct-loader-context", continued.ContextFlags == CONTEXT_ARM64_FULL &&
+    report( "direct-loader-context", continued.ContextFlags == (CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18) &&
             continued.Pc == (uintptr_t)pLdrInitializeThunk &&
             continued.Sp == saved_address && continued.X0 == saved_address &&
             continued.X1 == (uintptr_t)arg && continued.X18 == (uintptr_t)&teb );
@@ -213,7 +191,7 @@ static void test_suspended_start(void)
     report( "suspend-order", active_count == 1 && wait_count == 1 && continue_count == 1 &&
             active_event == 1 && wait_event == 2 && continue_event == 3 && !sleep_count );
     report( "suspend-reported-context", wait_seen.ContextFlags ==
-            (CONTEXT_ARM64_FULL | CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE) &&
+            (CONTEXT_ARM64_ALL | CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE) &&
             wait_seen.X0 == (uintptr_t)entry && wait_seen.X1 == (uintptr_t)arg &&
             wait_seen.X18 == (uintptr_t)&teb && wait_seen.Sp == original_sp &&
             wait_seen.Pc == (uintptr_t)pRtlUserThreadStart );
@@ -221,13 +199,13 @@ static void test_suspended_start(void)
             memory_is( (unsigned char *)original_saved, sizeof(CONTEXT), 0xa5 ) );
     report( "suspend-changed-save-placement", changed_saved % 16 == 0 &&
             saved->Sp == wait_mutated_sp && saved->Pc == 0x2020202020202020ull );
-    report( "suspend-changed-context-saved", saved->ContextFlags == CONTEXT_ARM64_FULL &&
+    report( "suspend-changed-context-saved", saved->ContextFlags == (CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18) &&
             saved->X0 == 0x1010101010101010ull && saved->X1 == 0x1111111111111111ull &&
             saved->X18 == 0x1818181818181818ull );
-    report( "suspend-loader-context", continued.ContextFlags == CONTEXT_ARM64_FULL &&
+    report( "suspend-loader-context", continued.ContextFlags == (CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18) &&
             continued.Pc == (uintptr_t)pLdrInitializeThunk &&
             continued.Sp == changed_saved && continued.X0 == changed_saved &&
-            continued.X1 == 0x1111111111111111ull && continued.X18 == 0x1818181818181818ull );
+            continued.X1 == 0x1111111111111111ull && continued.X18 == (uintptr_t)&teb );
     report( "suspend-cpu-area-untouched", !memcmp( cpu_area, cpu_snapshot, sizeof(cpu_area) ) &&
             !memcmp( &teb, &teb_snapshot, sizeof(teb) ) );
 }

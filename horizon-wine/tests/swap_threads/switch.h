@@ -12,6 +12,9 @@ typedef struct Thread
     ThreadFunc entry;
     void *arg;
     int started;
+    void *stack_mem;
+    size_t stack_sz;
+    unsigned handle;
 } Thread;
 enum { Module_Libnx = 345, LibnxError_OutOfMemory = 2 };
 #define MAKERESULT(module,code) ((unsigned int)(module) | ((unsigned int)(code) << 9))
@@ -19,4 +22,8 @@ enum { Module_Libnx = 345, LibnxError_OutOfMemory = 2 };
 int threadTlsAlloc( void (*destroy)(void *) );
 void *threadTlsGet( int key );
 void threadTlsSet( int key, void *value );
+#ifdef __SWITCH2__
+Result svcWaitSynchronization(int *, const unsigned *, int, uint64_t);
+int mock_join(pthread_t, void **);
+#endif
 #endif

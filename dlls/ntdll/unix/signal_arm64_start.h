@@ -29,7 +29,7 @@ static inline void init_arm64_thread_context( struct thread_data *data, TEB *teb
     context->X0  = (DWORD64)entry;
     context->X1  = (DWORD64)arg;
     context->X18 = (DWORD64)teb;
-    context->Sp  = (DWORD64)teb->Tib.StackBase;
+    context->Sp  = (DWORD64)teb->Tib.StackBase & ~(DWORD64)15;
     context->Pc  = (DWORD64)pRtlUserThreadStart;
 
     if ((i386_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 )))
@@ -70,4 +70,15 @@ static inline void init_arm64_thread_context( struct thread_data *data, TEB *teb
         context->ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
         wait_suspend( context );
     }
+}
+
+/* After a suspension the debugger may have changed the initial registers
+ * and stack. Store that context for LdrInitializeThunk on the final stack.
+ * The loader itself still runs with the thread's own TEB in x18. */
+static inline CONTEXT *save_arm64_start_context( const CONTEXT *context )
+{
+    CONTEXT *saved = (CONTEXT *)(context->Sp & ~(ULONG_PTR)15) - 1;
+    *saved = *context;
+    saved->ContextFlags = CONTEXT_ARM64_FULL | CONTEXT_ARM64_X18;
+    return saved;
 }

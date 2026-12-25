@@ -10,7 +10,7 @@ def legacy_sync_support(source):
 static void horizon_server_sync_lock(const struct horizon_server_connection *c) {
     assert(!c->direct_reply); pthread_mutex_lock(&horizon_server_objects_mutex);
 }
-static int horizon_sync_queue_locked(struct horizon_sync_waiter *w) { (void)w; return 0; }
+static int horizon_sync_queue_locked(struct horizon_sync_waiter **w) { (void)w; return 0; }
 static unsigned horizon_sync_check_locked(struct horizon_sync_waiter *w) { (void)w; assert(0); return 0; }
 static void horizon_sync_unqueue_locked(struct horizon_sync_waiter *w) { assert(!w->queued); }
 static void horizon_sync_sleep_locked(struct horizon_sync_waiter *w, long long t) {

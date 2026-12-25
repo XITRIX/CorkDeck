@@ -29,14 +29,20 @@ void steam_provider_app_status(struct steam_provider *p,struct steam_app_view *v
 int steam_provider_uninstall(struct steam_provider *p,uint32_t app){(void)p;(void)app;return 1;}
 void steam_provider_remove_status(struct steam_provider *p,struct steam_remove_view *v){(void)p;memset(v,0,sizeof(*v));}
 int steam_storage_directory(const char *r,uint32_t app,char out[512]){return snprintf(out,512,"%s/drive_c/Steam/Synthetic %u",r,app)>0;}
-static int dummy,frames;
+static int dummy,frames,qr_started,qr_cancelled,qr_unlocked;
+static unsigned launch_ready(const char *exe,const char *pass,struct steam_provider *p)
+{
+    assert(mode==23 && qr_started && !pass && !strcmp(exe,"test.exe") && p==(struct steam_provider *)&dummy);
+    ++qr_unlocked;
+    return 0;
+}
 static const char *output;
 void steam_provider_language(struct steam_provider *p,char out[32]){(void)p;strcpy(out,mode>=15?"english":"russian");}
 void steam_provider_language_preference(struct steam_provider *p,char out[32]){steam_provider_language(p,out);}
 int steam_provider_set_language(struct steam_provider *p,const char *s){(void)p;(void)s;return 1;}
 unsigned int steam_provider_concurrency(struct steam_provider *p){(void)p;return 2;}
 int steam_provider_set_concurrency(struct steam_provider *p,unsigned int n){(void)p;(void)n;return 1;}
-void steam_provider_session_status(struct steam_provider *p,struct steam_session_view *v){(void)p;*v=(struct steam_session_view){.present=mode==6};}
+void steam_provider_session_status(struct steam_provider *p,struct steam_session_view *v){(void)p;*v=(struct steam_session_view){.present=mode==6 || mode==22 || mode==23};}
 int steam_provider_save_session(struct steam_provider *p,const char *s){(void)p;(void)s;return 1;}
 int steam_provider_save_automatic_session(struct steam_provider *p){(void)p;return 1;}
 int steam_provider_resume_session(struct steam_provider *p){(void)p;return 1;}
@@ -65,16 +71,27 @@ int steam_install_executable(const char *r,uint32_t a,char out[512]){(void)r;(vo
 int steam_install_select_executable(const char *r,uint32_t a,const char *e){(void)r;(void)a;(void)e;return 1;}
 struct steam_provider *steam_provider_create(void){return (struct steam_provider *)&dummy;}
 void steam_provider_destroy(struct steam_provider *p){(void)p;}
-void steam_provider_logout(struct steam_provider *p){(void)p;}
+void steam_provider_cancel_sign_in(struct steam_provider *p){(void)p;++qr_cancelled;}
+void steam_provider_logout(struct steam_provider *p){(void)p;assert(mode!=22 && mode!=23);}
 int steam_provider_login(struct steam_provider *p,const char *a,const char *b){(void)p;(void)a;(void)b;return 1;}
-int steam_provider_login_qr(struct steam_provider *p){(void)p;return 1;}
+int steam_provider_login_qr(struct steam_provider *p){(void)p;++qr_started;return 1;}
 int steam_provider_guard(struct steam_provider *p,const char *c){(void)p;(void)c;return 1;}
 void steam_provider_status(struct steam_provider *p,struct steam_status_view *s)
-{(void)p;*s=(struct steam_status_view){.state=mode==6?STEAM_OFFLINE:mode?STEAM_ONLINE:STEAM_CONFIRM_DEVICE,.steam_id=UINT64_C(76561198000000000)};}
+{(void)p;*s=(struct steam_status_view){.state=(mode==22||mode==23)?(!qr_started?STEAM_OFFLINE:frames>=4 && mode==23?STEAM_ONLINE:STEAM_CONFIRM_DEVICE):mode==6?STEAM_OFFLINE:mode?STEAM_ONLINE:STEAM_CONFIRM_DEVICE,.steam_id=UINT64_C(76561198000000000)};}
 void steam_provider_challenge(struct steam_provider *p,char out[512])
-{(void)p;strcpy(out,mode?"":"https://s.team/q/1/12345");}
+{(void)p;strcpy(out,mode && mode!=22 && mode!=23?"":"https://s.team/q/1/12345");}
 static void capture(SDL_Renderer *renderer)
 {
+    if(mode==22||mode==23){
+        assert(++frames<=5);
+        if(frames<=3){
+            SDL_Event e={.type=SDL_KEYDOWN};
+            e.key.keysym.sym=frames<=2?SDLK_DOWN:SDLK_RETURN;
+            SDL_PushEvent(&e);return;
+        }
+        assert(qr_started==1);
+        if(mode==23){SDL_Event e={.type=SDL_USEREVENT};SDL_PushEvent(&e);return;}
+    }
     if(mode>=15&&mode<=19){
         SDL_Event e={.type=SDL_KEYDOWN};++frames;
         if((mode==16 || mode==18 || mode==19) && frames==1){e.key.keysym.sym=mode==16?SDLK_DOWN:SDLK_RETURN;SDL_PushEvent(&e);return;}
@@ -159,7 +176,13 @@ int main(int argc,char **argv)
         f=fopen(path,"wb");assert(f&&fwrite(jpeg,1,size,f)==size&&!fclose(f));free(jpeg);
       }
     }
-    if(mode>=15 && mode<=17){char lang[32]="unchanged";
+    if(mode==22||mode==23){
+        assert(argc==5);
+        int ready=steam_ui_engine_preflight(&ui,argv[4],"test.exe",launch_ready);
+        assert(frames==4 && qr_started==1 && ready==(mode==23) && qr_unlocked==ready && qr_cancelled==!ready);
+        puts(ready?"Steam QR approved for selected program":"Steam QR cancelled without logout");
+    }
+    else if(mode>=15 && mode<=17){char lang[32]="unchanged";
         /* The files common to every language are offered only to a game that has no language files (mode 16). */
         int selected=steam_ui_install_language_picker(&ui,mode==16?STEAM_LANGUAGE_BASE:steam_language_mask("russian")|STEAM_LANGUAGE_BASE,lang);
         if(mode==17)assert(!selected&&!lang[0]);

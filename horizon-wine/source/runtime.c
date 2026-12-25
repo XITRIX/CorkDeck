@@ -25,6 +25,9 @@
 #include "unix_private.h"
 #include "horizon_private.h"
 #include "horizon_runtime_paths.h"
+#define WINE_NX_PREFIX_DIRECTORIES
+#include "horizon_prefix.h"
+#undef WINE_NX_PREFIX_DIRECTORIES
 #include "launcher.h"
 #include "app_update.h"
 #include "launcher_shipping.h"
@@ -50,6 +53,7 @@
 #include "steam/steam_storage.h"
 #include "game_language.h"
 #include "steam/steam_session.h"
+#include "steam/steam_provider.h"
 #include "steam/steam_wire.h"
 #include "steam/steam_legacy_registry.h"
 #include "steam/steam_install_script.h"
@@ -84,6 +88,8 @@ static int game_swap_open;
 #include "fex_jit.h"
 #ifdef __SWITCH2__
 #include "fex_staged.h"
+extern int wine_nx_borrowed_stack( uintptr_t, size_t, unsigned *, uintptr_t *, size_t * );
+extern int wine_nx_join_finished_pthreads(void);
 #endif
 int wine_nx_fex_active;
 extern int wine_nx_fex_exception_attach(void);
@@ -130,9 +136,9 @@ u32 __nx_exception_ignoredebug = 1;
 #define CONFIG_FILE CONFIG_DIR "/settings.json"
 #define DEFAULT_TARGET WINE_DRIVE_C "/curl/curl.exe"
 #ifdef WINE_NX_SWAP_POC
-#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2716"
+#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2743"
 #elif defined(WINE_NX_FEX)
-#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2716"
+#define WINE_NX_RUNTIME_BUILD "nx-amd64-fex-2743"
 #elif defined(WINE_NX_AMD64)
 #define WINE_NX_RUNTIME_BUILD "nx-amd64-box64-3"
 #elif defined(WINE_NX_BOX64_DYNAREC)
@@ -366,7 +372,7 @@ static int remote_snapshot_enabled, game_diagnostics_active;
 static struct wine_nx_log_tail remote_log_tail;
 static u64 remote_snapshot_run;
 static int runtime_fault_kind;
-static int runtime_steam_load_failed;
+static int runtime_steam_load_failed, runtime_steam_dialog, runtime_steam_service_missing;
 static int runtime_mono_missing;
 static u64 runtime_fault_tick;
 enum startup_stage { STARTUP_PREPARE = 1, STARTUP_TRANSLATOR, STARTUP_DLLS,
@@ -742,6 +748,8 @@ static void open_game_log( const char *target )
 #endif
     __atomic_store_n( &runtime_fault_kind, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &runtime_steam_load_failed, 0, __ATOMIC_RELEASE );
+    __atomic_store_n( &runtime_steam_dialog, 0, __ATOMIC_RELEASE );
+    __atomic_store_n( &runtime_steam_service_missing, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &runtime_mono_missing, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &runtime_fault_tick, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &startup_started, armGetSystemTick(), __ATOMIC_RELEASE );
@@ -1129,6 +1137,12 @@ static void stall_watch( void *arg )
 
 
 #ifdef __SWITCH2__
+#ifdef WINE_NX_FEX
+void wine_nx_ec_worker_start( unsigned int tid, uintptr_t entry )
+{
+    if (nx_crash_ec_worker_start(tid, entry)) nx_native_worker( tid, "EC worker entry", entry );
+}
+#endif
 /* Keep the last worker exit visible even if HOS ends the app before the
  * next periodic SD flush. Bound this diagnostic to startup workers. */
 void wine_nx_worker_checkpoint( unsigned int tid, const char *step )
@@ -1293,9 +1307,17 @@ void wine_nx_fex_boot(const char *event, unsigned int status, unsigned long long
 
 void wine_nx_runtime_trace( const char *msg )
 {
+    static const char missing_service[] = "[NXSCM] missing service=Steam Client Service ";
+    if (!strncmp(msg, missing_service, sizeof(missing_service)-1))
+        __atomic_store_n(&runtime_steam_service_missing, 1, __ATOMIC_RELEASE);
     if (strstr( msg, ":err:mscoree:CLRRuntimeInfo_GetRuntimeHost Wine Mono is not installed" ))
         __atomic_store_n( &runtime_mono_missing, 1, __ATOMIC_RELEASE );
 #if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    /* A short RPC exchange can fit entirely between two ordinary log flushes.
+     * Save only bounded diagnostic metadata in the independent native log. */
+    if (!strncmp(msg, "[NXSCM] ", 8) ||
+        (!strncmp(msg, "[ASYNC] done: pipe ", 19) && strstr(msg, " read by ")))
+        nx_native_worker(0, msg, 0);
     /* A dialog can complete several layout steps between sampler drains.
      * Capture the first subsequent translations and native calls on its worker. */
     if (__atomic_load_n(&guest_image_trace, __ATOMIC_RELAXED) &&
@@ -1633,16 +1655,19 @@ void wine_nx_note_load_dialog( void *hwnd, const char *text, int popup )
         __atomic_compare_exchange_n( &popup_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
         expected = (uintptr_t)hwnd;
     }
-    if (!strcmp( text, "Steam Error | OK | Application load error 6:0000065432" ))
+    int code = !strcmp(text, "Steam Error | OK | Application load error S:0000065432") ? 'S' :
+               !strcmp(text, "Steam Error | OK | Application load error 6:0000065432") ? '6' : 0;
+    if (code)
+    {
+        __atomic_store_n( &runtime_steam_dialog, code, __ATOMIC_RELEASE );
         __atomic_store_n( &load_dialog_hwnd, expected, __ATOMIC_RELEASE );
+    }
     else
         __atomic_compare_exchange_n( &load_dialog_hwnd, &expected, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
 }
 
-/* No framebuffer is available to dismiss this fatal startup dialog.
- * Leave a one-shot launcher notice and shut down through the regular quit
- * path. Starting another graphics backend here leaves Wine workers running
- * while the error window owns the screen. */
+/* Called only after the driver has also tried the popup presenter. Keep
+ * the launcher notice as a last resort for an undismissable dialog. */
 void wine_nx_failed_dialog_frame( void *hwnd )
 {
     FILE *notice;
@@ -1656,8 +1681,10 @@ void wine_nx_failed_dialog_frame( void *hwnd )
     pthread_mutex_unlock( &wine_nx_fb_mutex );
     if (!report) return;
     notice = fopen( LOAD_DIALOG_NOTICE, "w" );
+    int code = __atomic_load_n( &runtime_steam_dialog, __ATOMIC_ACQUIRE );
+    if (notice) fputc(code, notice);
     if (!notice || fclose( notice )) log_line( "[NXFB] could not save launch error notice" );
-    log_line( "[QUIT] Steam application load error 6:0000065432 could not be displayed" );
+    log_line( "[QUIT] Steam application load error %c:0000065432 could not be displayed by framebuffer or EGL", code );
     wine_nx_request_quit( "startup error window unavailable" );
 }
 
@@ -1826,8 +1853,18 @@ int wine_nx_present_popup( void *hwnd )
     pthread_mutex_lock( &popup_mutex );
     pthread_mutex_lock( &wine_nx_fb_mutex );
     start = popup_needs_presenter( hwnd );
+    /* A second startup surface may have been created before the first
+     * popup switched the window system to EGL. Reuse its presenter. */
+    if (__atomic_load_n( &popup_presenter, __ATOMIC_ACQUIRE ) == 1)
+    {
+        start = 0;
+        ready = hwnd && !wine_nx_gl_window && !wine_nx_fb_ready &&
+                __atomic_load_n( &popup_hwnd, __ATOMIC_ACQUIRE ) == (uintptr_t)hwnd &&
+                !__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE );
+    }
     if (start) __atomic_store_n( &popup_presenter, -1, __ATOMIC_RELEASE );
     pthread_mutex_unlock( &wine_nx_fb_mutex );
+    if (ready) ready = wine_nx_compositor_running();
     if (start)
     {
         ready = start_window_presenter();
@@ -2943,6 +2980,16 @@ int wine_nx_note_child_program( const char *unix_name, const WCHAR *command, uns
 
     if (!unix_name || !unix_name[0] || unix_name[1] == ':' || strlen( unix_name ) >= sizeof(chain_child)) return 0;
 #ifdef __SWITCH2__
+    /* A service needs a live process. Never enqueue the packaged helper
+     * as the next foreground application or report a completed child. */
+    static const char service[] = "steamworks-local/valve-client/bin/SteamService.exe";
+    size_t length = strlen( unix_name ), suffix = sizeof(service) - 1;
+    if (length >= suffix && (length == suffix || unix_name[length - suffix - 1] == '/') &&
+        !strcasecmp( unix_name + length - suffix, service ))
+    {
+        log_line( "[STEAM SERVICE] concurrent child requested, process host unavailable" );
+        return -1;
+    }
     /* A crash reporter is a concurrent helper. Running it after the game
      * has exited loses its parent and can displace a real launcher target.
      * Use the ordinary completed-child handles without scheduling a chain. */
@@ -3287,14 +3334,18 @@ static void dos_dirname( const char *path, char *dir, size_t size )
     dir[len] = 0;
 }
 
+extern DWORD ntdll_umbstowcs( const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen );
+
+/* The allocation reserves one WCHAR per input byte. Use Wine's filesystem
+ * conversion and advance by the actual UTF-16 length, including for PATH. */
 static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const char *value )
 {
-    size_t i, len = value ? strlen( value ) : 0;
+    size_t bytes = value ? strlen( value ) : 0;
+    size_t len = bytes ? ntdll_umbstowcs( value, bytes, *cursor, bytes ) : 0;
 
     string->Buffer = *cursor;
     string->Length = len * sizeof(WCHAR);
     string->MaximumLength = (len + 1) * sizeof(WCHAR);
-    for (i = 0; i < len; i++) (*cursor)[i] = (unsigned char)value[i];
     (*cursor)[len] = 0;
     *cursor += len + 1;
 }
@@ -3306,6 +3357,14 @@ static void put_process_string( WCHAR **cursor, UNICODE_STRING *string, const ch
 static const char runtime_environment[] =
     "ALLUSERSPROFILE=C:\\ProgramData\0"
     "APPDATA=C:\\users\\steamuser\\AppData\\Roaming\0"
+#ifdef __SWITCH2__
+    /* Wine's set_wow64_environment selects the view for each process. */
+    "CommonProgramFiles=C:\\Program Files\\Common Files\0"
+    "CommonProgramFiles(x86)=C:\\Program Files (x86)\\Common Files\0"
+    "CommonProgramW6432=C:\\Program Files\\Common Files\0"
+#endif
+    "COMPUTERNAME=WINE-NX\0"
+    "ComSpec=C:\\windows\\system32\\cmd.exe\0"
     "DXVK_ASYNC=1\0"
     "DXVK_CONFIG_FILE=C:\\users\\steamuser\\AppData\\Local\\Autorun\\dxvk.conf\0"
     "DXVK_HUD=0\0"
@@ -3313,15 +3372,21 @@ static const char runtime_environment[] =
     "HOMEPATH=\\users\\steamuser\0"
     "LOCALAPPDATA=C:\\users\\steamuser\\AppData\\Local\0"
     "PATH=C:\\windows\\system32;C:\\windows\0"
+    "PATHEXT=.com;.exe;.bat;.cmd;.vbs;.vbe;.js;.jse;.wsf;.wsh\0"
     "ProgramData=C:\\ProgramData\0"
+#ifdef __SWITCH2__
+    "ProgramFiles=C:\\Program Files\0"
+    "ProgramFiles(x86)=C:\\Program Files (x86)\0"
+    "ProgramW6432=C:\\Program Files\0"
+#endif
     "PUBLIC=C:\\users\\Public\0"
     "SystemDrive=C:\0"
     "SystemRoot=C:\\windows\0"
-    "TEMP=C:\\windows\\temp\0"
-    "TMP=C:\\windows\\temp\0"
+    "TEMP=C:\\users\\steamuser\\AppData\\Local\\Temp\0"
+    "TMP=C:\\users\\steamuser\\AppData\\Local\\Temp\0"
     "USERNAME=steamuser\0"
 #ifdef __SWITCH2__
-    "WINE_NX_NO_LOCAL_SCM=1\0"
+    "WINE_NX_EMBED_SCM=1\0"
 #endif
     "WINEUSERNAME=steamuser\0"
     "USERPROFILE=C:\\users\\steamuser\0"
@@ -3409,7 +3474,7 @@ static size_t runtime_fex_environment( const char *target, char *buffer, size_t 
 
         value = nx_fex_program_value( option,
                 launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) ? configured : NULL,
-                runtime_guest_image.size != 0, runtime_managed_x86 );
+                main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64, runtime_guest_image.size != 0, runtime_managed_x86 );
 #if defined(__SWITCH2__) && defined(WINE_NX_FEX)
         if (single_block && option->id == NX_FEX_MULTIBLOCK) value="0";
         if (single_block && option->id == NX_FEX_MAXINST) value="250";
@@ -3480,13 +3545,14 @@ static void clear_engine_unlock(void)
     launch_exe[0] = 0;
 }
 
-static unsigned unlock_engine_once(const char *exe,const char *pass)
+static unsigned unlock_engine_once(const char *exe,const char *pass,struct steam_provider *online)
 {
     clear_engine_unlock();
     if (!exe || !*exe || strlen(exe)>=sizeof(launch_exe)) return 3401;
     launch_auth=calloc(1,sizeof(*launch_auth));
     if (!launch_auth) return 3401;
-    unsigned error=steam_session_load(RUNTIME_DIR,pass,launch_auth);
+    unsigned error=online && !pass ? steam_provider_prepare_launch(online,launch_auth) :
+                   pass && !online ? steam_session_load(RUNTIME_DIR,pass,launch_auth) : 3401;
     if (error) clear_engine_unlock();
     else strcpy(launch_exe,exe);
     return error;
@@ -3506,6 +3572,7 @@ static struct steam_auth *take_engine_unlock(const char *exe)
 static int runtime_engine_active;
 static char runtime_engine_ntdll[1100];
 static char runtime_engine_client[256];
+static char runtime_engine_search[272];
 static unsigned int steam_start_trace_budget;
 
 /* Optional, bounded diagnostics for the Steam launch path. The call sites
@@ -3535,6 +3602,7 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
     size_t used = 0;
 
     runtime_engine_active = 0;
+    runtime_engine_search[0] = 0;
     if (target[1] == ':') return 0;
     runtime_engine_ntdll[0] = 0;
     if (main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64) sixty_four = 1;
@@ -3552,7 +3620,7 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
     unsigned int session_status = 0;
 #ifdef __SWITCH2__
     auth = take_engine_unlock(target);
-    if (auth) log_line("[STEAM ENGINE] vault unlocked for this launch");
+    if (auth) log_line("[STEAM ENGINE] sign-in ready for this launch");
 #endif
     if (!auth)
     {
@@ -3612,12 +3680,44 @@ static size_t runtime_engine_environment( const char *target, char *buffer, size
     snprintf( runtime_engine_ntdll, sizeof(runtime_engine_ntdll), "%s/%s/ntdll.dll", folder,
               sixty_four ? STEAM_ENGINE_NTDLL_FOLDER64 : STEAM_ENGINE_NTDLL_FOLDER );
 #ifdef __SWITCH2__
+    if (sixty_four)
+    {
+        if (steam_engine_sdl64_ready( folder ))
+            snprintf( runtime_engine_search, sizeof(runtime_engine_search), ";%s\\" STEAM_ENGINE_BIN64, dos_folder );
+        log_line( "[STEAM ENGINE] SDL3 x64 fallback=%s", *runtime_engine_search ? "verified" : "unavailable" );
+    }
     if (app_id)
     {
         int depots = steam_engine_library_open( folder, target, app_id );
         log_line( "[STEAM LIBRARY] app=%u depots=%d mount=%s", app_id, depots,
                   depots ? "ready" : "unchanged" );
     }
+#endif
+#ifdef __SWITCH2__
+    /* Loader hints describe the environment, not a successful child launch.
+     * Do not issue privileged process calls to probe for their availability. */
+    extern int horizon_process_table_probe(void);
+    log_line( "[WINE PROCESS] handle isolation and exit=%s loader hints create=%d start=%d terminate=%d",
+              horizon_process_table_probe() ? "passed" : "failed",
+              envIsSyscallHinted( 0x79 ), envIsSyscallHinted( 0x7a ), envIsSyscallHinted( 0x7b ) );
+    int service_files = steam_engine_service_missing( folder, 0 );
+    log_line( "[STEAM SERVICE] package=%s machine=x86 concurrent_host=unavailable",
+              service_files < 0 ? "conflict" : service_files ? "incomplete" : "verified" );
+    if (!service_files)
+    {
+        extern unsigned int horizon_x86_process_probe( const char *path );
+        char helper[1100];
+        int n = snprintf( helper, sizeof(helper), "%s/bin/SteamService.exe", folder );
+        if (n > 0 && (size_t)n < sizeof(helper))
+            log_line( "[WINE PROCESS] private PE32 image and thread layout status=%08x execution=unavailable",
+                      horizon_x86_process_probe( helper ) );
+    }
+    /* Valve's client writes service diagnostics under Common Files.
+     * Creating the log directories does not register a Windows service. */
+    mkdir( WINE_DRIVE_C "/Program Files (x86)/Common Files/Steam", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files (x86)/Common Files/Steam/logs", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files/Common Files/Steam", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files/Common Files/Steam/logs", 0777 );
 #endif
     runtime_engine_active = 1;
     if (!unlink( RUNTIME_DIR "/steam-start-trace-once.flag" ) || !access( RUNTIME_DIR "/steam-start-trace.flag", F_OK ))
@@ -3638,7 +3738,7 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
                                                                    char *dos_path, size_t dos_path_size )
 {
     RTL_USER_PROCESS_PARAMETERS *params;
-    char nt_path[640], dll_path[4096], current_dir[512], package_path[3072] = "";
+    char nt_path[640], dll_path[4352], current_dir[512], package_path[3072] = "";
     char cmdline[1024], args_buf[896], args_path[512];
     char fex_environment[NX_FEX_OPTION_COUNT * 80], engine_environment[6144];
     size_t chars, size, i, fex_environment_size, engine_environment_size;
@@ -3656,8 +3756,6 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
 
     if (!target_to_dos_path( target, dos_path, dos_path_size )) return NULL;
     fex_environment_size = runtime_fex_environment( target, fex_environment, sizeof(fex_environment) );
-    dos_dirname( dos_path, current_dir, sizeof(current_dir) );
-    snprintf( nt_path, sizeof(nt_path), "\\??\\%s", dos_path );
     if (vkd3d.installed &&
         launcher_vkd3d_version_directory( main_image_info.Machine, vkd3d.bundled ? "" : vkd3d.version,
                                           vkd3d_dir, sizeof(vkd3d_dir) ))
@@ -3767,13 +3865,6 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         }
     }
 #endif
-    snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\",
-              current_dir, graphics_path, package_path );
-    /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
-     * stores it; relative paths are appended to it directly. */
-    if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
-        memcpy( current_dir + chars, "\\", 2 );
-
     /* Read args.txt next to the target NRO (sdmc:/switch/wine/args.txt).
      * Format expected: "<argv[0]> <args...>" — a full Win32 command line.
      * If present, use it verbatim as CommandLine so curl etc. see args via
@@ -3830,15 +3921,29 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         log_line( "[ARGS] CommandLine='%s'", cmdline_str );
     }
 
+    engine_environment_size = runtime_engine_environment( target, engine_environment, sizeof(engine_environment) );
+#ifdef __SWITCH2__
+    if (runtime_engine_active && steam_engine_library_launch( target, dos_path, dos_path_size, cmdline, sizeof(cmdline) ))
+        log_line( "[STEAM LIBRARY] launching from %s", dos_path );
+#endif
+    dos_dirname( dos_path, current_dir, sizeof(current_dir) );
+    snprintf( nt_path, sizeof(nt_path), "\\??\\%s", dos_path );
+    snprintf( dll_path, sizeof(dll_path), "%s;%s%sC:\\windows\\system32;C:\\windows;C:\\%s",
+              current_dir, graphics_path, package_path, runtime_engine_search );
+    /* The current directory ends in a backslash, as RtlSetCurrentDirectory_U
+     * stores it; relative paths are appended to it directly. */
+    if ((chars = strlen( current_dir )) && current_dir[chars - 1] != '\\' && chars + 1 < sizeof(current_dir))
+        memcpy( current_dir + chars, "\\", 2 );
+
     chars = strlen( current_dir ) + 1;
     chars += strlen( dll_path ) + 1;
+    chars += strlen( runtime_engine_search ); /* PATH suffix */
     chars += strlen( dos_path ) + 1;
     chars += strlen( cmdline_str ) + 1;
     chars += strlen( dos_path ) + 1;
     chars += strlen( nt_path ) + 1;
     chars += sizeof(runtime_environment) + 2 * strlen( graphics_path ) + strlen( package_path ) + strlen( dxvk_hud ) - 1;
     chars += fex_environment_size;
-    engine_environment_size = runtime_engine_environment( target, engine_environment, sizeof(engine_environment) );
     chars += engine_environment_size;
     chars += sizeof("WINE_NX_DINPUT_GAMEPAD=legacy");
     size = sizeof(*params) + chars * sizeof(WCHAR);
@@ -3897,18 +4002,22 @@ static RTL_USER_PROCESS_PARAMETERS *runtime_create_process_params( const char *t
         if (!strncmp( entry, "PATH=", 5 ))
         {
             for (i = 0; i < 5; i++) *cursor++ = (unsigned char)*value++;
-            for (i = 0; graphics_path[i]; i++) *cursor++ = (unsigned char)graphics_path[i];
-            for (i = 0; package_path[i]; i++) *cursor++ = (unsigned char)package_path[i];
+            cursor += ntdll_umbstowcs( graphics_path, strlen(graphics_path), cursor, strlen(graphics_path) );
+            cursor += ntdll_umbstowcs( package_path, strlen(package_path), cursor, strlen(package_path) );
+            /* Keep game, graphics, package and system libraries ahead of
+             * the client's optional modules in both loader search paths. */
+            cursor += ntdll_umbstowcs( value, strlen(value), cursor, strlen(value) );
+            value = runtime_engine_search;
         }
         if (!strncmp( entry, "WINE_NX_GRAPHICS_PATH=", 22 ))
         {
             for (i = 0; i < 22; i++) *cursor++ = (unsigned char)*value++;
             value = graphics_path;
         }
-        do *cursor++ = (unsigned char)*value; while (*value++);
+        cursor += ntdll_umbstowcs( value, strlen(value) + 1, cursor, strlen(value) + 1 );
     }
-    for (i = 0; i < fex_environment_size; i++) *cursor++ = (unsigned char)fex_environment[i];
-    for (i = 0; i < engine_environment_size; i++) *cursor++ = (unsigned char)engine_environment[i];
+    cursor += ntdll_umbstowcs( fex_environment, fex_environment_size, cursor, fex_environment_size );
+    cursor += ntdll_umbstowcs( engine_environment, engine_environment_size, cursor, engine_environment_size );
     if (wine_nx_dinput_gamepad_mode == 0)
     {
         static const char dinput_off[] = "WINE_NX_DINPUT_GAMEPAD=0";
@@ -4313,7 +4422,54 @@ static void __attribute__((unused)) resolve_module_imports( struct runtime_modul
     module->resolving_imports = 0;
 }
 
-/* Establish the process machine before server initialization and SEC_IMAGE. */
+#ifdef __SWITCH2__
+static NTSTATUS runtime_create_registry_path( const char *path, HANDLE *key );
+
+/* The engine runs from its own Windows library directory. Publish the
+ * actual folder for clients that use the install keys to locate files.
+ * Never overwrite an existing installation or claim a bootstrapper or a
+ * Windows service is present. Called before guest entry. */
+static NTSTATUS steam_engine_path_default( const char *key_path, const WCHAR *value_name,
+                                          const WCHAR *folder, unsigned int chars )
+{
+    struct steam_legacy_value_info value;
+    UNICODE_STRING name;
+    HANDLE key;
+    NTSTATUS status;
+    ULONG bytes;
+
+    if ((status = runtime_create_registry_path( key_path, &key ))) return status;
+    steam_legacy_registry_name( &name, value_name );
+    status = NtQueryValueKey( key, &name, KeyValuePartialInformation, &value, sizeof(value), &bytes );
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        status = NtSetValueKey( key, &name, 0, REG_SZ, (void *)folder, (chars + 1) * sizeof(WCHAR) );
+    NtClose( key );
+    return status;
+}
+
+static void steam_engine_register_folder( const WCHAR *client )
+{
+    static const WCHAR install[] = u"InstallPath", steam[] = u"SteamPath";
+    WCHAR folder[256];
+    unsigned int n, length;
+    NTSTATUS user, machine, wow;
+
+    if (!steam_legacy_registry_path_valid( client, &n ) || n >= sizeof(folder)/sizeof(folder[0])) return;
+    length = n;
+    while (n && client[n-1] != '\\') n--;
+    if (n <= 3 || (!steam_legacy_registry_basename( client, n, length, "steamclient.dll" ) &&
+                   !steam_legacy_registry_basename( client, n, length, "steamclient64.dll" ))) return;
+    --n;
+    memcpy( folder, client, n * sizeof(WCHAR) );
+    folder[n] = 0;
+    user = steam_engine_path_default( "\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Valve\\Steam", steam, folder, n );
+    machine = steam_engine_path_default( "\\Registry\\Machine\\Software\\Valve\\Steam", install, folder, n );
+    wow = steam_engine_path_default( "\\Registry\\Machine\\Software\\Wow6432Node\\Valve\\Steam", install, folder, n );
+    log_line( "[STEAM ENGINE] directory defaults user=%08x machine=%08x wow=%08x",
+              (unsigned)user, (unsigned)machine, (unsigned)wow );
+}
+#endif
+
 /* A game of the first Steam generation loads Valve's Steam.dll, and that
  * looks its client library up in the user's registry. For a registered
  * installation whose program needs it, the local provider is prepared and its
@@ -4348,6 +4504,9 @@ static void runtime_prepare_legacy_steam( const char *target )
     for (i = 0; context.client_dos_path[i]; i++) path[i] = (unsigned char)context.client_dos_path[i];
     path[i] = 0;
     result = steam_legacy_registry_register( path, &failure );
+#ifdef __SWITCH2__
+    if (runtime_engine_active && result == STEAM_LEGACY_REGISTRY_READY) steam_engine_register_folder( path );
+#endif
     log_line( "[STEAM LEGACY] appid=%u client=%s registration=%s status=%08x", context.app_id,
               context.client_dos_path, result == STEAM_LEGACY_REGISTRY_READY ? "ready"
               : result == STEAM_LEGACY_REGISTRY_CONFLICT ? "kept another client's value" : "failed",
@@ -4355,8 +4514,7 @@ static void runtime_prepare_legacy_steam( const char *target )
 }
 
 /* A 64-bit program with Valve's engine: the Steam wrapper finds the running
- * client under SteamClientDll64. The 64-bit path is built the same way as the
- * 32-bit one and has not yet been tried with a game. */
+ * client under SteamClientDll64. */
 static void runtime_register_engine64( void )
 {
     WCHAR path[256];
@@ -4368,6 +4526,9 @@ static void runtime_register_engine64( void )
         path[i] = (unsigned char)runtime_engine_client[i];
     path[i] = 0;
     result = steam_legacy_registry_register_as( path, &failure, 1 );
+#ifdef __SWITCH2__
+    if (result == STEAM_LEGACY_REGISTRY_READY) steam_engine_register_folder( path );
+#endif
     wine_nx_steam_start_trace( "registration", (unsigned int)GetCurrentProcessId(), result, 64, failure );
     log_line( "[STEAM ENGINE] 64-bit client %s registration=%s status=%08x", runtime_engine_client,
               result == STEAM_LEGACY_REGISTRY_READY ? "ready"
@@ -4665,8 +4826,6 @@ static NTSTATUS runtime_prepare_arm64ec(void)
 #define INSTALL_SCRIPT_MARKS "\\Registry\\Machine\\Software\\CorkDeck\\Install scripts"
 #define INSTALL_SCRIPT_COPY_FILES 512
 #define INSTALL_SCRIPT_COPY_DEPTH 6
-
-extern DWORD ntdll_umbstowcs( const char *src, DWORD srclen, WCHAR *dst, DWORD dstlen );
 
 static NTSTATUS install_script_set_value( HANDLE key, const char *name, ULONG type, const void *data, ULONG size )
 {
@@ -5440,6 +5599,16 @@ static int memory_left_behind_ex( int report, int *mine )
                           info.attr & MemAttr_IsBorrowed ? " borrowed" : "",
                           info.attr & MemAttr_IsUncached ? " uncached" : "",
                           loaders ? " (the loader's)" : "" );
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+                if (!loaders && (info.attr & MemAttr_IsBorrowed))
+                {
+                    unsigned handle;
+                    uintptr_t entry;
+                    size_t size;
+                    if (wine_nx_borrowed_stack( info.addr, info.size, &handle, &entry, &size ))
+                        log_line( "[EXIT] native stack handle=%x entry=%p size=%zu", handle, (void *)entry, size );
+                }
+#endif
                 lines++;
             }
             if (!loaders) ours++;
@@ -6412,6 +6581,14 @@ static int return_to_launcher( void )
     /* Name whatever is left: at this point there should be nothing but the
      * pages the loader itself lent out before this program started. */
     release_lent_memory();
+#if defined(__SWITCH2__) && defined(WINE_NX_FEX)
+    if (!wine_nx_threads_other())
+    {
+        int joined = wine_nx_join_finished_pthreads();
+        if (joined < 0) log_line( "[QUIT] native workers still active or unavailable, skipping final joins" );
+        else log_line( "[QUIT] %d additional finished library threads joined", joined );
+    }
+#endif
     clear_heap_attributes();
 #ifdef WINE_NX_SWAP_POC
     if (game_swap_open)
@@ -6574,7 +6751,16 @@ static const char *session_image_origin( const char *name, const char *program_d
 static const char *runtime_end_reason( unsigned int frames, const char *fault )
 {
     if (__atomic_load_n( &runtime_fault_kind, __ATOMIC_ACQUIRE )) return fault;
-    if (__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE )) return "Steam application load error 6:0000065432";
+    int code = __atomic_load_n( &runtime_steam_dialog, __ATOMIC_ACQUIRE );
+    if (__atomic_load_n( &runtime_steam_load_failed, __ATOMIC_ACQUIRE ) ||
+        (code && !frames && __atomic_load_n( &wine_nx_program_exited, __ATOMIC_ACQUIRE ) && wine_nx_program_exit_code))
+    {
+        if (code == 'S')
+            return __atomic_load_n( &runtime_steam_service_missing, __ATOMIC_ACQUIRE ) ?
+                "Steam application load error S:0000065432 (Steam Client Service lookup also failed)" :
+                "Steam application load error S:0000065432";
+        return "Steam application load error 6:0000065432";
+    }
     if (!__atomic_load_n( &wine_nx_program_exited, __ATOMIC_ACQUIRE )) return "closed from outside";
     if (!frames && wine_nx_program_exit_code == ~0u && __atomic_load_n( &runtime_mono_missing, __ATOMIC_ACQUIRE ))
         return "Wine Mono is not installed";
@@ -6747,10 +6933,37 @@ static pthread_mutex_t probe_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct startup_probe
 {
     char leaf[196];
+    const char *location;
     unsigned status, ms, repeats;
     int disposition;
 } startup_probes[32];
 static unsigned probe_first, probe_count, mapped_probes, dropped_probes;
+
+/* OPEN_IF returning PATH_NOT_FOUND for a client log means a parent is
+ * missing. Report only known installation suffixes, never user paths. */
+static const char *startup_log_location( const WCHAR *name, unsigned end )
+{
+    static const char *const locations[] = {
+        "common files\\steam\\logs\\", "program files (x86)\\steam\\logs\\",
+        "program files\\steam\\logs\\", "programdata\\steam\\logs\\",
+        "valve-client\\bin\\logs\\", "windows\\system32\\logs\\", "windows\\syswow64\\logs\\",
+        "valve-client\\logs\\", "steam\\logs\\", "bin\\logs\\", "logs\\"
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(locations); i++)
+    {
+        unsigned len = strlen( locations[i] ), j;
+        if (end < len || (end > len && name[end-len-1] != '\\' && name[end-len-1] != '/')) continue;
+        for (j = 0; j < len; j++)
+        {
+            unsigned c = name[end-len+j];
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (c == '/') c = '\\';
+            if (c != (unsigned char)locations[i][j]) break;
+        }
+        if (j == len) return locations[i];
+    }
+    return end ? "other" : "relative";
+}
 
 /* Loader searches often try several directories before mapping a DLL.
  * Retire only the most recent matching name miss, preserving other errors. */
@@ -6776,6 +6989,7 @@ void wine_nx_failed_file_probe( const WCHAR *name, unsigned len, unsigned status
 {
     struct startup_probe *p;
     char leaf[sizeof(p->leaf)];
+    const char *location = NULL;
     unsigned first = len, prefix = 0;
     DWORD bytes;
     u64 started, now;
@@ -6798,13 +7012,14 @@ void wine_nx_failed_file_probe( const WCHAR *name, unsigned len, unsigned status
     for (unsigned i = prefix; i < bytes; ++i)
         if ((unsigned char)leaf[i] < 32 || leaf[i] == 127) leaf[i] = '?';
     leaf[bytes] = 0;
+    if (!strcasecmp( leaf, "service_log.txt" )) location = startup_log_location( name, first );
     if (disposition < 0 && (bytes < 5 || (strcasecmp( leaf + bytes - 4, ".exe" ) &&
                                            strcasecmp( leaf + bytes - 4, ".dll" )))) return;
 
     pthread_mutex_lock( &probe_mutex );
     /* Coalesce consecutive retries and keep the latest timestamp. */
     p = probe_count ? &startup_probes[(probe_first + probe_count - 1) % ARRAY_SIZE(startup_probes)] : NULL;
-    if (!p || p->status != status || p->disposition != disposition || strcmp( p->leaf, leaf ))
+    if (!p || p->status != status || p->disposition != disposition || p->location != location || strcmp( p->leaf, leaf ))
     {
         if (probe_count == ARRAY_SIZE(startup_probes))
         {
@@ -6814,6 +7029,7 @@ void wine_nx_failed_file_probe( const WCHAR *name, unsigned len, unsigned status
         }
         p = &startup_probes[(probe_first + probe_count++) % ARRAY_SIZE(startup_probes)];
         strcpy( p->leaf, leaf );
+        p->location = location;
         p->status = status;
         p->disposition = disposition;
         p->repeats = 0;
@@ -6831,8 +7047,9 @@ static void report_file_probes(void)
     for (unsigned i = 0; i < probe_count; ++i)
     {
         const struct startup_probe *p = &startup_probes[(probe_first + i) % ARRAY_SIZE(startup_probes)];
-        log_line( "[FILE-PROBE] name=%s status=%08x op=%s disp=%d ms=%u count=%u", p->leaf, p->status,
-                  p->disposition < 0 ? "attributes" : "open", p->disposition, p->ms, p->repeats );
+        log_line( "[FILE-PROBE] name=%s status=%08x op=%s disp=%d ms=%u count=%u%s%s", p->leaf, p->status,
+                  p->disposition < 0 ? "attributes" : "open", p->disposition, p->ms, p->repeats,
+                  p->location ? " folder=" : "", p->location ? p->location : "" );
     }
     pthread_mutex_unlock( &probe_mutex );
 }
@@ -7187,28 +7404,23 @@ int main( int argc, char **argv )
     mkdir( WINE_NX_RUNTIME_WINDOWS, 0777 );
     mkdir( WINE_NX_RUNTIME_WINDOWS "/temp", 0777 );
     mkdir( WINE_SYSTEM_DIR, 0777 );
-    mkdir( WINE_DRIVE_C "/ProgramData", 0777 );
-    mkdir( WINE_DRIVE_C "/users", 0777 );
-    mkdir( WINE_DRIVE_C "/users/Public", 0777 );
-    mkdir( WINE_DRIVE_C "/users/Public/Documents", 0777 );
+    /* The prefix template contains parents before their children. Repair
+     * missing directories on existing cards without touching saved files. */
+    for (unsigned i = 0; i < ARRAY_SIZE(prefix_dirs); ++i)
+    {
+        char folder[512];
+        snprintf( folder, sizeof(folder), WINE_DRIVE_C "/%s", prefix_dirs[i] );
+        if (mkdir( folder, 0777 ) && errno != EEXIST)
+            printf( "[PREFIX] directory %s unavailable, errno=%d\n", prefix_dirs[i], errno );
+    }
+#ifdef __SWITCH2__
+    mkdir( WINE_DRIVE_C "/Program Files", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files/Common Files", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files (x86)", 0777 );
+    mkdir( WINE_DRIVE_C "/Program Files (x86)/Common Files", 0777 );
+#endif
     mkdir( WINE_DRIVE_C "/users/Public/Documents/Steam", 0777 );
-    mkdir( WINE_USER_DIR, 0777 );
-    mkdir( WINE_USER_DIR "/AppData", 0777 );
-    mkdir( WINE_USER_DIR "/AppData/Local", 0777 );
-    mkdir( WINE_USER_DIR "/AppData/LocalLow", 0777 );
     mkdir( WINE_USER_DIR "/AppData/Local/Autorun", 0777 );
-    mkdir( WINE_USER_DIR "/AppData/Roaming", 0777 );
-    /* SHGetFolderPath refuses a folder that is not there unless the caller
-     * asked for it to be created, and a game that ignores that failure reads
-     * its settings from the drive root instead. These are the per-user folders
-     * shell32 marks KFDF_PRECREATE and a Wine prefix comes with. */
-    mkdir( WINE_USER_DIR "/Desktop", 0777 );
-    mkdir( WINE_USER_DIR "/Documents", 0777 );
-    mkdir( WINE_USER_DIR "/Downloads", 0777 );
-    mkdir( WINE_USER_DIR "/Music", 0777 );
-    mkdir( WINE_USER_DIR "/Pictures", 0777 );
-    mkdir( WINE_USER_DIR "/Saved Games", 0777 );
-    mkdir( WINE_USER_DIR "/Videos", 0777 );
     mkdir( RUNTIME_LOGS, 0777 );
     if (!steam_update_recover(RUNTIME_DIR)) {
         printf("Steam update recovery failed. Check the SD card and restart CorkDeck.\n");
@@ -7496,9 +7708,19 @@ int main( int argc, char **argv )
                                 !strcasecmp( own_nro, "/switch/wine/wine-nx-runtime.nro" );
 #endif
 #ifdef __SWITCH2__
-        if (!options.launch_error && !unlink( LOAD_DIALOG_NOTICE ))
-            options.launch_error = "Steam could not start the game (application load error 6:0000065432). "
-                                   "CorkDeck ended the session because the Windows error dialog could not be displayed.";
+        if (!options.launch_error)
+        {
+            FILE *notice = fopen( LOAD_DIALOG_NOTICE, "r" );
+            if (notice)
+            {
+                int code = fgetc(notice);
+                fclose(notice);
+                unlink(LOAD_DIALOG_NOTICE);
+                options.launch_error = code == 'S' ?
+                    "Steam could not start the game (S:0000065432). The Windows error dialog could not be displayed." :
+                    "Steam could not start the game (6:0000065432). The Windows error dialog could not be displayed.";
+            }
+        }
 #endif
         chosen = wine_nx_launcher_run( &options, target, sizeof(target) );
 #ifdef __SWITCH2__
@@ -8113,6 +8335,10 @@ int main( int argc, char **argv )
             log_line( "[FAIL] process parameter allocation" );
             park_forever();
         }
+#ifdef __SWITCH2__
+        _Static_assert( sizeof(dos_path) + 4 <= HORIZON_PROCESS_IMAGE_CHARS, "NT image name must fit" );
+        horizon_record_process_image( &main_nt_name );
+#endif
         runtime_init_peb_process( teb, module, params );
         log_line( "[PEB] image=%s nt=\\??\\%s", dos_path, dos_path );
 #ifdef __SWITCH2__

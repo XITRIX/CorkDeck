@@ -270,6 +270,55 @@ static BOOL local_services_disabled(void)
     return GetEnvironmentVariableW( L"WINE_NX_NO_LOCAL_SCM", disabled, 2 ) == 1 && disabled[0] == '1';
 }
 
+static BOOL embedded_scm(void)
+{
+    WCHAR value[2];
+    return GetEnvironmentVariableW( L"WINE_NX_EMBED_SCM", value, 2 ) == 1 && value[0] == '1';
+}
+
+/* Keep the database and RPC callbacks resident for the process lifetime.
+ * The client continues to use the standard svcctl bindings and handles. */
+static DWORD scm_start_error;
+static BOOL CALLBACK start_local_scm( INIT_ONCE *once, void *param, void **context )
+{
+    DWORD (WINAPI *start)(void);
+    HMODULE server = LoadLibraryExW( L"nxscm.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32 );
+
+    if (!server) scm_start_error = GetLastError();
+    else if (!(start = (void *)GetProcAddress( server, "wine_nx_start_scm" )))
+    {
+        scm_start_error = ERROR_PROC_NOT_FOUND;
+        FreeLibrary( server );
+    }
+    else scm_start_error = start();
+    MESSAGE( "[NXSCM] startup error=%lu\n", scm_start_error );
+    return TRUE;
+}
+
+static DWORD ensure_local_scm(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    RTL_CRITICAL_SECTION *loader = NtCurrentTeb()->Peb->LoaderLock;
+
+    /* A new RPC worker must be able to run DLL_THREAD_ATTACH. */
+    if (loader && RtlIsCriticalSectionLockedByThread( loader ))
+    {
+        MESSAGE( "[NXSCM] loader lock held, deferring RPC\n" );
+        return RPC_S_SERVER_UNAVAILABLE;
+    }
+    if (!InitOnceExecuteOnce( &once, start_local_scm, NULL, NULL )) return GetLastError();
+    return scm_start_error;
+}
+
+static void report_scm_result( const char *operation, DWORD error )
+{
+    static LONG count;
+    DWORD saved = GetLastError();
+    if (embedded_scm() && InterlockedIncrement( &count ) <= 32)
+        MESSAGE( "[NXSCM] %s error=%lu\n", operation, error );
+    SetLastError( saved );
+}
+
 /******************************************************************************
  *     OpenSCManagerW   (sechost.@)
  */
@@ -280,17 +329,26 @@ SC_HANDLE WINAPI DECLSPEC_HOTPATCH OpenSCManagerW( const WCHAR *machine, const W
 
     TRACE( "%s %s %#lx\n", debugstr_w(machine), debugstr_w(database), access );
 
-    /* The standalone Horizon runtime does not start services.exe. Avoid
-     * raising an RPC transport exception for an absent local endpoint.
-     * Explicit remote bindings still go through the normal RPC client. */
-    if ((!machine || !*machine || (machine[0] == '.' && !machine[1])) && local_services_disabled())
+    /* Explicit remote bindings never start a local server. */
+    if (!machine || !*machine || (machine[0] == '.' && !machine[1]))
     {
-        SetLastError( RPC_S_SERVER_UNAVAILABLE );
-        return NULL;
+        if (local_services_disabled()) err = RPC_S_SERVER_UNAVAILABLE;
+        else if (embedded_scm()) err = ensure_local_scm();
+        else err = ERROR_SUCCESS;
+        if (err)
+        {
+            SetLastError( err );
+            return NULL;
+        }
     }
 
     __TRY
     {
+#ifdef __arm64ec__
+        static LONG requests;
+        if (embedded_scm() && InterlockedIncrement(&requests) <= 8)
+            MESSAGE( "[NXSCM] client OpenSCManager access=%lx\n", access );
+#endif
         err = svcctl_OpenSCManagerW( machine, database, access, &handle );
     }
     __EXCEPT(rpc_filter)
@@ -299,6 +357,7 @@ SC_HANDLE WINAPI DECLSPEC_HOTPATCH OpenSCManagerW( const WCHAR *machine, const W
     }
     __ENDTRY
 
+    report_scm_result( "OpenSCManager", err );
     SetLastError( err );
     return handle;
 }
@@ -345,6 +404,7 @@ SC_HANDLE WINAPI DECLSPEC_HOTPATCH OpenServiceW( SC_HANDLE manager, const WCHAR 
     }
     __ENDTRY
 
+    report_scm_result( "OpenService", err );
     if (!err) return handle;
     SetLastError( err );
     return 0;
@@ -1069,6 +1129,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH StartServiceW( SC_HANDLE service, DWORD argc, cons
     }
     __ENDTRY
 
+    report_scm_result( "StartService", err );
     return set_error( err );
 }
 
@@ -2192,7 +2253,7 @@ HDEVNOTIFY WINAPI I_ScRegisterDeviceNotification( HANDLE handle, DEV_BROADCAST_H
     /* Standalone Horizon has no wine_plugplay service. Keep the registration
      * valid for unregistration, as when the listener cannot connect, without
      * starting a worker that immediately raises RPC_S_SERVER_UNAVAILABLE. */
-    if (!device_notify_thread && !local_services_disabled())
+    if (!device_notify_thread && !local_services_disabled() && !embedded_scm())
         device_notify_thread = CreateThread( NULL, 0, device_notify_proc, NULL, 0, NULL );
 
     LeaveCriticalSection( &service_cs );

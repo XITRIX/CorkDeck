@@ -181,6 +181,47 @@ static void test_winrt_activation(void)
     }
     puts("WinRT activation: metadata, controllers and storage DllPath queries passed");
 }
+static void test_prefix_defaults(void)
+{
+    static const unsigned short user_path[] = u"User\\S-1-5-21-0-0-0-1000";
+    static const unsigned short shell[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+    static const unsigned short personal[] = u"Personal", custom[] = u"D:\\Settings";
+    static const unsigned char dx[] = {0,0,0,9,0,0,0,0};
+    struct horizon_reg_key *user = open_key(horizon_registry.root, user_path, sizeof(user_path)-2);
+    struct horizon_reg_key *key;
+    assert(user);
+#define EXPECT(base, path, name, kind, value) \
+    check_value(base, path, sizeof(path)-2, name, sizeof(name)-2, kind, value, sizeof(value))
+    EXPECT(machine_key(), u"Software\\Microsoft\\DirectX", u"InstalledVersion", HORIZON_REG_BINARY, dx);
+    EXPECT(machine_key(), u"Software\\Microsoft\\Windows NT\\CurrentVersion\\MCI Extensions", u"wav",
+           HORIZON_REG_SZ, u"WaveAudio");
+    EXPECT(machine_key(), u"Software\\Microsoft\\Windows NT\\CurrentVersion\\MCI32", u"WaveAudio",
+           HORIZON_REG_SZ, u"mciwave.dll");
+    EXPECT(machine_key(), u"Software\\Classes\\Interface\\{00020400-0000-0000-C000-000000000046}\\ProxyStubClsid32",
+           u"", HORIZON_REG_SZ, u"{00020420-0000-0000-C000-000000000046}");
+    EXPECT(machine_key(), u"Software\\Classes\\Interface\\{36B73882-C2C8-11CF-8B46-00805F6CEF60}\\ProxyStubClsid32",
+           u"", HORIZON_REG_SZ, u"{670D1D20-A068-11D0-B3F0-00AA003761C5}");
+    EXPECT(machine_key(), shell, u"Common Documents", HORIZON_REG_EXPAND_SZ, u"%PUBLIC%\\Documents");
+    EXPECT(user, shell, personal, HORIZON_REG_EXPAND_SZ, u"%USERPROFILE%\\Documents");
+    EXPECT(user, shell, u"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}", HORIZON_REG_EXPAND_SZ,
+           u"%USERPROFILE%\\Saved Games");
+    EXPECT(user, u"Environment", u"TEMP", HORIZON_REG_SZ, u"C:\\users\\steamuser\\AppData\\Local\\Temp");
+    key = open_key(user, shell, sizeof(shell)-2);
+    assert(key && !horizon_reg_set_value(&horizon_registry, key, personal, sizeof(personal)-2,
+                                         HORIZON_REG_SZ, custom, sizeof(custom)));
+    horizon_registry_changed(key);
+    horizon_reg_release(&horizon_registry, key);
+    horizon_reg_release(&horizon_registry, user);
+    assert(horizon_registry_flush());
+    reload();
+    user = open_key(horizon_registry.root, user_path, sizeof(user_path)-2);
+    assert(user);
+    EXPECT(user, shell, personal, HORIZON_REG_SZ, custom);
+    horizon_reg_release(&horizon_registry, user);
+#undef EXPECT
+    puts("Prefix defaults: COM, MCI, DirectX, shell folders, user temp and saved override passed");
+}
+
 static void test_machine_identity(void)
 {
     static const unsigned short *computer_paths[] = {
@@ -265,6 +306,18 @@ static void test_save_and_load(void)
     char path[512], tmp[512], user_file[512], *text_file;
 
     for (i = 0; i < sizeof(binary); i++) binary[i] = i * 7;
+#ifdef __SWITCH2__
+    {
+        static const unsigned short current[] = u"Software\\Microsoft\\Windows\\CurrentVersion";
+        static const unsigned short common[] = u"CommonFilesDir", common32[] = u"CommonFilesDir (x86)";
+        static const unsigned short native_dir[] = u"C:\\Program Files\\Common Files";
+        static const unsigned short wow_dir[] = u"C:\\Program Files (x86)\\Common Files";
+        check_value(machine_key(), current, sizeof(current)-2, common, sizeof(common)-2,
+                    HORIZON_REG_SZ, native_dir, sizeof(native_dir));
+        check_value(machine_key(), current, sizeof(current)-2, common32, sizeof(common32)-2,
+                    HORIZON_REG_SZ, wow_dir, sizeof(wow_dir));
+    }
+#endif
     check_value(machine_key(), profiles, sizeof(profiles)-2, profiles_name, sizeof(profiles_name)-2,
                 HORIZON_REG_SZ, profiles_dir, sizeof(profiles_dir));
     key = open_key(machine_key(), profiles, sizeof(profiles)-2);
@@ -430,6 +483,17 @@ int main(void)
     get.hkey=key; horizon_server_handle_registry(&connection,(void *)&get,NULL,0);
     assert(!status() && payload_size==26 && !memcmp(payload,"m\0m\0d\0",6));
     test_winrt_activation();
+    {
+        static const unsigned short factory[] = u"{00000320-0000-0000-C000-000000000046}";
+        unsigned int iid = open_path(0, "\\Registry\\Machine\\Software\\Classes\\Interface\\{00000122-0000-0000-c000-000000000046}");
+        get.hkey = open_path(iid, "ProxyStubClsid32");
+        horizon_server_handle_registry(&connection,(void *)&get,NULL,0);
+        assert(!status() && payload_size == sizeof(factory) && !memcmp(payload,factory,sizeof(factory)));
+        get.hkey = open_path(iid, "NumMethods");
+        horizon_server_handle_registry(&connection,(void *)&get,NULL,0);
+        assert(!status() && payload_size == 4 && !memcmp(payload,u"7",4));
+        puts("OLE proxy lookup for IDropTarget passed");
+    }
     user=open_path(0,"\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\Wine\\Drivers");
     get.hkey=user; horizon_server_handle_registry(&connection,(void *)&get,(void *)name,wide(name,"Audio"));
     assert(!status() && payload_size==16 && !memcmp(payload,"n\0x\0",4));
@@ -455,6 +519,7 @@ int main(void)
     assert(!horizon_registry_flush_key(key));
     for(i=0;i<handle_count;i++) horizon_server_free_object(handles[i].object);
     test_batching();
+    test_prefix_defaults();
     test_machine_identity();
     test_save_and_load();
     puts("Registry server: protocol layouts, HKCU identity, COM/audio seeds, truncated replies, notifications and saved hives passed");

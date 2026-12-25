@@ -54,10 +54,11 @@ def inspect_server_core(build):
 
     inputs = production_inputs("horizon")
     sources = []
-    for kind in ('core', 'table', 'image', 'atom', 'context', 'hook'):
+    includes = ('core', 'table', 'pipe', 'image', 'atom', 'context', 'hook')
+    for kind in includes:
         name = f'wine_server_{kind}.inc'
-        if kind in ('core', 'table'):
-            expected = generate(table=kind == 'table')
+        if kind in ('core', 'table', 'pipe'):
+            expected = generate(table=kind == 'table', pipe=kind == 'pipe')
         else:
             tool = ROOT / f'horizon-wine/tools/wine_server_{kind}.py'
             expected = runpy.run_path(str(tool))['generate']()
@@ -65,7 +66,7 @@ def inspect_server_core(build):
         if not {name, "server_protocol.h"} <= used or (build / name).read_bytes() != expected.encode():
             raise ValueError(f'Production build has a missing or stale {name}')
         sources.extend(re.findall(r'^#line \d+ "(server/[^"]+)"', expected, re.M))
-    print('Verified six generated includes from', *sorted(set(sources)))
+    print(f'Verified {len(includes)} generated includes from', *sorted(set(sources)))
 
 
 def inspect_linked_modules(build):

@@ -30,6 +30,8 @@ struct steam_provider {
     struct steam_app_view app_view;
     struct steam_remove_view remove_view;
     char vault_pass[128];int restore,save_session;struct steam_session_view vault;
+    /* Borrowed only between successful CM logon and worker teardown. */
+    const struct steam_auth *online_auth;
     struct steam_cm *active_cm;uint64_t active_id;uint32_t active_session;unsigned int heartbeat;Uint32 last_heartbeat;
 };
 /* Authentication rejection and protocol errors are never transport retries. */
@@ -242,8 +244,11 @@ connect:
 authenticated:
     state(p,STEAM_LOGGING_ON,0,0,0);
     if(!logon(cm,auth,&session,&cell,&hb,&error))goto done;
-    state(p,STEAM_ONLINE,0,0,auth->steam_id);
     steam_secret_clear(auth->access_token,sizeof(auth->access_token));
+    SDL_LockMutex(p->mutex);
+    p->online_auth=auth;
+    p->view=(struct steam_status_view){.state=STEAM_ONLINE,.steam_id=auth->steam_id};
+    SDL_UnlockMutex(p->mutex);
     p->active_cm=cm;p->active_id=auth->steam_id;p->active_session=session;p->heartbeat=hb;p->last_heartbeat=SDL_GetTicks();
     SDL_LockMutex(p->mutex);p->library_view.state=STEAM_LIBRARY_IDLE;SDL_UnlockMutex(p->mutex);
     steam_provider_refresh_library(p);
@@ -446,6 +451,7 @@ authenticated:
     }
 done:
     SDL_LockMutex(p->mutex);
+    p->online_auth=NULL;
     if (p->repair_mask) {
         p->repair_view.state=STEAM_DOWNLOAD_ERROR;
         p->repair_mask=0;
@@ -533,9 +539,34 @@ int steam_provider_guard(struct steam_provider *p,const char *code)
     for(i=0;i<n;++i)if(!((code[i]>='A'&&code[i]<='Z')||(code[i]>='0'&&code[i]<='9')))return 0;
     SDL_LockMutex(p->mutex);strcpy(p->guard,code);SDL_UnlockMutex(p->mutex);return 1;
 }
+/* A Play sign-in never replaces or forgets an encrypted vault. */
+void steam_provider_cancel_sign_in(struct steam_provider *p)
+{
+    disconnect(p);
+}
+unsigned steam_provider_prepare_launch(struct steam_provider *p,struct steam_auth *dst)
+{
+    if(!dst)return 3401;
+    steam_auth_clear(dst);
+    if(!p)return 3401;
+    SDL_LockMutex(p->mutex);
+    const struct steam_auth *src=p->online_auth;
+    int ok=src && p->view.state==STEAM_ONLINE && !cancelled(p) && !p->vault.saving &&
+        src->state==STEAM_AUTH_TOKENS && src->steam_id && src->steam_id==p->view.steam_id &&
+        src->account_name[0] && src->refresh_token[0] &&
+        steam_token_subject(src->refresh_token)==src->steam_id;
+    if(ok){
+        dst->state=src->state;
+        dst->steam_id=src->steam_id;
+        strcpy(dst->account_name,src->account_name);
+        strcpy(dst->refresh_token,src->refresh_token);
+    }
+    SDL_UnlockMutex(p->mutex);
+    return ok?0:3403;
+}
 int steam_provider_login_qr(struct steam_provider *p)
 {
-    steam_provider_logout(p);p->qr=1;SDL_AtomicSet(&p->cancel,0);
+    disconnect(p);p->qr=1;SDL_AtomicSet(&p->cancel,0);
     state(p,STEAM_CONNECTING,0,0,0);p->thread=SDL_CreateThreadWithStackSize(run,"steam-session",256u*1024u,p);
     if(!p->thread){state(p,STEAM_ERROR,5,0,0);return 0;}return 1;
 }

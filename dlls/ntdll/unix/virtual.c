@@ -2726,15 +2726,23 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
  * Make sure that the pages corresponding to the address range of the view
  * are committed in the ARM64EC code map.
  */
-static void commit_arm64ec_map( struct file_view *view )
+static NTSTATUS commit_arm64ec_map( const void *addr, SIZE_T length )
 {
-    size_t start = ((size_t)view->base >> page_shift) / 8;
-    size_t end = (((size_t)view->base + view->size) >> page_shift) / 8;
-    size_t size = ROUND_SIZE( start, end + 1 - start, page_mask );
-    void *base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
+    SIZE_T start, end, size;
+    void *base;
 
-    view->protect |= VPROT_ARM64EC;
-    set_vprot( arm64ec_view, base, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+    /* A view ending at a bitmap page boundary does not touch the next page.
+     * The same checked range is used for PE images, private EC code and FEX. */
+    if (!arm64ec_view || !length || (ULONG_PTR)addr > ~(ULONG_PTR)0 - length)
+        return STATUS_INVALID_ADDRESS;
+    start = ((ULONG_PTR)addr >> page_shift) / 8;
+    end = (((ULONG_PTR)addr + length - 1) >> page_shift) / 8;
+    if (end >= arm64ec_view->size) return STATUS_INVALID_ADDRESS;
+    size = ROUND_SIZE( start, end + 1 - start, page_mask );
+    base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
+    if (!set_vprot( arm64ec_view, base, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
+        return STATUS_NO_MEMORY;
+    return STATUS_SUCCESS;
 }
 
 #if defined(__SWITCH__) && defined(WINE_NX_FEX)
@@ -2788,24 +2796,15 @@ done:
 NTSTATUS wine_nx_set_fex_code_range( void *base, SIZE_T size, BOOL enable )
 {
     sigset_t sigset;
-    NTSTATUS status = STATUS_SUCCESS;
-    SIZE_T start, end, map_size;
-    void *map_base;
+    NTSTATUS status;
 
     if (!size || ((ULONG_PTR)base & page_mask) || (size & page_mask) ||
         (ULONG_PTR)base > ~(ULONG_PTR)0 - size) return STATUS_INVALID_PARAMETER;
     if (!is_arm64ec()) return STATUS_SUCCESS;
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    start = ((ULONG_PTR)base >> page_shift) / 8;
-    end = (((ULONG_PTR)base + size - 1) >> page_shift) / 8;
-    if (!arm64ec_view || end >= arm64ec_view->size) status = STATUS_INVALID_ADDRESS;
-    else
+    if (!(status = commit_arm64ec_map( base, size )))
     {
-        map_base = ROUND_ADDR( (char *)arm64ec_view->base + start, page_mask );
-        map_size = ROUND_SIZE( start, end + 1 - start, page_mask );
-        if (!set_vprot( arm64ec_view, map_base, map_size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED ))
-            status = STATUS_NO_MEMORY;
-        else if (enable) set_arm64ec_range( base, size );
+        if (enable) set_arm64ec_range( base, size );
         else clear_arm64ec_range( base, size );
     }
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
@@ -2996,6 +2995,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
     if (alloc_type & MEM_REPLACE_PLACEHOLDER)
     {
         struct file_view *view;
+        unsigned int old_protect;
 
         if (!(view = find_view( base, 0 ))) return STATUS_INVALID_PARAMETER;
         if (view->base != base || view->size != size) return STATUS_CONFLICTING_ADDRESSES;
@@ -3003,8 +3003,13 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
 
         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
 
+        old_protect = view->protect;
         view->protect = vprot | VPROT_PLACEHOLDER;
-        set_vprot( view, base, size, vprot );
+        if (!set_vprot( view, base, size, vprot ))
+        {
+            view->protect = old_protect;
+            return STATUS_NO_MEMORY;
+        }
         if (vprot & VPROT_WRITEWATCH)
         {
             kernel_writewatch_register_range( view, base, size );
@@ -3636,7 +3641,7 @@ static void alloc_arm64ec_map(void)
 /***********************************************************************
  *           update_arm64ec_ranges
  */
-static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
+static NTSTATUS update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
                                    const IMAGE_DATA_DIRECTORY *dir, UINT *entry_point )
 {
     const IMAGE_ARM64EC_METADATA *metadata;
@@ -3645,13 +3650,16 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
     const IMAGE_LOAD_CONFIG_DIRECTORY *cfg = (void *)(base + dir->VirtualAddress);
     ULONG i, size = min( dir->Size, cfg->Size );
 
-    if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return;
-    if (!cfg->CHPEMetadataPointer) return;
+    NTSTATUS status;
+
+    if (size <= offsetof( IMAGE_LOAD_CONFIG_DIRECTORY, CHPEMetadataPointer )) return STATUS_SUCCESS;
+    if (!cfg->CHPEMetadataPointer) return STATUS_SUCCESS;
     if (!arm64ec_view) alloc_arm64ec_map();
-    commit_arm64ec_map( view );
+    if ((status = commit_arm64ec_map( view->base, view->size ))) return status;
+    view->protect |= VPROT_ARM64EC;
     metadata = (void *)(base + (cfg->CHPEMetadataPointer - nt->OptionalHeader.ImageBase));
     *entry_point = redirect_arm64ec_rva( base, nt->OptionalHeader.AddressOfEntryPoint, metadata );
-    if (!metadata->CodeMap) return;
+    if (!metadata->CodeMap) return STATUS_SUCCESS;
     map = (void *)(base + metadata->CodeMap);
 
     for (i = 0; i < metadata->CodeMapCount; i++)
@@ -3659,6 +3667,7 @@ static void update_arm64ec_ranges( struct file_view *view, IMAGE_NT_HEADERS *nt,
         if ((map[i].StartOffset & 0x3) != 1 /* arm64ec */) continue;
         set_arm64ec_range( base + (map[i].StartOffset & ~3), map[i].Length );
     }
+    return STATUS_SUCCESS;
 }
 
 
@@ -4275,7 +4284,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             image_info->machine = nt->FileHeader.Machine;
         }
         if (image_info->machine == IMAGE_FILE_MACHINE_AMD64)
-            update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
+        {
+            NTSTATUS ec_status = update_arm64ec_ranges( view, nt, dir, &image_info->entry_point );
+            if (ec_status) { status = ec_status; goto done; }
+        }
     }
 #endif
     if (machine && machine != nt->FileHeader.Machine)
@@ -7290,6 +7302,18 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
 
+    /* A commit or placeholder replacement must leave the existing view
+     * intact if the code bitmap cannot be made writable. Prepare the whole
+     * view because delete_view clears its full range on release. */
+    if ((attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && base &&
+        (!(type & MEM_RESERVE) || (type & MEM_REPLACE_PLACEHOLDER)) &&
+        (view = find_view( base, size )) &&
+        (status = commit_arm64ec_map( view->base, view->size )))
+    {
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        return status;
+    }
+
     if ((type & MEM_RESERVE) || !base)
     {
         if (!(status = get_vprot_flags( protect, &vprot, FALSE )))
@@ -7328,6 +7352,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
             if (status == STATUS_SUCCESS)
             {
                 base = view->base;
+                if ((attributes & MEM_EXTENDED_PARAMETER_EC_CODE) && !(type & MEM_REPLACE_PLACEHOLDER) &&
+                    (status = commit_arm64ec_map( view->base, view->size )))
+                {
+                    delete_view( view );
+                    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+                    return status;
+                }
 #ifdef __SWITCH2__
                 if (kaihen_guest_stub_page( ret, size, type, protect, attributes ))
                 {
@@ -7382,7 +7413,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
 
     if (!status && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE))
     {
-        commit_arm64ec_map( view );
+        view->protect |= VPROT_ARM64EC;
         set_arm64ec_range( base, size );
     }
 

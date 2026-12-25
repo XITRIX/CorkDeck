@@ -53,6 +53,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
 {
     extern void horizon_continue_context( const CONTEXT *context );
     CONTEXT resume;
+    _Alignas(16) CONTEXT dispatch;
 
     if (!context || (context->ContextFlags & CONTEXT_ARM64_FULL) != CONTEXT_ARM64_FULL)
         return STATUS_INVALID_PARAMETER;
@@ -65,29 +66,51 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
             context->Pc >= 0x8000000000ULL)
             return STATUS_INVALID_ADDRESS;
         if (!peb->EcCodeBitMap) return STATUS_INVALID_PARAMETER;
-#ifdef __SWITCH2__
-        {
-            extern void nx_crash_wine_continue( uintptr_t, uintptr_t, unsigned int ) __attribute__((weak));
-            if (nx_crash_wine_continue && context->Pc != (ULONG_PTR)pRtlUserThreadStart)
-                nx_crash_wine_continue( context->Pc, context->Sp, context->ContextFlags );
-        }
-#endif
         if (!is_ec_code( context->Pc ))
         {
+            typeof(NtCurrentTeb()) teb = NtCurrentTeb();
             CONTEXT *guest;
             SIZE_T written;
             NTSTATUS status;
 
             if (context->Sp < sizeof(*guest) + 16) return STATUS_INVALID_ADDRESS;
-            guest = (CONTEXT *)((context->Sp - sizeof(*guest)) & ~(ULONG_PTR)15);
-            status = NtWriteVirtualMemory( NtCurrentProcess(), guest, context, sizeof(*guest), &written );
-            if (status) return status;
-            if (written != sizeof(*guest)) return STATUS_PARTIAL_COPY;
+            if (!teb || !teb->ChpeV2CpuAreaInfo || !pKiUserEmulationDispatcher) return STATUS_INVALID_PARAMETER;
+
+            /* Horizon runs the syscall on the caller's stack. NtContinue can
+             * unwind into that very stack, including the frame that supplied
+             * the context. Keep the dispatcher copy below live callers and
+             * preserve the original x64 SP inside it. */
             resume = *context;
+            dispatch = resume;
+            dispatch.ContextFlags = CONTEXT_ARM64_FULL;
+            if ((ULONG_PTR)&dispatch >= (ULONG_PTR)teb->Tib.StackLimit &&
+                (ULONG_PTR)(&dispatch + 1) <= resume.Sp && resume.Sp <= (ULONG_PTR)teb->Tib.StackBase)
+                guest = &dispatch;
+            else
+            {
+                guest = (CONTEXT *)((resume.Sp - sizeof(*guest)) & ~(ULONG_PTR)15);
+                status = NtWriteVirtualMemory( NtCurrentProcess(), guest, &dispatch, sizeof(*guest), &written );
+                if (status) return status;
+                if (written != sizeof(*guest)) return STATUS_PARTIAL_COPY;
+            }
+            /* Match Wine's ARM64 restore_context. FEX BeginSimulation
+             * expects the dispatcher to have entered simulation already. */
             resume.Sp = (ULONG_PTR)guest;
             resume.Pc = (ULONG_PTR)pKiUserEmulationDispatcher;
+            resume.ContextFlags = CONTEXT_ARM64_FULL;
+            resume.X18 = (ULONG_PTR)teb;
+            teb->ChpeV2CpuAreaInfo->InSimulation = 1;
             context = &resume;
         }
+#ifdef __SWITCH2__
+        {
+            extern void nx_crash_wine_continue( uintptr_t, uintptr_t, unsigned int, int ) __attribute__((weak));
+            const CONTEXT *target = context == &resume ? &dispatch : context;
+            if (nx_crash_wine_continue && target->Pc != (ULONG_PTR)pRtlUserThreadStart)
+                nx_crash_wine_continue( target->Pc, target->Sp, target->ContextFlags,
+                                        context == &resume ? (resume.Sp == (ULONG_PTR)&dispatch ? 2 : 1) : 0 );
+        }
+#endif
     }
     horizon_trace( "[CONTINUE] flags=%08x pc=%llx sp=%llx x18=%llx\n",
                    context->ContextFlags, (unsigned long long)context->Pc,
@@ -442,27 +465,19 @@ void signal_init_process( TEB *teb )
 /* Installed by the opt-in runtime after native WoW64 initialization. */
 void (*wine_nx_wow64_thread_start)( PRTL_THREAD_START_ROUTINE, void *, BOOL, TEB * );
 
+#include "signal_arm64_start.h"
+
 void DECLSPEC_NORETURN wine_nx_start_arm64ec_thread( PRTL_THREAD_START_ROUTINE entry, void *arg,
                                                   BOOL suspend, TEB *teb )
 {
     extern void horizon_continue_context( const CONTEXT *context );
-    CONTEXT initial = {0}, *saved;
+    CONTEXT initial = { .ContextFlags = CONTEXT_ARM64_ALL }, *saved;
 
     wine_nx_set_active_pe_teb( teb );
-    initial.ContextFlags = CONTEXT_ARM64_FULL;
-    initial.X0 = (ULONG_PTR)entry;
-    initial.X1 = (ULONG_PTR)arg;
+    init_arm64_thread_context( get_thread_data(), teb, (void *)entry, arg, suspend, &initial );
+    saved = save_arm64_start_context( &initial );
+    initial.ContextFlags = saved->ContextFlags;
     initial.X18 = (ULONG_PTR)teb;
-    initial.Sp = (ULONG_PTR)teb->Tib.StackBase & ~(ULONG_PTR)15;
-    initial.Pc = (ULONG_PTR)pRtlUserThreadStart;
-    if (suspend)
-    {
-        initial.ContextFlags |= CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE;
-        wait_suspend( &initial );
-        initial.ContextFlags = CONTEXT_ARM64_FULL;
-    }
-    saved = (CONTEXT *)(initial.Sp & ~(ULONG_PTR)15) - 1;
-    *saved = initial;
     initial.Sp = (ULONG_PTR)saved;
     initial.X0 = (ULONG_PTR)saved;
     initial.Pc = (ULONG_PTR)pLdrInitializeThunk;
@@ -569,6 +584,27 @@ static __thread unsigned nx_result_count;
  * Retain numeric classes and aggregate access flags, never object contents. */
 enum { NX_STARTUP_ERRORS = 48 };
 static struct { unsigned long long key; unsigned count; } nx_startup_errors[NX_STARTUP_ERRORS];
+/* Keep the complete 32-bit device code. The ordinary startup table only
+ * has 16 bits for a query class. Never inspect IOCTL input/output buffers. */
+static struct { unsigned long long key; unsigned count; } nx_ioctl_errors[16];
+static void nx_note_ioctl_error( unsigned status, unsigned code )
+{
+    unsigned long long key = ((unsigned long long)status << 32) | code;
+    for (unsigned i = 0; i < sizeof(nx_ioctl_errors) / sizeof(nx_ioctl_errors[0]); ++i)
+    {
+        unsigned long long seen = 0;
+        if (!__atomic_compare_exchange_n( &nx_ioctl_errors[i].key, &seen, key, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED ) && seen != key) continue;
+        /* A system termination can prevent the normal exit summary. */
+        if (__atomic_add_fetch( &nx_ioctl_errors[i].count, 1, __ATOMIC_RELAXED ) == 1)
+        {
+            char line[80];
+            snprintf( line, sizeof(line), "[NT-IOCTL-FIRST] code=%08x status=%08x", code, status );
+            wine_nx_runtime_trace( line );
+        }
+        return;
+    }
+}
 static unsigned nx_untracked_errors;
 static unsigned nx_event_opens, nx_mutex_opens, nx_token_denied_access;
 static unsigned nx_adjust_opens, nx_adjust_ok, nx_adjust_missing;
@@ -588,7 +624,8 @@ static void nx_note_protect( unsigned status, int has_addr, int has_size, int ha
 /* Confirm which previously unsupported calls completed, even when the
  * caller exits after an unrelated failure. No buffers or results retained. */
 static struct { unsigned id, cls, count; } nx_query_successes[] = {
-    {0x10, 3, 0}, {0x19, 7, 0}, {0x19, 31, 0}, {0x21, 3, 0}, {0x36, 16, 0}
+    {0x10, 3, 0}, {0x19, 7, 0}, {0x19, 27, 0}, {0x19, 31, 0}, {0x19, 43, 0},
+    {0x21, 2, 0}, {0x21, 3, 0}, {0x21, 4, 0}, {0x21, 5, 0}, {0x21, 28, 0}, {0x36, 16, 0}
 };
 
 static unsigned nx_query_class( unsigned id, unsigned x0, unsigned x1, unsigned x2 )
@@ -603,6 +640,7 @@ static unsigned nx_query_class( unsigned id, unsigned x0, unsigned x1, unsigned 
         break;
     case 0x23: cls = x2; break; /* NtQueryVirtualMemory */
     case 0x36: cls = x0; break; /* NtQuerySystemInformation */
+    case 0x5b: cls = x0; break; /* NtWaitForMultipleObjects handle count */
     default: return 0;
     }
     return cls < 0xffff ? cls + 1 : 0; /* distinguish class zero from no class */
@@ -673,7 +711,17 @@ void wine_nx_report_startup_errors(void)
         int len = snprintf( line, sizeof(line), "[NT-STARTUP] syscall=%x status=%08x count=%u",
                             (unsigned)(key >> 32) & 0xffff, (unsigned)key, count );
         if (cls && len > 0 && (unsigned)len < sizeof(line))
-            snprintf( line + len, sizeof(line) - len, " class=%u", cls - 1 );
+            snprintf( line + len, sizeof(line) - len, " %s=%u",
+                      ((key >> 32) & 0xffff) == 0x5b ? "handles" : "class", cls - 1 );
+        wine_nx_runtime_trace( line );
+    }
+    for (unsigned i = 0; i < sizeof(nx_ioctl_errors) / sizeof(nx_ioctl_errors[0]); ++i)
+    {
+        unsigned long long key = __atomic_load_n( &nx_ioctl_errors[i].key, __ATOMIC_RELAXED );
+        unsigned count = __atomic_load_n( &nx_ioctl_errors[i].count, __ATOMIC_RELAXED );
+        if (!key || !count) continue;
+        snprintf( line, sizeof(line), "[NT-IOCTL] code=%08x status=%08x count=%u",
+                  (unsigned)key, (unsigned)(key >> 32), count );
         wine_nx_runtime_trace( line );
     }
     if (dropped)
@@ -730,6 +778,7 @@ static void nx_report_results(unsigned exit_code)
 }
 extern void nx_crash_vm_failure(unsigned int, unsigned int, unsigned int) __attribute__((weak));
 extern int nx_crash_sys_enter(unsigned int, uintptr_t) __attribute__((weak));
+extern void nx_crash_ec_file(unsigned int, unsigned int, unsigned int) __attribute__((weak));
 extern void nx_crash_sys_leave(unsigned int, uintptr_t, unsigned int) __attribute__((weak));
 #endif
 void *wine_nx_arm64ec_dispatch_ret;
@@ -798,6 +847,14 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
                                                  handler != (ULONG_PTR *)NtSetInformationThread)) &&
                    nx_crash_sys_enter && nx_crash_sys_leave &&
                    nx_crash_sys_enter(syscall_id,(uintptr_t)handler);
+    if (sampled && nx_crash_ec_file)
+    {
+        /* Scalar metadata only. Never dereference a guest pointer for tracing. */
+        if (handler == (ULONG_PTR *)NtReadFile)
+            nx_crash_ec_file(syscall_id, x5 > UINT32_MAX, (unsigned)x6);
+        else if (handler == (ULONG_PTR *)NtQueryInformationFile || handler == (ULONG_PTR *)NtQueryVolumeInformationFile)
+            nx_crash_ec_file(syscall_id, (unsigned)x4, (unsigned)x3);
+    }
     /* FEX times each translation. Preserve the bounded loader trace for
      * guest operations even when a worker compiles several blocks in a row. */
     unsigned int loader_call = handler == (ULONG_PTR *)NtQueryPerformanceCounter ? 0 : wine_nx_loader_calls;
@@ -892,6 +949,8 @@ ULONG_PTR wine_nx_do_syscall( ULONG_PTR *stack_args,
     if (&nx_fex_sampling && __atomic_load_n(&nx_fex_sampling,__ATOMIC_RELAXED))
     {
         if (syscall_id == 0x50) nx_note_protect( (unsigned)result, !!x1, !!x2, !!x4 );
+        if (syscall_id == 0x07 && ((unsigned)result >> 30) == 3)
+            nx_note_ioctl_error( (unsigned)result, (unsigned)x5 );
         nx_note_result(syscall_id,(unsigned)result,x0,x1,x2);
     }
     if (sampled) nx_crash_sys_leave(syscall_id,(uintptr_t)handler,(unsigned int)result);
@@ -2433,9 +2492,7 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
 
     init_arm64_thread_context( data, teb, (void *)entry, arg, data->suspend, &context );
 
-    ctx = (CONTEXT *)((ULONG_PTR)context.Sp & ~15) - 1;
-    *ctx = context;
-    ctx->ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18;
+    ctx = save_arm64_start_context( &context );
     signal_set_full_context( ctx );
 
     frame->sp    = (ULONG64)ctx;

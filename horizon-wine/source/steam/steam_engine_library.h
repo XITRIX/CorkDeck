@@ -9,7 +9,7 @@ static char engine_install_root[1024], engine_manifest_path[1024], engine_mount[
 static char engine_manifest[16384];
 static unsigned engine_mount_len, engine_mount_hits;
 static int engine_manifest_created, engine_mount_created;
-static char engine_mount_dir[1024];
+static char engine_mount_dir[1024], engine_created_logs[1024];
 
 /* A cold client requests app metadata only after sign-in. Give its
  * background pump time for both the metadata and full-data requests. */
@@ -59,8 +59,15 @@ static int engine_acf_token(FILE *f, char *out, size_t cap)
     return 1;
 }
 
+/* Steam lists shared installations by source app instead of manifest ID.
+ * Older CorkDeck markers only identified the common redistributables by ID. */
+static unsigned engine_common_source(uint64_t id)
+{
+    return ((id >= 228981 && id <= 228990) || id == 229020) ? 228980 : 0;
+}
+
 static int engine_client_manifest(unsigned app, uint64_t size, const uint64_t *ids,
-                                  const uint64_t *manifests, unsigned count)
+                                  const uint64_t *manifests, const unsigned *sources, unsigned count)
 {
     struct stat s;
     FILE *f;
@@ -77,7 +84,7 @@ static int engine_client_manifest(unsigned app, uint64_t size, const uint64_t *i
         uint64_t number;
         int k = engine_acf_token(f,key,sizeof(key));
         if (k == '}') {
-            if (in_depots && depth == 3 && !seen[depot]) goto done;
+            if (in_depots == 1 && depth == 3 && !seen[depot]) goto done;
             if (depth == 2) in_depots = 0;
             --depth;
             continue;
@@ -87,10 +94,10 @@ static int engine_client_manifest(unsigned app, uint64_t size, const uint64_t *i
         if (v != 1 && v != '{') goto done;
         if (depth == 1) {
             unsigned bit = 0;
-            if (!strcmp(key,"InstalledDepots")) {
+            if (!strcmp(key,"InstalledDepots") || !strcmp(key,"SharedDepots")) {
                 if (v != '{') goto done;
-                in_depots = 1;
-                bit = 1;
+                in_depots = !strcmp(key,"InstalledDepots") ? 1 : 2;
+                bit = in_depots == 1 ? 1 : 32;
             } else if (!strcmp(key,"installdir")) {
                 if (v != 1 || strcmp(value,leaf)) goto done;
                 bit = 2;
@@ -102,10 +109,15 @@ static int engine_client_manifest(unsigned app, uint64_t size, const uint64_t *i
             if (fields & bit) goto done;
             fields |= bit;
         } else if (in_depots && depth == 2) {
-            if (v != '{' || !legacy_number(key,UINT32_MAX,&number)) goto done;
+            if (!legacy_number(key,UINT32_MAX,&number)) goto done;
             for (depot = 0; depot < count && ids[depot] != number; ++depot) {}
             if (depot == count || seen[depot]) goto done;
-        } else if (in_depots && depth == 3 && !strcmp(key,"manifest")) {
+            if (in_depots == 2) {
+                if (v != 1 || !legacy_number(value,UINT32_MAX,&number) || number != sources[depot]) goto done;
+                seen[depot] = 1;
+                ++matched;
+            } else if (v != '{') goto done;
+        } else if (in_depots == 1 && depth == 3 && !strcmp(key,"manifest")) {
             if (v != 1 || seen[depot] || !legacy_number(value,UINT64_MAX,&number) ||
                 number != manifests[depot]) goto done;
             seen[depot] = 1;
@@ -113,7 +125,7 @@ static int engine_client_manifest(unsigned app, uint64_t size, const uint64_t *i
         }
         if (v == '{' && ++depth > 12) goto done;
     }
-    ok = fields == 31 && matched == count && !engine_acf_token(f,key,sizeof(key));
+    ok = (fields & 31) == 31 && matched == count && !engine_acf_token(f,key,sizeof(key));
 done:
     fclose(f);
     return ok;
@@ -127,6 +139,9 @@ unsigned steam_engine_library_close(void)
         unlink(engine_manifest_path);
     /* Only remove our empty directory, never descend into the game. */
     if (active && engine_mount_created) rmdir(engine_mount_dir);
+    /* rmdir leaves nonempty directories and every existing log intact. */
+    if (active && engine_created_logs[0] && directories(engine_created_logs)) rmdir(engine_created_logs);
+    engine_created_logs[0] = 0;
     return __atomic_load_n(&engine_mount_hits, __ATOMIC_RELAXED);
 }
 
@@ -135,6 +150,19 @@ static int engine_directory(const char *path)
     struct stat s;
     return (!mkdir(path, 0777) || errno == EEXIST) &&
            !lstat(path, &s) && S_ISDIR(s.st_mode);
+}
+
+/* Steam may open logs/service_log.txt relative to the process working
+ * directory. Prepare that parent only for a validated mounted install.
+ * A missing log destination must never prevent the program from running. */
+static void engine_prepare_working_logs(const char *exe)
+{
+    char path[1024];
+    const char *leaf = strrchr(exe, '/');
+    if (!leaf || engine_created_logs[0] || (size_t)(leaf - exe) > sizeof(path) - sizeof("/logs")) return;
+    memcpy(path, exe, leaf - exe);
+    memcpy(path + (leaf - exe), "/logs", sizeof("/logs"));
+    if (directories(path) && !mkdir(path, 0777)) strcpy(engine_created_logs, path);
 }
 
 /* Interrupted sessions may leave both the generated manifest and the
@@ -160,7 +188,7 @@ int steam_engine_library_open(const char *folder, const char *exe, unsigned app)
     char apps[1024], common[1024], marker[1024], line[1024], leaf[64], tmp[1024];
     char language[48] = "";
     uint64_t size = 0, ids[128], manifests[128];
-    unsigned count = 0;
+    unsigned sources[128] = {0}, count = 0;
     int n, ok;
     FILE *f;
     struct stat s;
@@ -196,10 +224,20 @@ int steam_engine_library_open(const char *folder, const char *exe, unsigned app)
                 !legacy_number(eq, UINT64_MAX, &manifests[count])) goto invalid;
             for (unsigned i = 0; i < count; ++i) if (ids[i] == ids[count]) goto invalid;
             ++count;
+        } else if (!strncmp(line, "depot_source.", 13)) {
+            uint64_t id, source;
+            char *eq = strchr(line + 13, '=');
+            if (!eq) goto invalid;
+            *eq++ = 0;
+            if (!legacy_number(line + 13, UINT32_MAX, &id) || !legacy_number(eq, UINT32_MAX, &source) ||
+                source == app || !count || ids[count - 1] != id || sources[count - 1]) goto invalid;
+            sources[count - 1] = (unsigned)source;
         }
     }
     if (ferror(f) || !size || !count) goto invalid;
     fclose(f);
+    for (unsigned i = 0; i < count; ++i)
+        if (!sources[i] && app != 228980) sources[i] = engine_common_source(ids[i]);
 
     if (!join(apps, folder, "steamapps") || !directories(apps) || !engine_directory(apps) ||
         !join(common, apps, "common") || !engine_directory(common)) return 0;
@@ -223,17 +261,26 @@ int steam_engine_library_open(const char *folder, const char *exe, unsigned app)
     APPEND_ACF("\"AppState\"\n{\n\t\"appid\" \"%u\"\n\t\"Universe\" \"1\"\n\t\"StateFlags\" \"4\"\n"
                "\t\"name\" \"%s\"\n\t\"installdir\" \"CorkDeck-%u\"\n\t\"SizeOnDisk\" \"%llu\"\n"
                "\t\"InstalledDepots\"\n\t{\n", app, name, app, (unsigned long long)size);
-    for (unsigned i = 0; i < count; ++i)
+    unsigned shared = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (sources[i] == 228980) { ++shared; continue; }
         APPEND_ACF("\t\t\"%u\"\n\t\t{\n\t\t\t\"manifest\" \"%llu\"\n\t\t}\n",
                    (unsigned)ids[i], (unsigned long long)manifests[i]);
+    }
     APPEND_ACF("\t}\n");
+    if (shared) {
+        APPEND_ACF("\t\"SharedDepots\"\n\t{\n");
+        for (unsigned i = 0; i < count; ++i)
+            if (sources[i] == 228980) APPEND_ACF("\t\t\"%u\" \"%u\"\n", (unsigned)ids[i], sources[i]);
+        APPEND_ACF("\t}\n");
+    }
     if (language[0])
         APPEND_ACF("\t\"UserConfig\"\n\t{\n\t\t\"language\" \"%s\"\n\t}\n"
                    "\t\"MountedConfig\"\n\t{\n\t\t\"language\" \"%s\"\n\t}\n", language, language);
     APPEND_ACF("}\n");
 #undef APPEND_ACF
     if (!lstat(engine_manifest_path, &s)) {
-        if (!engine_client_manifest(app, size, ids, manifests, count)) return 0;
+        if (!engine_client_manifest(app, size, ids, manifests, sources, count)) return 0;
     } else {
         if (errno != ENOENT) return 0;
         snprintf(leaf, sizeof(leaf), ".corkdeck-%u.tmp", app);
@@ -258,6 +305,48 @@ int steam_engine_library_open(const char *folder, const char *exe, unsigned app)
 invalid:
     fclose(f);
     return 0;
+}
+
+/* Use Steam's published installation directory for the process too. The
+ * updater, settings and saves still refer to the original files. Keep the
+ * existing argument tail verbatim and leave both strings alone on failure. */
+int steam_engine_library_launch(const char *exe, char *dos, size_t capacity, char *cmd, size_t cmd_size)
+{
+    char path[1024];
+    const char *relative, *tail;
+    size_t root, len, prefix, rest;
+    int n;
+    if (!__atomic_load_n(&engine_mount_len, __ATOMIC_ACQUIRE)) return 0;
+    root = strlen(engine_install_root);
+    if (strncmp(exe, engine_install_root, root) || exe[root] != '/') return 0;
+    relative = exe + root + 1;
+    if (!*relative || strpbrk(relative, "\\\":")) return 0;
+    for (const char *p = relative; p; ) {
+        size_t part = strcspn(p, "/");
+        if (!part || (part == 1 && *p == '.') || (part == 2 && !strncmp(p, "..", 2))) return 0;
+        p = p[part] ? p + part + 1 : NULL;
+    }
+    n = snprintf(path, sizeof(path), "Z:\\%s\\%s", engine_mount, relative);
+    if (n <= 0 || (size_t)n >= sizeof(path) || (size_t)n >= capacity) return 0;
+    for (char *p = path; *p; ++p) if (*p == '/') *p = '\\';
+
+    tail = cmd + strspn(cmd, " \t");
+    int quoted = *tail == '"';
+    tail += quoted;
+    len = strlen(dos);
+    if (!len || strncasecmp(tail, dos, len)) return 0;
+    tail += len;
+    if (quoted && *tail++ != '"') return 0;
+    if (*tail && *tail != ' ' && *tail != '\t') return 0;
+    prefix = (size_t)n + 2;
+    rest = strlen(tail) + 1;
+    if (prefix + rest > cmd_size) return 0;
+    memmove(cmd + prefix, tail, rest);
+    cmd[0] = cmd[prefix - 1] = '"';
+    memcpy(cmd + 1, path, n);
+    memcpy(dos, path, n + 1);
+    engine_prepare_working_logs(exe);
+    return 1;
 }
 
 /* Called for absolute Z: paths only. Wine validates the remaining components. */

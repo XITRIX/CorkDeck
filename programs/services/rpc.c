@@ -290,6 +290,11 @@ DWORD __cdecl svcctl_OpenSCManagerW(
     struct sc_manager_handle *manager;
 
     WINE_TRACE("(%s, %s, %lx)\n", wine_dbgstr_w(MachineName), wine_dbgstr_w(DatabaseName), dwAccessMask);
+#ifdef WINE_NX_EMBED_SCM
+    static LONG requests;
+    BOOL report = InterlockedIncrement(&requests) <= 8;
+    if (report) WINE_MESSAGE("[NXSCM] server OpenSCManager enter access=%lx\n", dwAccessMask);
+#endif
 
     if (DatabaseName != NULL && DatabaseName[0])
     {
@@ -310,6 +315,9 @@ DWORD __cdecl svcctl_OpenSCManagerW(
     RtlMapGenericMask(&manager->hdr.access, &g_scm_generic);
     manager->db = active_database;
     *handle = &manager->hdr;
+#ifdef WINE_NX_EMBED_SCM
+    if (report) WINE_MESSAGE("[NXSCM] server OpenSCManager returning handle\n");
+#endif
 
     return ERROR_SUCCESS;
 }
@@ -488,7 +496,17 @@ DWORD __cdecl svcctl_OpenServiceW(
     scmdatabase_unlock(manager->db);
 
     if (entry == NULL)
+    {
+#ifdef WINE_NX_EMBED_SCM
+        /* Identify only the known client component. Never log caller data. */
+        static LONG misses;
+        if (InterlockedIncrement(&misses) <= 12)
+            WINE_MESSAGE("[NXSCM] missing service=%s access=%lx\n",
+                         !lstrcmpiW(lpServiceName, L"Steam Client Service") ? "Steam Client Service" : "other",
+                         dwDesiredAccess);
+#endif
         return ERROR_SERVICE_DOES_NOT_EXIST;
+    }
 
     return create_handle_for_service(entry, dwDesiredAccess, phService);
 }
@@ -1289,6 +1307,11 @@ DWORD __cdecl svcctl_StartServiceW(
     if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
         return ERROR_SERVICE_DISABLED;
 
+#ifdef WINE_NX_EMBED_SCM
+    /* A second process cannot run alongside the foreground application.
+     * Never redirect a service binary into the launcher's next-game queue. */
+    return ERROR_NOT_SUPPORTED;
+#else
     if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
         return ERROR_SERVICE_DATABASE_LOCKED;
 
@@ -1296,6 +1319,7 @@ DWORD __cdecl svcctl_StartServiceW(
 
     scmdatabase_unlock_startup(service->service_entry->db);
     return err;
+#endif
 }
 
 DWORD __cdecl svcctl_ControlService(
@@ -2203,9 +2227,20 @@ DWORD RPC_Init(void)
     if ((err = RpcServerUseProtseqEpW(transport, 0, endpoint, NULL)) != ERROR_SUCCESS)
     {
         WINE_ERR("RpcServerUseProtseq failed with error %lu\n", err);
+#ifdef WINE_NX_EMBED_SCM
+        CloseThreadpoolCleanupGroup(cleanup_group);
+#endif
         return err;
     }
 
+#ifdef WINE_NX_EMBED_SCM
+    /* Share rpcrt4 with OLE. Do not change the process's system role or
+     * start/stop listening on behalf of the application's other interfaces. */
+    err = RpcServerRegisterIfEx(svcctl_v2_0_s_ifspec, NULL, NULL, RPC_IF_AUTOLISTEN,
+                                RPC_C_LISTEN_MAX_CALLS_DEFAULT, NULL);
+    if (err) CloseThreadpoolCleanupGroup(cleanup_group);
+    return err;
+#else
     if ((err = RpcServerRegisterIf(svcctl_v2_0_s_ifspec, 0, 0)) != ERROR_SUCCESS)
     {
         WINE_ERR("RpcServerRegisterIf failed with error %lu\n", err);
@@ -2221,6 +2256,7 @@ DWORD RPC_Init(void)
     NtSetInformationProcess( GetCurrentProcess(), ProcessWineMakeProcessSystem,
                              &exit_event, sizeof(HANDLE *) );
     return ERROR_SUCCESS;
+#endif
 }
 
 void RPC_Stop(void)

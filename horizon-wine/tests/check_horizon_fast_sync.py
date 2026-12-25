@@ -83,10 +83,13 @@ typedef long long abstime_t;
 #ifndef OBJ_INHERIT
 #define OBJ_INHERIT 2
 #endif
+static struct process *fixture_owner(void);
+#define HORIZON_REQUEST_OWNER() fixture_owner()
 #include "horizon_wine_handles.h"
 struct horizon_server_object {
     union { struct object wine; struct event_sync event; struct semaphore_sync semaphore;
             struct mutex_sync mutex; struct { struct object thread_header; struct thread sync_thread; }; };
+    struct process *process;
     int file_fd, file_peer_fd;
     struct context_data *thread_contexts;
     unsigned thread_context_count, thread_context_valid, context_readers;
@@ -109,6 +112,7 @@ struct horizon_server_object {
 ''' + definition('horizon_server_handle_entry', True) + r'''
 static struct horizon_server_handle_entry *horizon_server_handles;
 struct horizon_server_connection {
+    struct process *owner;
     int reply_fd;
     unsigned tid, pid;
     struct horizon_server_object *thread;
@@ -123,6 +127,9 @@ static struct horizon_win_timers horizon_timers;
 static struct horizon_server_object *horizon_server_threads = threads;
 static __thread struct horizon_server_connection *horizon_server_current;
 static pthread_mutex_t horizon_server_objects_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct process *fixture_owner(void) {
+    return horizon_server_current ? horizon_server_current->owner : NULL;
+}
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 #define horizon_server_objects_cond changed
 static unsigned horizon_server_sleepers;
@@ -154,6 +161,7 @@ static void horizon_sync_notify_object_locked(struct horizon_server_object *o, i
 static unsigned destroyed;
 static void horizon_server_free_object(struct horizon_server_object *o) {
     assert(!o->wine.refcount && !o->wine.handle_count && list_empty(&o->wine.wait_queue));
+    if (o->type==HORIZON_SERVER_OBJECT_THREAD) assert(!o->sync_thread.binding);
     ++destroyed;
 }
 static int horizon_server_write_reply(int fd, const void *r, size_t s, const void *d, size_t ds) {
@@ -204,8 +212,9 @@ static unsigned horizon_server_async_apc_locked(struct horizon_server_connection
 static struct { void *head; } horizon_asyncs = { (void *)1 };
 #define HORIZON_ASYNC_STALE 1
 static long long horizon_async_now(void) { return clock_ticks(); }
-static void *horizon_async_ready_for(const void *list, unsigned tid, long long now, long long stale) {
-    (void)list; (void)now; (void)stale;
+static void horizon_drop_process_asyncs_locked(unsigned pid) { (void)pid; }
+static void *horizon_async_ready_for(const void *list, unsigned pid, unsigned tid, long long now, long long stale) {
+    (void)pid; (void)list; (void)now; (void)stale;
     for (unsigned i = 0; i < 3; i++) if (threads[i].thread.tid == tid && threads[i].system_apc) return threads + i;
     return NULL;
 }
@@ -224,7 +233,7 @@ static int horizon_process_ending;
 static void horizon_server_quit_check_locked(void) {
     if (!wine_nx_quit_requested) return;
     for (struct horizon_sync_waiter *w = horizon_sync_waiters; w; w = w->next)
-        assert(w->connection != horizon_server_current);
+        assert(w->connection->thread != horizon_server_current->thread);
     quit_checks++;
     if (wine_nx_quit_requested == 2) {
         pthread_mutex_unlock(&horizon_server_objects_mutex);
@@ -259,6 +268,18 @@ functions = definition("horizon_release_mutex_locked") + definition("horizon_sig
 functions += '#include "horizon_wine_wait.h"\n'
 functions += ''.join(definition('horizon_sync_' + name) for name in (
     'unqueue_locked', 'queue_locked', 'notify_object_locked', 'queue_timeout_locked', 'sleep_locked'))
+functions += r'''
+static unsigned horizon_server_close_object_handle_locked(unsigned h) {
+    struct horizon_server_handle_entry *entry = horizon_server_find_handle_locked(h);
+    if (!entry) return HORIZON_STATUS_INVALID_HANDLE;
+    horizon_server_unlink_handle_locked(entry);
+    free(entry);
+    return 0;
+}
+static long long horizon_server_now(void) { return clock_ticks(); }
+#include "horizon_process_identity.h"
+#include "horizon_wine_process.h"
+'''
 functions += '#undef HORIZON_STANDALONE_SYNTAX\n#define __SWITCH2__ 1\n' + definition('horizon_server_handle_select') + definition('horizon_server_sync_call')
 functions = functions.replace('&waiter->cond.cond', '&waiter->cond').replace('&horizon_server_objects_mutex.normal', '&horizon_server_objects_mutex')
 tests = r'''
@@ -337,7 +358,13 @@ static void await_queue(unsigned count) {
     for (;;) {
         pthread_mutex_lock(&horizon_server_objects_mutex);
         unsigned n = 0;
-        for (struct horizon_sync_waiter *w = horizon_sync_waiters; w; w = w->next) n++;
+        for (struct horizon_sync_waiter *w = horizon_sync_waiters; w; w = w->next) {
+            struct horizon_wait_binding *b=w->wine_thread->binding;
+            assert(b && w==&b->waiter && w->links==b->links && !w->data);
+            assert(w->request==&b->request && w->connection==&b->connection);
+            assert(!w->connection->direct_reply && !w->connection->direct_contexts);
+            n++;
+        }
         if (n == count) return;
         pthread_mutex_unlock(&horizon_server_objects_mutex);
         assert(clock_ticks() < deadline);
@@ -351,6 +378,32 @@ static void init_fixture_object(struct horizon_server_object *o) {
     o->wine.refcount = 1;
     o->wine.ops = horizon_object_ops(HORIZON_SERVER_OBJECT_TIMER);
     list_init(&o->wine.wait_queue);
+}
+/* Keep the real queue and condition key off both client stacks. Reuse
+ * after a completed wait must clear stale notifications and reply state. */
+static void binding_tests(void) {
+    struct horizon_server_object *object=horizon_new_object(HORIZON_SERVER_OBJECT_THREAD);
+    assert(object && !object->sync_thread.binding);
+    struct horizon_server_connection caller={.thread=object,.tid=44,.pid=76,.owner=&horizon_root_process};
+    struct select_request req={.flags=HORIZON_SELECT_ALERTABLE,.timeout=INT64_MAX};
+    struct horizon_sync_waiter pending={.connection=&caller,.request=&req};
+    caller.direct_reply=&caller;
+    caller.direct_contexts=&req;
+    struct horizon_sync_waiter *w=horizon_bind_wait_locked(&object->sync_thread,&pending);
+    assert(w && w->request!=&req && w->connection!=&caller);
+    req.flags=0;
+    caller.tid=48;
+    assert(w->request->flags==HORIZON_SELECT_ALERTABLE && w->connection->tid==44);
+    assert(!w->connection->direct_reply && !w->connection->direct_contexts);
+    w->completed=w->notified=1;
+    w->status=HORIZON_STATUS_TIMEOUT;
+    assert(w==horizon_bind_wait_locked(&object->sync_thread,&pending));
+    assert(!w->completed && !w->notified && !w->status);
+    assert(!w->request->flags && w->connection->tid==48);
+    unsigned before=destroyed;
+    release_object(object);
+    assert(destroyed==before+1);
+    destroyed=before;
 }
 static void queued_tests(void) {
     pthread_t a, b;
@@ -656,7 +709,10 @@ static void message_io_tests(void) {
 }
 
 static int run_wine_cases(void);
-int main(void) {
+#include "wine_process_cases.h"
+int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--child")) return process_client();
+    assert(argc==1);
     union { uint64_t align; unsigned char bytes[64]; } reply;
     for (unsigned i = 0; i < 3; i++) {
         init_fixture_object(threads + i);
@@ -858,6 +914,7 @@ int main(void) {
     }
     assert(!pthread_join(thread, NULL));
     assert(!run_wine_cases());
+    process_table_cases(argv[0]);
     assert(!horizon_server_handles && horizon_handles.last == -1);
     destroyed = 0;
     assert(wait_for(4, HORIZON_CURRENT_PROCESS_HANDLE, 0, 0) == HORIZON_STATUS_TIMEOUT);
@@ -869,6 +926,7 @@ int main(void) {
     assert(destroyed == 1);
     destroyed = 0;
     message_io_tests();
+    binding_tests();
     queued_tests();
     assert(threads[0].wine.refcount == 2 && threads[1].wine.refcount == 1 && !pipe_replies);
     assert(!horizon_sync_waiters);
@@ -884,6 +942,8 @@ int main(void) {
     assert(!pthread_getspecific(horizon_sync_thread_key) && !horizon_sync_thread);
     assert(!horizon_release_worker_sync());
     assert(threads[0].wine.refcount == 1 && threads[1].wine.refcount == 1);
+    for (unsigned i=0;i<sizeof(threads)/sizeof(threads[0]);i++)
+        horizon_release_wait_binding(&threads[i].sync_thread);
     puts("Horizon direct sync: dispatch, events, mutexes, semaphores, APCs, deadlines and 6000 cross-thread waits passed");
 }
 '''

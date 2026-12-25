@@ -2,6 +2,7 @@
 #define AUTORUN_STEAM_UI_H
 #include <stdint.h>
 #include <stddef.h>
+struct steam_provider;
 struct ui;
 struct steam_launcher_adapter {
     void *context;
@@ -52,7 +53,7 @@ size_t steam_ui_owned(const char *runtime_dir,struct steam_game *,size_t capacit
 /* The page of one game: install, verify, choose its program, remove. */
 void steam_ui_game(struct ui *,const char *runtime_dir,const struct steam_game *);
 int steam_ui_engine_preflight(struct ui *ui,const char *root,const char *exe,
-                              unsigned (*unlock)(const char *,const char *));
+                              unsigned (*unlock)(const char *,const char *,struct steam_provider *));
 void steam_ui_sign_in(struct ui *,const char *runtime_dir);
 void steam_ui_autoresume(const char *runtime_dir);
 #endif

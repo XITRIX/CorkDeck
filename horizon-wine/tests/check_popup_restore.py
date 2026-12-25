@@ -72,7 +72,9 @@ static struct window_surface *surfaces[5];
 struct ratio { UINT num, den; };
 /* The compositor's side of a window: where it shows and what it was given. */
 struct wine_nx_layer { int x, y, w, h, updates, destroyed; };
-static struct wine_nx_layer *wine_nx_layer_create(int w, int h) { return NULL; }
+static int no_fb, egl_ready, attempts, failures;
+static struct wine_nx_layer *popup_layer;
+static struct wine_nx_layer *wine_nx_layer_create(int w, int h) { return popup_layer; }
 static struct wine_nx_layer *restacked[8];
 static int restacks, restacked_count;
 static void wine_nx_layer_place(struct wine_nx_layer *l, int x, int y, int w, int h) { l->x = x; l->y = y; l->w = w; l->h = h; }
@@ -99,7 +101,7 @@ static void wine_nx_runtime_trace(const char *s) {}
 static int wine_nx_input_service_acquire(void) { return 1; }
 static void wine_nx_input_service_release(void) {}
 static int wine_nx_runtime_verbose;
-static void *wine_nx_fb_lock(int *w, int *h, int *stride) { *w = *stride = 320; *h = 300; return framebuffer; }
+static void *wine_nx_fb_lock(int *w, int *h, int *stride) { *w = *stride = 320; *h = 300; return no_fb ? NULL : framebuffer; }
 static void wine_nx_fb_unlock(void) {}
 static void wine_nx_fb_present(void) { presents++; }
 static int wine_nx_pointer_poll(int *x, int *y, unsigned int *buttons) { *x = *y = 0; *buttons = 0; return 0; }
@@ -144,8 +146,8 @@ static void position(HWND h, int x, int y, UINT flags) {
     wine_nx_drv_WindowPosChanged(h, 0, 1, flags, &rects, s);
 }
 void wine_nx_dialog_hidden(HWND h) {}
-void wine_nx_failed_dialog_frame(HWND h) {}
-int wine_nx_present_popup(HWND h) { return 0; }
+void wine_nx_failed_dialog_frame(HWND h) { assert(attempts==failures+1); failures++; }
+int wine_nx_present_popup(HWND h) { attempts++; return egl_ready; }
 int main(void) {
     create(1, 320, 300, 0x00112233);
     create(2, 126, 220, 0x00ff0000);
@@ -217,6 +219,19 @@ int main(void) {
     assert(layer.destroyed && !top->layer);
     wine_nx_restack_layers();
     assert(restacks == 2 && !restacked_count);
+    /* A failed framebuffer must try EGL before declaring the popup lost. */
+    assert(!attempts && !failures);
+    no_fb=1;
+    assert(wine_nx_surface_present_full(surfaces[2]) && failures==1);
+    egl_ready=1;
+    assert(wine_nx_surface_present_full(surfaces[2]) && failures==2); /* layer allocation failed */
+    struct wine_nx_layer fallback={0};
+    popup_layer=&fallback;
+    assert(wine_nx_surface_present_full(surfaces[2]) && failures==2 && attempts==3);
+    assert(fallback.updates==1 && fallback.w==126 && fallback.h==220);
+    assert(wine_nx_surface_present_full(surfaces[2]) && fallback.updates==2 && attempts==3);
+    wine_nx_surface_funcs.destroy(surfaces[2]);
+    assert(fallback.destroyed);
     for (int i = 1; i < 5; ++i) { free(surfaces[i]->pixels); free(surfaces[i]); }
     while (wine_nx_surface_entries) {
         struct wine_nx_surface_entry *next = wine_nx_surface_entries->next;
